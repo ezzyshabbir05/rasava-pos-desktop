@@ -9,7 +9,22 @@ use crate::db::{LocalLicense, LocalOutlet};
 use crate::lease::{
     default_trusted_keys, sign_device_pop, verify_license_lease, DeviceRole, DEFAULT_API_BASE_URL,
 };
-use crate::{json_err, AppState, BridgeError, BACKUP_KEEP_COUNT, DAILY_BACKUP_INTERVAL_SECS, HEARTBEAT_INTERVAL_SECS};
+use crate::{
+    json_err, AppState, BridgeError, BACKUP_KEEP_COUNT, DAILY_BACKUP_INTERVAL_SECS,
+    HEARTBEAT_INTERVAL_FALLBACK_SECS, HEARTBEAT_INTERVAL_LIVE_SECS,
+};
+
+#[derive(Debug, Deserialize, Default)]
+pub(crate) struct CloudSyncCursors {
+    #[serde(default)]
+    pub settings_version: i64,
+    #[serde(default)]
+    pub staff_version: i64,
+    #[serde(default)]
+    pub catalog_version: i64,
+    #[serde(default)]
+    pub tables_version: i64,
+}
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CloudHeartbeatResponse {
@@ -19,6 +34,8 @@ pub(crate) struct CloudHeartbeatResponse {
     pub server_time_utc: DateTime<Utc>,
     #[serde(default)]
     pub app_update: Option<serde_json::Value>,
+    #[serde(default)]
+    pub sync_cursors: Option<CloudSyncCursors>,
     #[serde(default)]
     pub new_device_token: Option<String>,
 }
@@ -59,6 +76,12 @@ pub(crate) struct CloudErrorDetail {
     pub message: String,
 }
 
+fn jitter_secs(base: u64) -> u64 {
+    let seed = Utc::now().timestamp_subsec_nanos() as u64;
+    let spread = (base / 5).max(1);
+    base.saturating_add(seed % spread)
+}
+
 pub(crate) async fn refresh_clock_skew(state: &AppState) {
     let url = format!("{}/api/v1/time", DEFAULT_API_BASE_URL.trim_end_matches('/'));
     if let Ok(resp) = state.http.get(&url).send().await {
@@ -73,121 +96,152 @@ pub(crate) async fn refresh_clock_skew(state: &AppState) {
 }
 
 /// Executes one cloud heartbeat with Ed25519 Proof-of-Possession signature.
-/// Guarded by a singleflight mutex so UI sync, background daemon, and SSE push never race.
+/// Piggybacks `sync_cursors` comparison (Petpooja-style version vector) so dropped push events
+/// are healed automatically on the very next heartbeat.
 pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String), (StatusCode, Json<BridgeError>)> {
-    let _guard = state.heartbeat_lock.lock().await;
-    let now = Utc::now().timestamp();
-    let ident = state.db.load_identity().ok().flatten()
-        .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, "NOT_PAIRED", "Device is not paired"))?;
+    let cursors_to_pull = {
+        let _guard = state.heartbeat_lock.lock().await;
+        let now = Utc::now().timestamp();
+        let ident = state.db.load_identity().ok().flatten()
+            .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, "NOT_PAIRED", "Device is not paired"))?;
 
-    let pop_sig = sign_device_pop(&ident.device_privkey_b64, &ident.device_id, now)
-        .ok_or_else(|| json_err(StatusCode::INTERNAL_SERVER_ERROR, "KEY_ERROR", "Local device signing key is invalid"))?;
+        let pop_sig = sign_device_pop(&ident.device_privkey_b64, &ident.device_id, now)
+            .ok_or_else(|| json_err(StatusCode::INTERNAL_SERVER_ERROR, "KEY_ERROR", "Local device signing key is invalid"))?;
 
-    let url = format!("{}/api/v1/devices/heartbeat", DEFAULT_API_BASE_URL.trim_end_matches('/'));
-    let resp = match state
-        .http
-        .post(&url)
-        .bearer_auth(&ident.device_token)
-        .header("x-device-timestamp", now.to_string())
-        .header("x-device-signature", pop_sig)
-        .json(&serde_json::json!({ "app_version": env!("CARGO_PKG_VERSION") }))
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!("cloud heartbeat failed: {e}");
-            let _ = state.db.add_sync_log("HEARTBEAT", "OFFLINE", "Cloud unreachable — using verified local lease", now);
-            return Ok((false, "Offline — using verified local license lease".into()));
-        }
-    };
+        let url = format!("{}/api/v1/devices/heartbeat", DEFAULT_API_BASE_URL.trim_end_matches('/'));
+        let resp = match state
+            .http
+            .post(&url)
+            .bearer_auth(&ident.device_token)
+            .header("x-device-timestamp", now.to_string())
+            .header("x-device-signature", pop_sig)
+            .json(&serde_json::json!({ "app_version": env!("CARGO_PKG_VERSION") }))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("cloud heartbeat failed: {e}");
+                state.cloud_reachable.store(false, Ordering::Relaxed);
+                state.set_last_error(Some("Cloud unreachable".into()));
+                let _ = state.db.add_sync_log("HEARTBEAT", "OFFLINE", "Cloud unreachable — using verified local lease", now);
+                state.emit_local("SYNC_STATE_CHANGED");
+                return Ok((false, "Offline — using verified local license lease".into()));
+            }
+        };
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        let (code, msg) = serde_json::from_str::<CloudErrorEnvelope>(&text)
-            .map(|e| (e.error.code, e.error.message))
-            .unwrap_or_else(|_| ("SYNC_FAILED".into(), format!("Cloud heartbeat returned {status}")));
-        if code == "DEVICE_POP_EXPIRED" {
-            refresh_clock_skew(state).await;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let (code, msg) = serde_json::from_str::<CloudErrorEnvelope>(&text)
+                .map(|e| (e.error.code, e.error.message))
+                .unwrap_or_else(|_| ("SYNC_FAILED".into(), format!("Cloud heartbeat returned {status}")));
+            state.cloud_reachable.store(false, Ordering::Relaxed);
+            state.set_last_error(Some(msg.clone()));
+            if code == "DEVICE_POP_EXPIRED" {
+                refresh_clock_skew(state).await;
+                let _ = state.db.add_sync_log("HEARTBEAT", "ERROR", &msg, now);
+                state.emit_local("SYNC_STATE_CHANGED");
+                return Err(json_err(StatusCode::BAD_GATEWAY, &code, msg));
+            }
+            if code == "DEVICE_REVOKED" || code == "DEVICE_UNLINKED" || code == "DEVICE_NOT_FOUND" {
+                let next_status = if code == "DEVICE_REVOKED" { "REVOKED" } else { "UNLINKED" };
+                let _ = state.db.set_device_status(next_status);
+                let _ = state.db.add_sync_log("HEARTBEAT", "REVOKED", &msg, now);
+                state.realtime_connected.store(false, Ordering::Relaxed);
+                state.emit_local("DEVICE_REVOKED");
+                return Ok((true, msg));
+            }
             let _ = state.db.add_sync_log("HEARTBEAT", "ERROR", &msg, now);
+            state.emit_local("SYNC_STATE_CHANGED");
             return Err(json_err(StatusCode::BAD_GATEWAY, &code, msg));
         }
-        if code == "DEVICE_REVOKED" || code == "DEVICE_UNLINKED" || code == "DEVICE_NOT_FOUND" {
-            let next_status = if code == "DEVICE_REVOKED" { "REVOKED" } else { "UNLINKED" };
-            let _ = state.db.set_device_status(next_status);
-            let _ = state.db.add_sync_log("HEARTBEAT", "REVOKED", &msg, now);
-            state.realtime_connected.store(false, Ordering::Relaxed);
-            state.emit_local("DEVICE_REVOKED");
-            return Ok((true, msg));
-        }
-        let _ = state.db.add_sync_log("HEARTBEAT", "ERROR", &msg, now);
-        return Err(json_err(StatusCode::BAD_GATEWAY, &code, msg));
-    }
 
-    let hb = resp.json::<CloudHeartbeatResponse>().await
-        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "BAD_CLOUD_RESPONSE", e.to_string()))?;
-    if let Some(ref rotated_token) = hb.new_device_token {
-        let _ = state.db.update_device_token(rotated_token);
-    }
-    let keys = default_trusted_keys(Some(&ident.server_kid), Some(&ident.server_pubkey_b64));
-    let (_, claims) = verify_license_lease(&hb.license_lease_jwt, &keys)
-        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "LEASE_VERIFY_FAILED", e.to_string()))?;
-    if claims.device_id.to_string() != ident.device_id
-        || claims.outlet_id.to_string() != ident.outlet_id
-        || claims.tenant_id.to_string() != ident.tenant_id
-        || claims.device_role != DeviceRole::MasterPc
-    {
-        let _ = state.db.add_sync_log("HEARTBEAT", "ERROR", "Received lease with mismatched identity claims", now);
-        return Err(json_err(
-            StatusCode::BAD_GATEWAY,
-            "LEASE_IDENTITY_MISMATCH",
-            "Signed lease claims did not match this Master Station.",
-        ));
-    }
-    if let Some(prev) = state.db.load_license().ok().flatten() {
-        if claims.license_version < prev.license_version {
-            let _ = state.db.add_sync_log("HEARTBEAT", "ERROR", "Rejected older replayed license lease version", now);
+        let hb = resp.json::<CloudHeartbeatResponse>().await
+            .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "BAD_CLOUD_RESPONSE", e.to_string()))?;
+        if let Some(ref rotated_token) = hb.new_device_token {
+            if let Err(e) = state.db.update_device_token(rotated_token) {
+                tracing::error!("failed to persist rotated device token: {e}");
+            }
+        }
+        let keys = default_trusted_keys(Some(&ident.server_kid), Some(&ident.server_pubkey_b64));
+        let (_, claims) = verify_license_lease(&hb.license_lease_jwt, &keys)
+            .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "LEASE_VERIFY_FAILED", e.to_string()))?;
+        if claims.device_id.to_string() != ident.device_id
+            || claims.outlet_id.to_string() != ident.outlet_id
+            || claims.tenant_id.to_string() != ident.tenant_id
+            || claims.device_role != DeviceRole::MasterPc
+        {
+            let _ = state.db.add_sync_log("HEARTBEAT", "ERROR", "Received lease with mismatched identity claims", now);
             return Err(json_err(
                 StatusCode::BAD_GATEWAY,
-                "LEASE_DOWNGRADE_REJECTED",
-                "Rejected outdated license lease (possible replay).",
+                "LEASE_IDENTITY_MISMATCH",
+                "Signed lease claims did not match this Master Station.",
             ));
         }
-    }
-
-    let server_ts = hb.server_time_utc.timestamp();
-    state.clock_skew_secs.store((server_ts - now).abs(), Ordering::Relaxed);
-    if let Some(upd) = hb.app_update {
-        if let Ok(mut w) = state.app_update.write() {
-            *w = upd;
+        if let Some(prev) = state.db.load_license().ok().flatten() {
+            if claims.license_version < prev.license_version {
+                let _ = state.db.add_sync_log("HEARTBEAT", "ERROR", "Rejected older replayed license lease version", now);
+                return Err(json_err(
+                    StatusCode::BAD_GATEWAY,
+                    "LEASE_DOWNGRADE_REJECTED",
+                    "Rejected outdated license lease (possible replay).",
+                ));
+            }
         }
-    }
-    let outlet = LocalOutlet {
-        outlet_id: hb.outlet.outlet_id, tenant_id: hb.outlet.tenant_id, outlet_code: hb.outlet.outlet_code,
-        trade_name: hb.outlet.trade_name, legal_name: hb.outlet.legal_name, gstin: hb.outlet.gstin,
-        gst_state_code: hb.outlet.gst_state_code, fssai_number: hb.outlet.fssai_number,
-        address_line1: hb.outlet.address_line1, city: hb.outlet.city, state_name: hb.outlet.state_name,
-        pincode: hb.outlet.pincode, phone: hb.outlet.phone, timezone: hb.outlet.timezone,
-        financial_year_start: hb.outlet.financial_year_start, day_cutoff_hour: hb.outlet.day_cutoff_hour,
-        synced_at: server_ts,
-    };
-    let lic = LocalLicense {
-        license_lease_jwt: hb.license_lease_jwt, plan_code: claims.plan_code, plan_name: claims.plan_name,
-        status: format!("{:?}", claims.status).to_uppercase(), valid_until_utc: claims.valid_until_utc,
-        grace_until_utc: claims.grace_until_utc, license_version: claims.license_version,
-        last_cloud_sync_utc: server_ts, last_seen_wall_utc: server_ts,
-    };
-    state.db.update_sync_snapshot(&hb.device_status, &outlet, &lic)
-        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string()))?;
-    let _ = state.db.add_sync_log("HEARTBEAT", "SUCCESS", &format!("Synced license v{} ({})", lic.license_version, hb.device_status), server_ts);
-    state.emit_local("SYNCED");
 
+        let server_ts = hb.server_time_utc.timestamp();
+        state.clock_skew_secs.store((server_ts - now).abs(), Ordering::Relaxed);
+        state.cloud_reachable.store(true, Ordering::Relaxed);
+        state.set_last_error(None);
+        if let Some(upd) = hb.app_update {
+            if let Ok(mut w) = state.app_update.write() {
+                *w = upd;
+            }
+        }
+        let outlet = LocalOutlet {
+            outlet_id: hb.outlet.outlet_id, tenant_id: hb.outlet.tenant_id, outlet_code: hb.outlet.outlet_code,
+            trade_name: hb.outlet.trade_name, legal_name: hb.outlet.legal_name, gstin: hb.outlet.gstin,
+            gst_state_code: hb.outlet.gst_state_code, fssai_number: hb.outlet.fssai_number,
+            address_line1: hb.outlet.address_line1, city: hb.outlet.city, state_name: hb.outlet.state_name,
+            pincode: hb.outlet.pincode, phone: hb.outlet.phone, timezone: hb.outlet.timezone,
+            financial_year_start: hb.outlet.financial_year_start, day_cutoff_hour: hb.outlet.day_cutoff_hour,
+            synced_at: server_ts,
+        };
+        let lic = LocalLicense {
+            license_lease_jwt: hb.license_lease_jwt, plan_code: claims.plan_code, plan_name: claims.plan_name,
+            status: format!("{:?}", claims.status).to_uppercase(), valid_until_utc: claims.valid_until_utc,
+            grace_until_utc: claims.grace_until_utc, license_version: claims.license_version,
+            last_cloud_sync_utc: server_ts, last_seen_wall_utc: server_ts,
+        };
+        state.db.update_sync_snapshot(&hb.device_status, &outlet, &lic)
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string()))?;
+        let _ = state.db.add_sync_log("HEARTBEAT", "SUCCESS", &format!("Synced license v{} ({})", lic.license_version, hb.device_status), server_ts);
+
+        let (local_s, local_st, local_c, local_t) = state.db.load_cursors();
+        match hb.sync_cursors {
+            Some(sc) => {
+                sc.settings_version > local_s
+                    || sc.staff_version > local_st
+                    || sc.catalog_version > local_c
+                    || sc.tables_version > local_t
+            }
+            None => false,
+        }
+    };
+
+    // Release heartbeat_lock before pulling deltas so concurrent UI calls don't stall.
+    if cursors_to_pull {
+        let _ = perform_delta_pull(state, false).await;
+    }
+    state.emit_local("SYNCED");
     Ok((true, "Synced with Rasava Cloud".into()))
 }
 
 /// Pulls changed Settings, Reference Tables, Roles & Staff PIN hashes from Rasava Cloud.
-pub(crate) async fn perform_delta_pull(state: &AppState) -> Result<bool, (StatusCode, Json<BridgeError>)> {
+/// Advances each cursor ONLY if its local SQLite write succeeded.
+pub(crate) async fn perform_delta_pull(state: &AppState, force_full: bool) -> Result<bool, (StatusCode, Json<BridgeError>)> {
+    let _guard = state.delta_pull_lock.lock().await;
     let now = Utc::now().timestamp();
     let Some(ident) = state.db.load_identity().ok().flatten() else {
         return Ok(false);
@@ -198,7 +252,9 @@ pub(crate) async fn perform_delta_pull(state: &AppState) -> Result<bool, (Status
     let Some(pop_sig) = sign_device_pop(&ident.device_privkey_b64, &ident.device_id, now) else {
         return Ok(false);
     };
-    let (settings_since, staff_since, catalog_since, tables_since) = state.db.load_cursors();
+
+    let (local_s, local_st, local_c, local_t) = state.db.load_cursors();
+    let (settings_since, staff_since) = if force_full { (0, 0) } else { (local_s, local_st) };
     let url = format!(
         "{}/api/v1/devices/sync/pull?settings_since={settings_since}&staff_since={staff_since}",
         DEFAULT_API_BASE_URL.trim_end_matches('/')
@@ -213,29 +269,71 @@ pub(crate) async fn perform_delta_pull(state: &AppState) -> Result<bool, (Status
         .await
     {
         Ok(r) if r.status().is_success() => r,
-        _ => return Ok(false),
+        Ok(r) => {
+            tracing::warn!("delta pull returned HTTP {}", r.status());
+            return Ok(false);
+        }
+        Err(e) => {
+            tracing::warn!("delta pull failed: {e}");
+            return Ok(false);
+        }
     };
     let Ok(payload) = resp.json::<serde_json::Value>().await else {
         return Ok(false);
     };
+
+    let mut next_s = local_s;
+    let mut next_st = local_st;
+    let mut next_c = local_c;
+    let mut next_t = local_t;
     let mut updated = false;
+    let cursors = payload.get("cursors");
+
     if let Some(sb) = payload.get("settings_bundle") {
-        let _ = state.db.save_settings_bundle(sb, now);
-        updated = true;
+        match state.db.save_settings_bundle(sb, now) {
+            Ok(()) => {
+                if let Some(v) = cursors.and_then(|c| c.get("settings_version")).and_then(|v| v.as_i64()) {
+                    next_s = v;
+                }
+                updated = true;
+            }
+            Err(e) => {
+                tracing::error!("failed to save settings_bundle locally: {e}");
+                let _ = state.db.add_sync_log("CONFIG_SYNC", "ERROR", &format!("Settings save failed: {e}"), now);
+            }
+        }
     }
     if let Some(stb) = payload.get("staff_bundle") {
-        let _ = state.db.save_staff_bundle(stb);
-        updated = true;
+        match state.db.save_staff_bundle(stb) {
+            Ok(()) => {
+                if let Some(v) = cursors.and_then(|c| c.get("staff_version")).and_then(|v| v.as_i64()) {
+                    next_st = v;
+                }
+                updated = true;
+            }
+            Err(e) => {
+                tracing::error!("failed to save staff_bundle locally: {e}");
+                let _ = state.db.add_sync_log("CONFIG_SYNC", "ERROR", &format!("Staff save failed: {e}"), now);
+            }
+        }
     }
-    if let Some(c) = payload.get("cursors") {
-        let sv = c.get("settings_version").and_then(|v| v.as_i64()).unwrap_or(settings_since);
-        let stv = c.get("staff_version").and_then(|v| v.as_i64()).unwrap_or(staff_since);
-        let cv = c.get("catalog_version").and_then(|v| v.as_i64()).unwrap_or(catalog_since);
-        let tv = c.get("tables_version").and_then(|v| v.as_i64()).unwrap_or(tables_since);
-        let _ = state.db.save_cursors(sv, stv, cv, tv);
+    if let Some(c) = cursors {
+        if let Some(v) = c.get("catalog_version").and_then(|v| v.as_i64()) {
+            next_c = next_c.max(v);
+        }
+        if let Some(v) = c.get("tables_version").and_then(|v| v.as_i64()) {
+            next_t = next_t.max(v);
+        }
+    }
+
+    if next_s != local_s || next_st != local_st || next_c != local_c || next_t != local_t {
+        if let Err(e) = state.db.save_cursors(next_s, next_st, next_c, next_t) {
+            tracing::error!("failed to persist sync cursors: {e}");
+        }
     }
     if updated {
-        let _ = state.db.add_sync_log("CONFIG_SYNC", "SUCCESS", "Synced outlet settings & staff profiles", now);
+        let label = if force_full { "Full config & staff resync completed" } else { "Synced outlet settings & staff profiles" };
+        let _ = state.db.add_sync_log("CONFIG_SYNC", "SUCCESS", label, now);
         state.emit_local("CONFIG_UPDATED");
     }
     Ok(updated)
@@ -270,34 +368,41 @@ pub(crate) fn spawn_realtime_sse_daemon(state: AppState) {
                 .header("x-device-timestamp", now.to_string())
                 .header("x-device-signature", pop_sig)
                 .header("accept", "text/event-stream")
+                .header("accept-encoding", "identity")
+                .header("cache-control", "no-cache")
                 .send()
                 .await
             {
                 Ok(r) => r,
-                Err(_) => {
+                Err(e) => {
+                    tracing::warn!("SSE connect failed: {e}");
                     state.realtime_connected.store(false, Ordering::Relaxed);
                     state.emit_local("REALTIME_DISCONNECTED");
-                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    tokio::time::sleep(Duration::from_secs(jitter_secs(backoff_secs))).await;
                     backoff_secs = (backoff_secs * 2).min(30);
                     continue;
                 }
             };
 
             if resp.status() == reqwest::StatusCode::FORBIDDEN || resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                tracing::warn!("SSE rejected with status {}", resp.status());
                 state.realtime_connected.store(false, Ordering::Relaxed);
                 let _ = perform_heartbeat(&state).await;
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::time::sleep(Duration::from_secs(jitter_secs(5))).await;
                 continue;
             }
             if !resp.status().is_success() {
+                tracing::warn!("SSE stream returned HTTP {}", resp.status());
                 state.realtime_connected.store(false, Ordering::Relaxed);
-                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                tokio::time::sleep(Duration::from_secs(jitter_secs(backoff_secs))).await;
                 backoff_secs = (backoff_secs * 2).min(30);
                 continue;
             }
 
             backoff_secs = 2;
             state.realtime_connected.store(true, Ordering::Relaxed);
+            state.cloud_reachable.store(true, Ordering::Relaxed);
+            state.set_last_error(None);
             state.emit_local("REALTIME_CONNECTED");
 
             let mut resp = resp;
@@ -313,9 +418,17 @@ pub(crate) fn spawn_realtime_sse_daemon(state: AppState) {
                     buf.drain(..=pos);
                     if let Some(data) = line.strip_prefix("data:") {
                         let data = data.trim();
-                        if !data.is_empty() && !data.contains("\"CONNECTED\"") {
+                        if data.is_empty() || data.contains("\"CONNECTED\"") {
+                            continue;
+                        }
+                        // Smart dispatch: avoid wasteful license signing on pure config/staff pushes.
+                        if data.contains("\"SETTINGS_UPDATED\"") || data.contains("\"STAFF_UPDATED\"") {
+                            let _ = perform_delta_pull(&state, false).await;
+                        } else if data.contains("\"RESYNC\"") {
                             let _ = perform_heartbeat(&state).await;
-                            let _ = perform_delta_pull(&state).await;
+                            let _ = perform_delta_pull(&state, false).await;
+                        } else {
+                            let _ = perform_heartbeat(&state).await;
                         }
                     }
                 }
@@ -323,7 +436,7 @@ pub(crate) fn spawn_realtime_sse_daemon(state: AppState) {
 
             state.realtime_connected.store(false, Ordering::Relaxed);
             state.emit_local("REALTIME_DISCONNECTED");
-            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            tokio::time::sleep(Duration::from_secs(jitter_secs(backoff_secs))).await;
             backoff_secs = (backoff_secs * 2).min(30);
         }
     });
@@ -331,9 +444,9 @@ pub(crate) fn spawn_realtime_sse_daemon(state: AppState) {
 
 pub(crate) fn spawn_background_daemon(state: AppState) {
     tokio::spawn(async move {
-        // Initial boot sync 5 seconds after startup
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let mut backoff_secs = 30u64;
+        // Initial boot sync 3 seconds after startup
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut backoff_secs = 10u64;
         loop {
             let should_sync = state
                 .db
@@ -358,17 +471,22 @@ pub(crate) fn spawn_background_daemon(state: AppState) {
 
                 match perform_heartbeat(&state).await {
                     Ok((true, _)) => {
-                        let _ = perform_delta_pull(&state).await;
-                        backoff_secs = 30;
+                        backoff_secs = 10;
                     }
                     Ok((false, _)) | Err(_) => {
-                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                        backoff_secs = (backoff_secs * 2).min(HEARTBEAT_INTERVAL_SECS);
+                        tokio::time::sleep(Duration::from_secs(jitter_secs(backoff_secs))).await;
+                        backoff_secs = (backoff_secs * 2).min(120);
                         continue;
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_secs(HEARTBEAT_INTERVAL_SECS)).await;
+            // Adaptive polling: 5 min when SSE is down, 15 min while live SSE push is active.
+            let next_interval = if state.realtime_connected.load(Ordering::Relaxed) {
+                HEARTBEAT_INTERVAL_LIVE_SECS
+            } else {
+                HEARTBEAT_INTERVAL_FALLBACK_SECS
+            };
+            tokio::time::sleep(Duration::from_secs(next_interval)).await;
         }
     });
 }

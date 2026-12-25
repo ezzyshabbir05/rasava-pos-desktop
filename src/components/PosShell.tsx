@@ -71,7 +71,8 @@ export interface PosShellProps {
   deviceCode: string;
   deviceName: string;
   session: StaffSession | null;
-  realtimeConnected: boolean;
+  syncState: 'LIVE' | 'ONLINE' | 'OFFLINE';
+  lastSyncError?: string | null;
   bridgeState: BridgeLifecycleState;
   clockSkewSecs: number;
   licenseState: string;
@@ -272,7 +273,8 @@ export function PosShell({
   deviceCode,
   deviceName,
   session,
-  realtimeConnected,
+  syncState,
+  lastSyncError,
   bridgeState,
   clockSkewSecs,
   licenseState,
@@ -289,7 +291,7 @@ export function PosShell({
 }: PosShellProps) {
   const groups: Array<Exclude<NavGroupId, 'system'>> = ['floor', 'guests', 'backoffice'];
   const showBanner =
-    bridgeState !== 'ready' || clockSkewSecs > 300 || licenseState === 'GRACE_PERIOD' || !realtimeConnected;
+    bridgeState !== 'ready' || clockSkewSecs > 300 || licenseState === 'GRACE_PERIOD' || syncState === 'OFFLINE';
 
   return (
     <AppShell
@@ -332,12 +334,15 @@ export function PosShell({
                 }
               />
             )}
-            {!realtimeConnected && bridgeState === 'ready' && (
+            {syncState === 'OFFLINE' && bridgeState === 'ready' && (
               <Banner
                 status="info"
                 container="section"
                 title="Offline Mode — Local SQLite Active"
-                description="Billing continues locally. Live sync will resume automatically when internet returns."
+                description={lastSyncError || 'Billing continues locally. Live sync will resume automatically when Rasava Cloud is reachable.'}
+                endContent={
+                  <Button label="Retry Sync" size="sm" variant="secondary" isLoading={syncBusy} clickAction={onSyncNow} />
+                }
               />
             )}
           </VStack>

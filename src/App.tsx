@@ -57,7 +57,16 @@ interface LocalStatus {
   license_state: string;
   revoked_reason?: string | null;
   days_remaining?: number;
+  sync_state?: 'LIVE' | 'ONLINE' | 'OFFLINE';
   realtime_connected?: boolean;
+  cloud_reachable?: boolean;
+  last_sync_error?: string | null;
+  sync_cursors?: {
+    settings_version: number;
+    staff_version: number;
+    catalog_version: number;
+    tables_version: number;
+  };
   clock_skew_secs?: number;
   staff_count?: number;
   lease_kid?: string;
@@ -275,11 +284,14 @@ export default function App() {
     }
   }
 
-  async function handleSyncNow() {
+  async function handleSyncNow(forceFull = false) {
     if (!electron) return;
     setSyncBusy(true);
     try {
-      const res = await electron.bridge<LocalStatus>('/local/sync', { method: 'POST' });
+      const res = await electron.bridge<LocalStatus>('/local/sync', {
+        method: 'POST',
+        body: forceFull ? { force_full: true } : undefined,
+      });
       if (!res.ok || !res.data) {
         toast({ type: 'error', body: res.error?.message || 'Sync failed' });
         return;
@@ -325,6 +337,9 @@ export default function App() {
       setConfig(null);
       setLogs([]);
       setStaffSession(null);
+      setSyncCode('');
+      setPreview(null);
+      setPairError(null);
       setConfirmUnlink(false);
       setUnlinkNeedsForce(null);
       toast({ type: 'info', body: 'This PC has been unlinked.' });
@@ -487,38 +502,85 @@ export default function App() {
     status.license_state,
   );
 
+  const unlinkDialog = (
+    <Dialog
+      isOpen={confirmUnlink}
+      onOpenChange={(open) => {
+        setConfirmUnlink(open);
+        if (!open) setUnlinkNeedsForce(null);
+      }}
+      width={440}
+      purpose="form"
+    >
+      <VStack gap={4}>
+        <DialogHeader
+          title="Unlink This PC?"
+          subtitle="Clears local device identity, DPAPI keys, staff cache, and license lease."
+          onOpenChange={(open) => {
+            setConfirmUnlink(open);
+            if (!open) setUnlinkNeedsForce(null);
+          }}
+        />
+        {unlinkNeedsForce && (
+          <Banner status="warning" title="Offline Unlink Warning" description={unlinkNeedsForce} />
+        )}
+        <HStack justify="end" gap={2}>
+          <Button label="Cancel" variant="secondary" onClick={() => setConfirmUnlink(false)} />
+          {unlinkNeedsForce ? (
+            <Button
+              label="Force Offline Unlink"
+              variant="destructive"
+              isLoading={unlinkBusy}
+              clickAction={() => handleUnlink(true)}
+            />
+          ) : (
+            <Button
+              label="Unlink PC"
+              variant="destructive"
+              isLoading={unlinkBusy}
+              clickAction={() => handleUnlink(false)}
+            />
+          )}
+        </HStack>
+      </VStack>
+    </Dialog>
+  );
+
   // 2. Hard License / Security Lock Screen
   if (isLocked) {
     return (
-      <LoginBackground>
-        <Layout
-          height="fill"
-          style={{ background: 'transparent' }}
-          header={<WindowTitleBar surfaceMode="transparent" />}
-          content={
-            <LayoutContent padding={0} isScrollable={false}>
-              <Center axis="both" padding={6} height="100%">
-                <Card padding={6} width="100%" maxWidth={480} elevation="low">
-                  <VStack gap={4} hAlign="center">
-                    <Icon icon={ShieldAlert} size="lg" color="error" />
-                    <Heading level={3}>{outlet.trade_name}</Heading>
-                    <Token label={status.license_state} color="red" />
-                    <Banner
-                      status="error"
-                      title="Terminal Locked"
-                      description={status.revoked_reason || 'Please check license online or contact support.'}
-                    />
-                    <HStack gap={2}>
-                      <Button label="Check License Online" variant="primary" isLoading={syncBusy} clickAction={handleSyncNow} />
-                      <Button label="Unlink This PC" variant="secondary" onClick={() => setConfirmUnlink(true)} />
-                    </HStack>
-                  </VStack>
-                </Card>
-              </Center>
-            </LayoutContent>
-          }
-        />
-      </LoginBackground>
+      <>
+        <LoginBackground>
+          <Layout
+            height="fill"
+            style={{ background: 'transparent' }}
+            header={<WindowTitleBar surfaceMode="transparent" />}
+            content={
+              <LayoutContent padding={0} isScrollable={false}>
+                <Center axis="both" padding={6} height="100%">
+                  <Card padding={6} width="100%" maxWidth={480} elevation="low">
+                    <VStack gap={4} hAlign="center">
+                      <Icon icon={ShieldAlert} size="lg" color="error" />
+                      <Heading level={3}>{outlet.trade_name}</Heading>
+                      <Token label={status.license_state} color="red" />
+                      <Banner
+                        status="error"
+                        title="Terminal Locked"
+                        description={status.revoked_reason || 'Please check license online or contact support.'}
+                      />
+                      <HStack gap={2}>
+                        <Button label="Check License Online" variant="primary" isLoading={syncBusy} clickAction={() => handleSyncNow(false)} />
+                        <Button label="Unlink This PC" variant="secondary" onClick={() => setConfirmUnlink(true)} />
+                      </HStack>
+                    </VStack>
+                  </Card>
+                </Center>
+              </LayoutContent>
+            }
+          />
+        </LoginBackground>
+        {unlinkDialog}
+      </>
     );
   }
 
@@ -552,13 +614,17 @@ export default function App() {
   ];
 
   // 4. Exact Rasava-The-Great PosShell Workspace
+  const effectiveSyncState: 'LIVE' | 'ONLINE' | 'OFFLINE' =
+    status.sync_state ?? (status.realtime_connected ? 'LIVE' : status.cloud_reachable ? 'ONLINE' : 'OFFLINE');
+
   return (
     <PosShell
       outletName={outlet.trade_name}
       deviceCode={device.device_code}
       deviceName={device.device_name}
       session={staffSession}
-      realtimeConnected={Boolean(status.realtime_connected)}
+      syncState={effectiveSyncState}
+      lastSyncError={status.last_sync_error}
       bridgeState={bridgeState}
       clockSkewSecs={status.clock_skew_secs ?? 0}
       licenseState={status.license_state}
@@ -566,7 +632,7 @@ export default function App() {
       activeRoute={route}
       syncBusy={syncBusy}
       onSelectRoute={setRoute}
-      onSyncNow={() => void handleSyncNow()}
+      onSyncNow={() => void handleSyncNow(false)}
       onRestartBridge={() => void electron.restartBridge()}
       onOpenUnlink={() => setConfirmUnlink(true)}
       onSessionChanged={setStaffSession}
@@ -598,8 +664,20 @@ export default function App() {
             endContent={
               <HStack gap={2} vAlign="center">
                 <Token
-                  label={status.realtime_connected ? 'Live Sync' : 'Offline Mode'}
-                  color={status.realtime_connected ? 'green' : 'yellow'}
+                  label={
+                    effectiveSyncState === 'LIVE'
+                      ? 'Live Sync'
+                      : effectiveSyncState === 'ONLINE'
+                        ? 'Cloud Online'
+                        : 'Offline Mode'
+                  }
+                  color={
+                    effectiveSyncState === 'LIVE'
+                      ? 'green'
+                      : effectiveSyncState === 'ONLINE'
+                        ? 'blue'
+                        : 'yellow'
+                  }
                   size="sm"
                 />
                 <Button
@@ -608,7 +686,7 @@ export default function App() {
                   variant="secondary"
                   icon={<Icon icon={RefreshCw} size="sm" />}
                   isLoading={syncBusy}
-                  clickAction={handleSyncNow}
+                  clickAction={() => handleSyncNow(false)}
                 />
               </HStack>
             }
@@ -622,7 +700,7 @@ export default function App() {
                   status="info"
                   title="Add Your First Staff PIN on app.rasava.in"
                   description="Once you create a Manager or Cashier profile with a Quick PIN in the Owner Dashboard, this terminal automatically syncs it and enables offline PIN login."
-                  endContent={<Button label="Sync Now" size="sm" variant="secondary" clickAction={handleSyncNow} />}
+                  endContent={<Button label="Sync Now" size="sm" variant="secondary" clickAction={() => handleSyncNow(false)} />}
                 />
               </VStack>
             )}
@@ -639,7 +717,28 @@ export default function App() {
                         <MetadataListItem label="Plan">{lic.plan_name || '—'} · Valid until {formatUnixIST(lic.valid_until_utc)}</MetadataListItem>
                         <MetadataListItem label="Lease">{status.lease_kid || '—'} (v{status.lease_version ?? 1})</MetadataListItem>
                         <MetadataListItem label="Last Cloud Sync">{formatUnixDateTimeIST(lic.last_cloud_sync_utc)}</MetadataListItem>
+                        {status.sync_cursors && (
+                          <MetadataListItem label="Sync Versions">
+                            <Text type="code">
+                              settings v{status.sync_cursors.settings_version} · staff v{status.sync_cursors.staff_version}
+                            </Text>
+                          </MetadataListItem>
+                        )}
+                        {status.last_sync_error && (
+                          <MetadataListItem label="Last Error">
+                            <Token label={status.last_sync_error} color="red" size="sm" />
+                          </MetadataListItem>
+                        )}
                       </MetadataList>
+                      <HStack gap={2}>
+                        <Button
+                          label="Force Full Sync"
+                          size="sm"
+                          variant="secondary"
+                          isLoading={syncBusy}
+                          clickAction={() => handleSyncNow(true)}
+                        />
+                      </HStack>
                     </VStack>
                   </Card>
 
@@ -752,35 +851,7 @@ export default function App() {
         }
       />
 
-      <Dialog
-        isOpen={confirmUnlink}
-        onOpenChange={(open) => {
-          setConfirmUnlink(open);
-          if (!open) setUnlinkNeedsForce(null);
-        }}
-        width={440}
-        purpose="form"
-      >
-        <VStack gap={4}>
-          <DialogHeader
-            title="Unlink This PC?"
-            subtitle="Clears local device identity, DPAPI keys, staff cache, and license lease."
-            onOpenChange={(open) => {
-              setConfirmUnlink(open);
-              if (!open) setUnlinkNeedsForce(null);
-            }}
-          />
-          {unlinkNeedsForce && <Banner status="warning" title="Offline Unlink Warning" description={unlinkNeedsForce} />}
-          <HStack justify="end" gap={2}>
-            <Button label="Cancel" variant="secondary" onClick={() => setConfirmUnlink(false)} />
-            {unlinkNeedsForce ? (
-              <Button label="Force Offline Unlink" variant="destructive" isLoading={unlinkBusy} clickAction={() => handleUnlink(true)} />
-            ) : (
-              <Button label="Unlink PC" variant="destructive" isLoading={unlinkBusy} clickAction={() => handleUnlink(false)} />
-            )}
-          </HStack>
-        </VStack>
-      </Dialog>
+      {unlinkDialog}
     </PosShell>
   );
 }

@@ -622,6 +622,11 @@ impl LocalDb {
                     ],
                 )?;
             }
+            // Immediately invalidate local sessions for removed or deactivated staff members.
+            tx.execute(
+                "DELETE FROM staff_sessions WHERE staff_id NOT IN (SELECT id FROM staff_profiles WHERE is_active = 1)",
+                [],
+            )?;
         }
         tx.commit()?;
         Ok(())

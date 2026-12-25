@@ -35,7 +35,8 @@ use crate::sync::{
     CloudErrorEnvelope, CloudOutletSnapshot,
 };
 
-pub(crate) const HEARTBEAT_INTERVAL_SECS: u64 = 15 * 60;
+pub(crate) const HEARTBEAT_INTERVAL_LIVE_SECS: u64 = 15 * 60;
+pub(crate) const HEARTBEAT_INTERVAL_FALLBACK_SECS: u64 = 5 * 60;
 pub(crate) const DAILY_BACKUP_INTERVAL_SECS: i64 = 24 * 3600;
 pub(crate) const BACKUP_KEEP_COUNT: usize = 7;
 
@@ -49,16 +50,37 @@ pub(crate) struct AppState {
     pub db_integrity: String,
     pub clock_skew_secs: Arc<AtomicI64>,
     pub realtime_connected: Arc<AtomicBool>,
+    pub cloud_reachable: Arc<AtomicBool>,
+    pub last_sync_error: Arc<RwLock<Option<String>>>,
     pub app_update: Arc<RwLock<serde_json::Value>>,
     pub local_events: broadcast::Sender<serde_json::Value>,
     pub heartbeat_lock: Arc<tokio::sync::Mutex<()>>,
+    pub delta_pull_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
+    pub(crate) fn sync_state_str(&self) -> &'static str {
+        if self.realtime_connected.load(Ordering::Relaxed) {
+            "LIVE"
+        } else if self.cloud_reachable.load(Ordering::Relaxed) {
+            "ONLINE"
+        } else {
+            "OFFLINE"
+        }
+    }
+
+    pub(crate) fn set_last_error(&self, err: Option<String>) {
+        if let Ok(mut w) = self.last_sync_error.write() {
+            *w = err;
+        }
+    }
+
     pub(crate) fn emit_local(&self, event_type: &str) {
         let _ = self.local_events.send(serde_json::json!({
             "type": event_type,
+            "sync_state": self.sync_state_str(),
             "realtime_connected": self.realtime_connected.load(Ordering::Relaxed),
+            "cloud_reachable": self.cloud_reachable.load(Ordering::Relaxed),
             "ts": Utc::now().timestamp(),
         }));
     }
@@ -166,13 +188,24 @@ fn build_status_payload(state: &AppState) -> serde_json::Value {
         .read()
         .map(|v| v.clone())
         .unwrap_or_else(|_| serde_json::json!({ "status": "OK" }));
+    let last_sync_error = state.last_sync_error.read().ok().and_then(|v| v.clone());
+    let (settings_v, staff_v, catalog_v, tables_v) = state.db.load_cursors();
 
     serde_json::json!({
         "paired": true,
         "license_state": effective,
         "revoked_reason": revoked_reason,
         "days_remaining": days_remaining,
+        "sync_state": state.sync_state_str(),
         "realtime_connected": state.realtime_connected.load(Ordering::Relaxed),
+        "cloud_reachable": state.cloud_reachable.load(Ordering::Relaxed),
+        "last_sync_error": last_sync_error,
+        "sync_cursors": {
+            "settings_version": settings_v,
+            "staff_version": staff_v,
+            "catalog_version": catalog_v,
+            "tables_version": tables_v,
+        },
         "clock_skew_secs": state.clock_skew_secs.load(Ordering::Relaxed),
         "app_update": app_update,
         "staff_count": state.db.active_staff_count(),
@@ -372,23 +405,41 @@ async fn local_pair(
     state.db.save_pair_state(&ident, &outlet, &lic)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string()))?;
     let _ = state.db.add_sync_log("PAIR", "SUCCESS", &format!("Paired {} ({}) to {}", data.device_name, data.device_code, outlet.trade_name), server_ts);
-    let _ = perform_delta_pull(&state).await;
+    state.cloud_reachable.store(true, Ordering::Relaxed);
+    state.set_last_error(None);
+    let _ = perform_delta_pull(&state, true).await;
     state.emit_local("PAIRED");
     Ok(Json(build_status_payload(&state)))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct LocalSyncRequest {
+    #[serde(default)]
+    force_full: bool,
 }
 
 async fn local_sync(
     State(state): State<AppState>,
     headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<BridgeError>)> {
     require_bridge_token(&headers, &state.bridge_token)?;
+    let req: LocalSyncRequest = if body.is_empty() {
+        LocalSyncRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
     let (online, msg) = perform_heartbeat(&state).await?;
-    if online {
-        let _ = perform_delta_pull(&state).await;
+    if online && req.force_full {
+        let _ = perform_delta_pull(&state, true).await;
     }
     let mut payload = build_status_payload(&state);
     payload["online"] = serde_json::json!(online);
-    payload["sync_message"] = serde_json::json!(msg);
+    payload["sync_message"] = serde_json::json!(if req.force_full && online {
+        "Full sync completed".to_string()
+    } else {
+        msg
+    });
     Ok(Json(payload))
 }
 
@@ -474,26 +525,35 @@ async fn local_unlink(
     };
     let now = Utc::now().timestamp();
     if let Some(ident) = state.db.load_identity().ok().flatten() {
-        let url = format!("{}/api/v1/devices/unlink", DEFAULT_API_BASE_URL.trim_end_matches('/'));
-        let pop_sig = sign_device_pop(&ident.device_privkey_b64, &ident.device_id, now);
-        let mut req_builder = state
-            .http
-            .post(&url)
-            .bearer_auth(&ident.device_token)
-            .header("x-device-timestamp", now.to_string());
-        if let Some(sig) = pop_sig {
-            req_builder = req_builder.header("x-device-signature", sig);
-        }
-        let cloud_ok = match req_builder.send().await {
-            Ok(r) => r.status().is_success() || r.status() == reqwest::StatusCode::FORBIDDEN || r.status() == reqwest::StatusCode::UNAUTHORIZED,
-            Err(_) => false,
-        };
-        if !cloud_ok && !req.force_offline {
-            return Err(json_err(
-                StatusCode::CONFLICT,
-                "UNLINK_REQUIRES_ONLINE",
-                "Could not notify Rasava Cloud. Reconnect to unlink cleanly, or confirm force offline unlink (you will need to Revoke/Transfer on the dashboard).",
-            ));
+        // If already marked REVOKED or UNLINKED, cloud has already invalidated the token;
+        // wipe local state immediately even while offline.
+        if ident.device_status == "ACTIVE" {
+            let url = format!("{}/api/v1/devices/unlink", DEFAULT_API_BASE_URL.trim_end_matches('/'));
+            let pop_sig = sign_device_pop(&ident.device_privkey_b64, &ident.device_id, now);
+            let mut req_builder = state
+                .http
+                .post(&url)
+                .bearer_auth(&ident.device_token)
+                .header("x-device-timestamp", now.to_string());
+            if let Some(sig) = pop_sig {
+                req_builder = req_builder.header("x-device-signature", sig);
+            }
+            let cloud_ok = match req_builder.send().await {
+                Ok(r) => {
+                    r.status().is_success()
+                        || r.status() == reqwest::StatusCode::FORBIDDEN
+                        || r.status() == reqwest::StatusCode::UNAUTHORIZED
+                        || r.status() == reqwest::StatusCode::NOT_FOUND
+                }
+                Err(_) => false,
+            };
+            if !cloud_ok && !req.force_offline {
+                return Err(json_err(
+                    StatusCode::CONFLICT,
+                    "UNLINK_REQUIRES_ONLINE",
+                    "Could not notify Rasava Cloud. Reconnect to unlink cleanly, or confirm force offline unlink (you will need to Revoke/Transfer on the dashboard).",
+                ));
+            }
         }
     }
     state.db.wipe_pairing()
@@ -557,9 +617,12 @@ async fn main() -> Result<()> {
         db_integrity,
         clock_skew_secs: Arc::new(AtomicI64::new(0)),
         realtime_connected: Arc::new(AtomicBool::new(false)),
+        cloud_reachable: Arc::new(AtomicBool::new(false)),
+        last_sync_error: Arc::new(RwLock::new(None)),
         app_update: Arc::new(RwLock::new(serde_json::json!({ "status": "OK" }))),
         local_events: local_events_tx,
         heartbeat_lock: Arc::new(tokio::sync::Mutex::new(())),
+        delta_pull_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     spawn_background_daemon(state.clone());
     spawn_realtime_sse_daemon(state.clone());
