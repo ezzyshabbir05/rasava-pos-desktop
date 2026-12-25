@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, Menu, screen } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, screen } = require('electron');
 const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -6,13 +6,161 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 
-const DEFAULT_API_URL = process.env.RASAVA_API_URL || 'https://api.rasava.in';
 const isDev = !app.isPackaged;
 
 let bridgeProcess = null;
 let bridgePort = null;
 let bridgeToken = null;
 let mainWindow = null;
+let isQuitting = false;
+let bridgeRestartAttempts = 0;
+let bridgeRestartTimer = null;
+let bridgeState = 'starting';
+let localEventAbort = null;
+let localEventReconnectTimer = null;
+
+function startLocalEventStream() {
+  stopLocalEventStream();
+  if (!bridgePort || !bridgeToken || isQuitting) return;
+  const controller = new AbortController();
+  localEventAbort = controller;
+  const url = `http://127.0.0.1:${bridgePort}/local/events`;
+
+  (async () => {
+    try {
+      const res = await fetch(url, {
+        headers: { 'X-Bridge-Token': bridgeToken, Accept: 'text/event-stream' },
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body) return;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      while (!isQuitting && !controller.signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, idx).replace(/\r$/, '');
+          buf = buf.slice(idx + 1);
+          if (line.startsWith('data:')) {
+            const raw = line.slice(5).trim();
+            if (!raw) continue;
+            try {
+              const payload = JSON.parse(raw);
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('rasava:realtime-event', payload);
+              }
+            } catch {
+              // ignore malformed event line
+            }
+          }
+        }
+      }
+    } catch {
+      // aborted or bridge restarting
+    } finally {
+      if (localEventAbort === controller) {
+        localEventAbort = null;
+        if (!isQuitting && bridgeState === 'ready') {
+          if (localEventReconnectTimer) clearTimeout(localEventReconnectTimer);
+          localEventReconnectTimer = setTimeout(startLocalEventStream, 2000);
+        }
+      }
+    }
+  })();
+}
+
+function stopLocalEventStream() {
+  if (localEventReconnectTimer) {
+    clearTimeout(localEventReconnectTimer);
+    localEventReconnectTimer = null;
+  }
+  if (localEventAbort) {
+    try {
+      localEventAbort.abort();
+    } catch {
+      // ignore
+    }
+    localEventAbort = null;
+  }
+}
+
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+
+function logFilePath() {
+  return path.join(app.getPath('userData'), 'logs', 'rasava-orbit.log');
+}
+
+function appendLog(line) {
+  try {
+    const file = logFilePath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (fs.existsSync(file) && fs.statSync(file).size > MAX_LOG_BYTES) {
+      const rot2 = `${file}.2`;
+      const rot1 = `${file}.1`;
+      if (fs.existsSync(rot2)) fs.unlinkSync(rot2);
+      if (fs.existsSync(rot1)) fs.renameSync(rot1, rot2);
+      fs.renameSync(file, rot1);
+    }
+    fs.appendFileSync(file, `[${new Date().toISOString()}] ${line}\n`, 'utf8');
+  } catch {
+    // ignore logging failure
+  }
+}
+
+function readLogTail(lines = 80) {
+  try {
+    const file = logFilePath();
+    if (!fs.existsSync(file)) return [];
+    const all = fs.readFileSync(file, 'utf8').trim().split(/\r?\n/);
+    return all.slice(-lines);
+  } catch {
+    return [];
+  }
+}
+
+function settingsFilePath() {
+  return path.join(app.getPath('userData'), 'rasava-settings.json');
+}
+
+function readSettings() {
+  const defaults = { launchOnStartup: false, startInFullScreen: false };
+  try {
+    const file = settingsFilePath();
+    if (!fs.existsSync(file)) return defaults;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return {
+      launchOnStartup: Boolean(parsed.launchOnStartup),
+      startInFullScreen: Boolean(parsed.startInFullScreen),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function writeSettings(next) {
+  const clean = {
+    launchOnStartup: Boolean(next.launchOnStartup),
+    startInFullScreen: Boolean(next.startInFullScreen),
+  };
+  fs.mkdirSync(path.dirname(settingsFilePath()), { recursive: true });
+  fs.writeFileSync(settingsFilePath(), JSON.stringify(clean, null, 2), 'utf8');
+  try {
+    app.setLoginItemSettings({ openAtLogin: clean.launchOnStartup });
+  } catch {
+    // ignore on unsupported platforms
+  }
+  return clean;
+}
+
+function setBridgeState(next) {
+  bridgeState = next;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('rasava:bridge-state', next);
+  }
+}
 
 function windowStateFilePath() {
   return path.join(app.getPath('userData'), 'rasava-window-state.json');
@@ -96,7 +244,7 @@ function findFreePort() {
 }
 
 function resolveBridgeBinary() {
-  const binName = process.platform === 'win32' ? 'rasava-local-bridge.exe' : 'rasava-local-bridge';
+  const binName = process.platform === 'win32' ? 'rasava-pos-bridge.exe' : 'rasava-pos-bridge';
   if (app.isPackaged) {
     return path.join(process.resourcesPath, 'bin', binName);
   }
@@ -120,33 +268,86 @@ async function waitForHealth(port, timeoutMs = 10000) {
 }
 
 async function startLocalBridge() {
-  bridgePort = await findFreePort();
-  bridgeToken = crypto.randomBytes(32).toString('hex');
+  setBridgeState(bridgeRestartAttempts > 0 ? 'restarting' : 'starting');
+  if (!bridgePort) bridgePort = await findFreePort();
+  if (!bridgeToken) bridgeToken = crypto.randomBytes(32).toString('hex');
   const dataDir = path.join(app.getPath('userData'), 'local-db');
   const binary = resolveBridgeBinary();
+  if (!fs.existsSync(binary)) {
+    setBridgeState('failed');
+    appendLog(`ERROR bridge binary missing at ${binary}`);
+    throw new Error(`Local bridge binary not found at ${binary}`);
+  }
 
-  bridgeProcess = spawn(
+  const proc = spawn(
     binary,
     [
       '--port', String(bridgePort),
       '--token', bridgeToken,
       '--data-dir', dataDir,
-      '--api-url', DEFAULT_API_URL,
     ],
-    { stdio: isDev ? 'inherit' : 'ignore', windowsHide: true },
+    { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
   );
+  bridgeProcess = proc;
 
-  bridgeProcess.on('exit', (code) => {
-    bridgeProcess = null;
-    if (code !== 0 && code !== null) {
-      console.error(`rasava-local-bridge exited with code ${code}`);
+  proc.stdout?.on('data', (chunk) => {
+    const s = chunk.toString().trim();
+    if (s) appendLog(`bridge: ${s}`);
+  });
+  proc.stderr?.on('data', (chunk) => {
+    const s = chunk.toString().trim();
+    if (s) appendLog(`bridge-err: ${s}`);
+  });
+
+  proc.on('exit', (code) => {
+    if (bridgeProcess === proc) bridgeProcess = null;
+    if (isQuitting) return;
+    appendLog(`WARN rasava-pos-bridge exited unexpectedly (code=${code})`);
+    if (bridgeRestartAttempts >= 5) {
+      setBridgeState('failed');
+      appendLog('ERROR rasava-pos-bridge exceeded max auto-restart attempts');
+      return;
     }
+    setBridgeState('restarting');
+    bridgeRestartAttempts += 1;
+    const delayMs = Math.min(1000 * bridgeRestartAttempts, 5000);
+    if (bridgeRestartTimer) clearTimeout(bridgeRestartTimer);
+    bridgeRestartTimer = setTimeout(() => {
+      if (isQuitting) return;
+      void startLocalBridge().catch((err) => {
+        appendLog(`ERROR bridge auto-restart failed: ${err.message}`);
+        setBridgeState('failed');
+      });
+    }, delayMs);
   });
 
   await waitForHealth(bridgePort);
+  bridgeRestartAttempts = 0;
+  setBridgeState('ready');
+  appendLog('INFO rasava-pos-bridge ready');
+  startLocalEventStream();
 }
 
-function stopLocalBridge() {
+async function killExistingBridgeGracefully() {
+  stopLocalEventStream();
+  if (bridgeRestartTimer) {
+    clearTimeout(bridgeRestartTimer);
+    bridgeRestartTimer = null;
+  }
+  const proc = bridgeProcess;
+  if (bridgePort && bridgeToken && proc) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1500);
+      await fetch(`http://127.0.0.1:${bridgePort}/local/shutdown`, {
+        method: 'POST',
+        headers: { 'X-Bridge-Token': bridgeToken },
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timer));
+    } catch {
+      // best effort before terminating process
+    }
+  }
   if (bridgeProcess) {
     try {
       bridgeProcess.kill();
@@ -155,6 +356,19 @@ function stopLocalBridge() {
     }
     bridgeProcess = null;
   }
+}
+
+function stopLocalBridge(event) {
+  if (isQuitting) return;
+  isQuitting = true;
+  if (event && typeof event.preventDefault === 'function') {
+    event.preventDefault();
+    void killExistingBridgeGracefully().finally(() => {
+      app.exit(0);
+    });
+    return;
+  }
+  void killExistingBridgeGracefully();
 }
 
 function installAppMenu() {
@@ -206,8 +420,9 @@ function createWindow() {
     },
   });
 
+  const savedSettings = readSettings();
   if (winState.isMaximized) mainWindow.maximize();
-  if (winState.isFullScreen) mainWindow.setFullScreen(true);
+  if (winState.isFullScreen || savedSettings.startInFullScreen) mainWindow.setFullScreen(true);
 
   let persistTimer = null;
   const schedulePersist = () => {
@@ -235,9 +450,48 @@ function createWindow() {
 ipcMain.handle('rasava:meta', () => ({
   appVersion: app.getVersion(),
   osInfo: `${os.type()} ${os.release()} (${os.arch()})`,
-  defaultDeviceName: os.hostname() || 'POS-Counter-1',
-  defaultApiUrl: DEFAULT_API_URL,
 }));
+
+ipcMain.handle('rasava:get-settings', () => readSettings());
+ipcMain.handle('rasava:save-settings', (_event, next) => writeSettings(next || {}));
+ipcMain.handle('rasava:bridge-state', () => bridgeState);
+ipcMain.handle('rasava:restart-bridge', async () => {
+  bridgeRestartAttempts = 0;
+  try {
+    await killExistingBridgeGracefully();
+    await startLocalBridge();
+    return { ok: true, state: bridgeState };
+  } catch (err) {
+    return { ok: false, state: bridgeState, error: err instanceof Error ? err.message : 'Restart failed' };
+  }
+});
+ipcMain.handle('rasava:export-diagnostics', async () => {
+  if (!bridgePort || !bridgeToken) return { ok: false, error: 'Local bridge not ready' };
+  try {
+    const res = await fetch(`http://127.0.0.1:${bridgePort}/local/diagnostics`, {
+      headers: { 'X-Bridge-Token': bridgeToken },
+    });
+    const diag = await res.json();
+    diag.electron = {
+      app_version: app.getVersion(),
+      platform: process.platform,
+      arch: process.arch,
+      bridge_state: bridgeState,
+      settings: readSettings(),
+      log_tail: readLogTail(80),
+    };
+    const save = await dialog.showSaveDialog(mainWindow, {
+      title: 'Export Rasava Diagnostics',
+      defaultPath: `rasava-diagnostics-${new Date().toISOString().slice(0, 10)}.json`,
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (save.canceled || !save.filePath) return { ok: false, canceled: true };
+    fs.writeFileSync(save.filePath, JSON.stringify(diag, null, 2), 'utf8');
+    return { ok: true, filePath: save.filePath };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Export failed' };
+  }
+});
 
 ipcMain.handle('rasava:window-state', () => ({
   isFullScreen: mainWindow ? mainWindow.isFullScreen() : false,
@@ -317,8 +571,7 @@ if (!singleInstanceLock) {
   });
 }
 
-app.on('before-quit', stopLocalBridge);
+app.on('before-quit', (event) => stopLocalBridge(event));
 app.on('window-all-closed', () => {
-  stopLocalBridge();
   if (process.platform !== 'darwin') app.quit();
 });

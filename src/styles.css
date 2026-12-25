@@ -46,6 +46,7 @@
     color: var(--color-on-error) !important;
   }
 
+  /* Suppress Astryx ephemeral arrow-key navigation hint popovers */
   [popover="manual"][role="none"]:has(> span[aria-hidden="true"] kbd) {
     display: none !important;
   }

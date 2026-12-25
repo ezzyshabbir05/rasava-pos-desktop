@@ -1,8 +1,9 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use thiserror::Error;
 use uuid::Uuid;
@@ -10,7 +11,7 @@ use uuid::Uuid;
 /// Live Rasava Cloud Ed25519 public key (safe to embed in client binary).
 /// Supports adding future `kid` entries for zero-downtime key rotation.
 pub const PINNED_SERVER_KID: &str = "rasava-ed25519-v1";
-pub const PINNED_SERVER_PUBKEY_B64: &str = "FlM8PRjWUuxbEDX1zg-0Zj0vU2mqb1VS-v25vG21io8";
+pub const PINNED_SERVER_PUBKEY_B64: &str = "gAQmOJF2QvtZDjOK6_Oe0-u99mybTdoa5jqaxTJ3BPQ";
 pub const DEFAULT_API_BASE_URL: &str = "https://api.rasava.in";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +81,76 @@ pub fn generate_device_keypair_b64() -> (String, String) {
     )
 }
 
+/// Signs a heartbeat Proof-of-Possession challenge (`"{ts}.{device_id}"`).
+pub fn sign_device_pop(priv_b64: &str, device_id: &str, ts: i64) -> Option<String> {
+    let raw = URL_SAFE_NO_PAD.decode(priv_b64.trim()).ok()?;
+    let bytes: [u8; 32] = raw.try_into().ok()?;
+    let sk = SigningKey::from_bytes(&bytes);
+    let sig = sk.sign(format!("{ts}.{device_id}").as_bytes());
+    Some(URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+}
+
+/// Computes a salted SHA-256 hardware fingerprint hash without ever sending raw OS IDs.
+pub fn hardware_fingerprint_hash() -> String {
+    let raw = read_os_machine_id().unwrap_or_else(|| {
+        format!(
+            "{}:{}:{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "unknown".into())
+        )
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(b"rasava:hw:v1:");
+    hasher.update(raw.trim().as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn read_os_machine_id() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Cryptography",
+                "/v",
+                "MachineGuid",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if line.contains("MachineGuid") {
+                    return line.split_whitespace().last().map(|s| s.to_string());
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/etc/machine-id")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        None
+    }
+}
+
 pub fn verifying_key_from_b64(b64: &str) -> Result<VerifyingKey, LeaseError> {
     let raw = URL_SAFE_NO_PAD
         .decode(b64.trim())
@@ -90,17 +161,40 @@ pub fn verifying_key_from_b64(b64: &str) -> Result<VerifyingKey, LeaseError> {
     VerifyingKey::from_bytes(&bytes).map_err(|e| LeaseError::KeyError(e.to_string()))
 }
 
+pub fn is_pinned_server_key_valid(kid: &str, pub_b64: &str) -> bool {
+    if kid == PINNED_SERVER_KID {
+        return pub_b64.trim() == PINNED_SERVER_PUBKEY_B64;
+    }
+    verifying_key_from_b64(pub_b64).is_ok()
+}
+
+/// Builds the trusted verification keyset.
+/// SECURITY: The pinned production key (`PINNED_SERVER_KID`) can NEVER be overwritten
+/// by a response payload or a tampered SQLite row.
 pub fn default_trusted_keys(extra_kid: Option<&str>, extra_pub: Option<&str>) -> HashMap<String, VerifyingKey> {
     let mut keys = HashMap::new();
     if let Ok(vk) = verifying_key_from_b64(PINNED_SERVER_PUBKEY_B64) {
         keys.insert(PINNED_SERVER_KID.to_string(), vk);
     }
     if let (Some(kid), Some(pub_b64)) = (extra_kid, extra_pub) {
-        if let Ok(vk) = verifying_key_from_b64(pub_b64) {
-            keys.insert(kid.to_string(), vk);
+        if kid != PINNED_SERVER_KID {
+            if let Ok(vk) = verifying_key_from_b64(pub_b64) {
+                keys.insert(kid.to_string(), vk);
+            }
         }
     }
     keys
+}
+
+/// Normalizes and validates a 12-char unambiguous Base32 Sync Code before calling the cloud.
+pub fn is_valid_sync_code_format(raw: &str) -> bool {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let norm: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    norm.len() == 12 && norm.bytes().all(|b| ALPHABET.contains(&b))
 }
 
 pub fn verify_license_lease(
@@ -146,6 +240,31 @@ pub fn verify_license_lease(
         serde_json::from_slice(&p_bytes).map_err(|_| LeaseError::Malformed)?;
 
     Ok((header, claims))
+}
+
+/// Evaluates offline license state with tamper, identity-binding, and monotonic clock-rollback detection.
+pub fn evaluate_offline_state_bound(
+    lease_jwt: &str,
+    device_status: &str,
+    expected_device_id: &str,
+    expected_tenant_id: &str,
+    expected_outlet_id: &str,
+    last_seen_wall_utc: i64,
+    now_utc: i64,
+    trusted_keys: &HashMap<String, VerifyingKey>,
+) -> (&'static str, Option<LeaseHeader>, Option<LicenseLeaseClaims>, i64) {
+    let (state, hdr, claims, days_left) =
+        evaluate_offline_state(lease_jwt, device_status, last_seen_wall_utc, now_utc, trusted_keys);
+    if let Some(ref c) = claims {
+        if c.device_id.to_string() != expected_device_id
+            || c.tenant_id.to_string() != expected_tenant_id
+            || c.outlet_id.to_string() != expected_outlet_id
+            || c.device_role != DeviceRole::MasterPc
+        {
+            return ("TAMPERED_LOCK", hdr, None, 0);
+        }
+    }
+    (state, hdr, claims, days_left)
 }
 
 /// Evaluates offline license state with tamper + monotonic clock-rollback detection.
@@ -250,5 +369,48 @@ mod tests {
         let bad_p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&bad).unwrap());
         parts[1] = &bad_p;
         assert_eq!(evaluate_offline_state(&parts.join("."), "ACTIVE", now, now, &keys).0, "TAMPERED_LOCK");
+
+        // Identity binding prevents transplanting a valid lease from another outlet/PC
+        assert_eq!(
+            evaluate_offline_state_bound(
+                &jwt,
+                "ACTIVE",
+                &claims.device_id.to_string(),
+                &claims.tenant_id.to_string(),
+                &claims.outlet_id.to_string(),
+                now,
+                now + 60,
+                &keys
+            )
+            .0,
+            "ACTIVE"
+        );
+        assert_eq!(
+            evaluate_offline_state_bound(
+                &jwt,
+                "ACTIVE",
+                &Uuid::now_v7().to_string(),
+                &claims.tenant_id.to_string(),
+                &claims.outlet_id.to_string(),
+                now,
+                now + 60,
+                &keys
+            )
+            .0,
+            "TAMPERED_LOCK"
+        );
+
+        // Pinned production key cannot be overridden by an untrusted key with the same kid
+        assert!(!is_pinned_server_key_valid(PINNED_SERVER_KID, &pub_b64));
+        assert!(is_pinned_server_key_valid(PINNED_SERVER_KID, PINNED_SERVER_PUBKEY_B64));
+        let merged = default_trusted_keys(Some(PINNED_SERVER_KID), Some(&pub_b64));
+        assert_eq!(
+            merged.get(PINNED_SERVER_KID).unwrap().to_bytes(),
+            verifying_key_from_b64(PINNED_SERVER_PUBKEY_B64).unwrap().to_bytes()
+        );
+
+        assert!(is_valid_sync_code_format("ABCD-EFGH-JKLM"));
+        assert!(!is_valid_sync_code_format("0BCD-EFGH-JKLM"));
+        assert!(!is_valid_sync_code_format("ABCD-EFGH"));
     }
 }

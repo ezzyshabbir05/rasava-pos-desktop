@@ -17,4 +17,19 @@ contextBridge.exposeInMainWorld('rasavaElectron', {
     ipcRenderer.on('rasava:window-state', listener);
     return () => ipcRenderer.removeListener('rasava:window-state', listener);
   },
+  getSettings: () => ipcRenderer.invoke('rasava:get-settings'),
+  saveSettings: (next) => ipcRenderer.invoke('rasava:save-settings', next),
+  getBridgeState: () => ipcRenderer.invoke('rasava:bridge-state'),
+  restartBridge: () => ipcRenderer.invoke('rasava:restart-bridge'),
+  onBridgeStateChanged: (cb) => {
+    const listener = (_e, st) => cb(st);
+    ipcRenderer.on('rasava:bridge-state', listener);
+    return () => ipcRenderer.removeListener('rasava:bridge-state', listener);
+  },
+  onRealtimeEvent: (cb) => {
+    const listener = (_e, ev) => cb(ev);
+    ipcRenderer.on('rasava:realtime-event', listener);
+    return () => ipcRenderer.removeListener('rasava:realtime-event', listener);
+  },
+  exportDiagnostics: () => ipcRenderer.invoke('rasava:export-diagnostics'),
 });

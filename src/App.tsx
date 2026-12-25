@@ -1,58 +1,66 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { AppShell } from '@astryxdesign/core/AppShell';
 import { AspectRatio } from '@astryxdesign/core/AspectRatio';
-import { Avatar } from '@astryxdesign/core/Avatar';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Center } from '@astryxdesign/core/Center';
-import { Collapsible } from '@astryxdesign/core/Collapsible';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
-import { DropdownMenu, DropdownMenuDivider, DropdownMenuItem } from '@astryxdesign/core/DropdownMenu';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { FormLayout } from '@astryxdesign/core/FormLayout';
 import { Grid } from '@astryxdesign/core/Grid';
 import { Icon } from '@astryxdesign/core/Icon';
-import { HStack, Layout, LayoutContent, LayoutHeader, StackItem, VStack } from '@astryxdesign/core/Layout';
-import { Link } from '@astryxdesign/core/Link';
+import { HStack, Layout, LayoutContent, StackItem, VStack } from '@astryxdesign/core/Layout';
 import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
 import { Section } from '@astryxdesign/core/Section';
-import { SideNav, SideNavItem, SideNavSection, useSideNavCollapse } from '@astryxdesign/core/SideNav';
+import { Switch } from '@astryxdesign/core/Switch';
 import { Table, pixel, proportional, type TableColumn } from '@astryxdesign/core/Table';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import { Token } from '@astryxdesign/core/Token';
 import {
+  BookOpenText,
+  CalendarClock,
+  ClipboardList,
+  Clock,
   Database,
-  History,
+  Download,
+  Flame,
   KeyRound,
-  Moon,
   RefreshCw,
-  Settings,
   ShieldAlert,
-  Store,
-  Sun,
-  Unlink,
-  Wifi,
-  WifiOff,
+  Users,
+  UtensilsCrossed,
 } from 'lucide-react';
+import { PosShell } from './components/PosShell.tsx';
 import { LoginBackground } from './components/LoginBackground.tsx';
 import { LogoLoading } from './components/LogoLoading.tsx';
+import { StaffLoginPage } from './components/StaffLoginPage.tsx';
 import { WindowTitleBar } from './components/WindowTitleBar.tsx';
+import { WorkspaceHeader } from './components/WorkspaceHeader.tsx';
 import { RasavaLogo } from './icons.tsx';
-import { useThemeMode } from './lib/theme.tsx';
+import { formatUnixDateTimeIST, formatUnixIST } from './lib/format.ts';
+import type { StaffSession, WorkspaceRouteId } from './lib/permissions.ts';
+import type { BridgeLifecycleState, DesktopSettings } from './vite-env.d.ts';
 
 const COVER_IMAGE_URL = './Rasava_Login_Image.png';
+
+interface BackupInfo {
+  file_name: string;
+  size_bytes: number;
+  created_at: number;
+}
 
 interface LocalStatus {
   paired: boolean;
   license_state: string;
-  default_api_url?: string;
-  api_base_url?: string;
+  revoked_reason?: string | null;
   days_remaining?: number;
-  lease_kid?: string | null;
+  realtime_connected?: boolean;
+  clock_skew_secs?: number;
+  staff_count?: number;
+  lease_kid?: string;
   lease_version?: number;
   online?: boolean;
   sync_message?: string;
@@ -77,10 +85,7 @@ interface LocalStatus {
     state_name: string;
     pincode: string;
     phone: string;
-    timezone: string;
-    financial_year_start: number;
     day_cutoff_hour: number;
-    synced_at: number;
   };
   license?: {
     plan_code: string | null;
@@ -94,7 +99,42 @@ interface LocalStatus {
     path: string;
     journal_mode: string;
     size_bytes: number;
+    integrity?: string;
+    last_backup?: BackupInfo | null;
   };
+}
+
+interface PairPreview {
+  outlet_id: string;
+  outlet_code: string;
+  trade_name: string;
+  city: string;
+  state_name: string;
+  device_code: string;
+  device_name: string;
+  role: string;
+  is_transfer: boolean;
+  replaces_device_code?: string | null;
+}
+
+interface LocalConfig {
+  outlet_settings: {
+    gst_registration_type: string;
+    tax_pricing_mode: string;
+    round_off_mode: string;
+    discount_base: string;
+    invoice_number_template: string;
+    kot_prefix: string;
+    kds_warning_min: number;
+    kds_overdue_min: number;
+    require_manager_pin_for_cancel: boolean;
+    require_manager_pin_for_reprint: boolean;
+  } | null;
+  tax_groups: Array<{ id: string; name: string; tax_regime: string }>;
+  kitchen_stations: Array<{ id: string; code: string; name: string }>;
+  cooking_instructions: Array<{ id: string; text: string }>;
+  staff_count: number;
+  roles_count: number;
 }
 
 interface SyncLogRow extends Record<string, unknown> {
@@ -105,135 +145,43 @@ interface SyncLogRow extends Record<string, unknown> {
   created_at: number;
 }
 
-type DesktopTab = 'overview' | 'logs' | 'device';
-type TokenColor = 'default' | 'red' | 'orange' | 'yellow' | 'green' | 'teal' | 'cyan' | 'blue' | 'purple' | 'pink' | 'gray';
-
-function formatUnixIST(unixSec?: number | null): string {
-  if (!unixSec) return '—';
-  return new Intl.DateTimeFormat('en-IN', {
-    timeZone: 'Asia/Kolkata',
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-  }).format(new Date(unixSec * 1000));
-}
-
-function formatUnixDateTimeIST(unixSec?: number | null): string {
-  if (!unixSec) return '—';
-  return new Intl.DateTimeFormat('en-IN', {
-    timeZone: 'Asia/Kolkata',
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  }).format(new Date(unixSec * 1000));
-}
-
-function stateBadge(state: string): { label: string; color: TokenColor } {
-  switch (state) {
-    case 'ACTIVE':
-      return { label: 'Active', color: 'green' };
-    case 'GRACE_PERIOD':
-      return { label: 'Grace Period', color: 'yellow' };
-    case 'EXPIRED_LOCK':
-      return { label: 'Expired', color: 'red' };
-    case 'SUSPENDED':
-      return { label: 'Suspended', color: 'purple' };
-    case 'REVOKED':
-      return { label: 'Revoked', color: 'red' };
-    case 'CLOCK_TAMPER_LOCK':
-      return { label: 'Clock Tampered', color: 'red' };
-    case 'TAMPERED_LOCK':
-      return { label: 'Signature Invalid', color: 'red' };
-    default:
-      return { label: state, color: 'gray' };
-  }
-}
-
-function TerminalUserMenu({
-  outletName,
-  deviceName,
-  deviceCode,
-  onSyncNow,
-  onOpenUnlink,
-}: {
-  outletName: string;
-  deviceName: string;
-  deviceCode: string;
-  onSyncNow: () => void;
-  onOpenUnlink: () => void;
-}) {
-  const { mode, toggleMode } = useThemeMode();
-  const { isCollapsed } = useSideNavCollapse();
-
-  return (
-    <DropdownMenu
-      placement={isCollapsed ? 'end' : 'above'}
-      alignment="start"
-      menuWidth={260}
-      renderTrigger={(triggerProps) => (
-        <Avatar name={outletName} size={28} shape="circle" {...triggerProps} />
-      )}
-      header={
-        <HStack gap={3} vAlign="center" paddingInline={2} paddingBlock={1.5}>
-          <Avatar name={outletName} size={40} shape="circle" />
-          <VStack gap={0.5} style={{ minWidth: 0, flex: 1 }}>
-            <Text weight="semibold" maxLines={1}>
-              {outletName}
-            </Text>
-            <Text type="label" color="secondary" maxLines={1}>
-              {deviceName} · {deviceCode}
-            </Text>
-          </VStack>
-        </HStack>
-      }
-    >
-      <DropdownMenuDivider />
-      <DropdownMenuItem icon={RefreshCw} label="Sync License Now" onClick={onSyncNow} />
-      <DropdownMenuItem
-        icon={mode === 'dark' ? Sun : Moon}
-        label={mode === 'dark' ? 'Light Mode' : 'Dark Mode'}
-        onClick={toggleMode}
-      />
-      <DropdownMenuDivider />
-      <DropdownMenuItem
-        icon={Unlink}
-        label="Unlink This PC"
-        variant="destructive"
-        onClick={onOpenUnlink}
-      />
-    </DropdownMenu>
-  );
-}
-
 export default function App() {
   const toast = useToast();
   const electron = window.rasavaElectron;
 
   const [booting, setBooting] = useState(true);
   const [status, setStatus] = useState<LocalStatus | null>(null);
+  const [config, setConfig] = useState<LocalConfig | null>(null);
   const [logs, setLogs] = useState<SyncLogRow[]>([]);
-  const [tab, setTab] = useState<DesktopTab>('overview');
-  const [busy, setBusy] = useState(false);
+  const [staffSession, setStaffSession] = useState<StaffSession | null>(null);
+  const [route, setRoute] = useState<WorkspaceRouteId>('tables');
 
-  // Pair form
+  const [pairBusy, setPairBusy] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [unlinkBusy, setUnlinkBusy] = useState(false);
+
   const [syncCode, setSyncCode] = useState('');
-  const [deviceName, setDeviceName] = useState('Main Counter PC');
-  const [apiUrl, setApiUrl] = useState('https://api.rasava.in');
+  const [preview, setPreview] = useState<PairPreview | null>(null);
+  const [pairError, setPairError] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState('0.1.0');
   const [osInfo, setOsInfo] = useState('');
-  const [pairError, setPairError] = useState<string | null>(null);
   const [confirmUnlink, setConfirmUnlink] = useState(false);
+  const [unlinkNeedsForce, setUnlinkNeedsForce] = useState<string | null>(null);
+  const [bridgeState, setBridgeState] = useState<BridgeLifecycleState>('ready');
+  const [settings, setSettings] = useState<DesktopSettings>({ launchOnStartup: false, startInFullScreen: false });
 
-  const loadStatus = useCallback(async () => {
+  const loadAll = useCallback(async () => {
     if (!electron) return;
     const res = await electron.bridge<LocalStatus>('/local/status');
     if (res.ok && res.data) {
       setStatus(res.data);
       if (res.data.paired) {
-        const logRes = await electron.bridge<{ logs: SyncLogRow[] }>('/local/sync-logs');
+        const [cfgRes, logRes] = await Promise.all([
+          electron.bridge<LocalConfig>('/local/config'),
+          electron.bridge<{ logs: SyncLogRow[] }>('/local/sync-logs'),
+        ]);
+        if (cfgRes.ok && cfgRes.data) setConfig(cfgRes.data);
         if (logRes.ok && logRes.data) setLogs(logRes.data.logs);
       }
     }
@@ -243,141 +191,177 @@ export default function App() {
     (async () => {
       try {
         if (electron) {
-          const meta = await electron.getMeta();
-          setDeviceName(meta.defaultDeviceName);
-          setApiUrl(meta.defaultApiUrl);
+          const [meta, st, bs] = await Promise.all([
+            electron.getMeta(),
+            electron.getSettings(),
+            electron.getBridgeState(),
+          ]);
           setAppVersion(meta.appVersion);
           setOsInfo(meta.osInfo);
-          await loadStatus();
+          setSettings(st);
+          setBridgeState(bs);
+          await loadAll();
         }
       } finally {
         setBooting(false);
       }
     })();
-  }, [electron, loadStatus]);
+  }, [electron, loadAll]);
 
-  async function handlePair(e: FormEvent) {
+  useEffect(() => {
+    if (!electron) return;
+    const unsub = electron.onBridgeStateChanged((next) => {
+      setBridgeState(next);
+      if (next === 'ready') void loadAll();
+    });
+    const unsubRt = electron.onRealtimeEvent((ev) => {
+      void loadAll();
+      if (ev.type === 'DEVICE_REVOKED') {
+        setStaffSession(null);
+        toast({ type: 'error', body: 'This Master Station was revoked or transferred.' });
+      }
+    });
+    const handleOnline = () => {
+      void electron.bridge<LocalStatus>('/local/sync', { method: 'POST' }).then(() => loadAll());
+    };
+    window.addEventListener('online', handleOnline);
+    return () => {
+      unsub();
+      unsubRt();
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [electron, loadAll, toast]);
+
+  async function handlePreview(e: FormEvent) {
     e.preventDefault();
+    if (!electron || !syncCode.trim()) return;
+    setPairError(null);
+    setPairBusy(true);
+    try {
+      const res = await electron.bridge<PairPreview>('/local/pair/preview', {
+        method: 'POST',
+        body: { sync_code: syncCode },
+      });
+      if (!res.ok || !res.data) {
+        setPairError(res.error?.message || 'Could not verify Sync Code.');
+        return;
+      }
+      setPreview(res.data);
+    } finally {
+      setPairBusy(false);
+    }
+  }
+
+  async function handleConfirmPair() {
     if (!electron) return;
     setPairError(null);
-    if (!syncCode.trim()) {
-      setPairError('Enter your 12-character Sync Code from app.rasava.in or admin.rasava.in.');
-      return;
-    }
-    setBusy(true);
+    setPairBusy(true);
     try {
       const res = await electron.bridge<LocalStatus>('/local/pair', {
         method: 'POST',
-        body: {
-          sync_code: syncCode,
-          device_name: deviceName,
-          api_base_url: apiUrl,
-          os_info: osInfo,
-          app_version: appVersion,
-        },
+        body: { sync_code: syncCode, os_info: osInfo, app_version: appVersion },
       });
       if (!res.ok || !res.data) {
-        setPairError(res.error?.message || 'Pairing failed');
+        setPairError(res.error?.message || 'Pairing failed.');
         return;
       }
       setStatus(res.data);
       setSyncCode('');
+      setPreview(null);
+      await loadAll();
       toast({ type: 'info', body: `Connected to ${res.data.outlet?.trade_name}` });
-      const logRes = await electron.bridge<{ logs: SyncLogRow[] }>('/local/sync-logs');
-      if (logRes.ok && logRes.data) setLogs(logRes.data.logs);
     } finally {
-      setBusy(false);
+      setPairBusy(false);
     }
   }
 
   async function handleSyncNow() {
     if (!electron) return;
-    setBusy(true);
+    setSyncBusy(true);
     try {
       const res = await electron.bridge<LocalStatus>('/local/sync', { method: 'POST' });
       if (!res.ok || !res.data) {
         toast({ type: 'error', body: res.error?.message || 'Sync failed' });
         return;
       }
-      setStatus(res.data);
+      await loadAll();
       toast({
         type: res.data.online === false ? 'error' : 'info',
-        body: res.data.sync_message || 'Sync completed',
+        body: res.data.sync_message || 'Synced with Rasava Cloud',
       });
-      const logRes = await electron.bridge<{ logs: SyncLogRow[] }>('/local/sync-logs');
-      if (logRes.ok && logRes.data) setLogs(logRes.data.logs);
     } finally {
-      setBusy(false);
+      setSyncBusy(false);
     }
   }
 
-  async function handleUnlink() {
+  async function handleBackupNow() {
     if (!electron) return;
-    setBusy(true);
+    setBackupBusy(true);
     try {
-      const res = await electron.bridge<LocalStatus>('/local/unlink', { method: 'POST' });
+      const res = await electron.bridge<{ backup: BackupInfo }>('/local/backup', { method: 'POST' });
       if (res.ok && res.data) {
-        setStatus(res.data);
-        setLogs([]);
-        setConfirmUnlink(false);
-        toast({ type: 'info', body: 'This PC has been unlinked.' });
+        toast({ type: 'info', body: `Backup created: ${res.data.backup.file_name}` });
+        await loadAll();
       }
     } finally {
-      setBusy(false);
+      setBackupBusy(false);
     }
   }
 
-  const logColumns: TableColumn<SyncLogRow>[] = [
-    {
-      key: 'created_at',
-      header: 'Time (IST)',
-      width: pixel(165),
-      renderCell: (l) => <Text>{formatUnixDateTimeIST(l.created_at)}</Text>,
-    },
-    {
-      key: 'event_type',
-      header: 'Event',
-      width: pixel(120),
-      renderCell: (l) => <Token label={l.event_type} color="gray" size="sm" />,
-    },
-    {
-      key: 'status',
-      header: 'Status',
-      width: pixel(110),
-      renderCell: (l) => (
-        <Token
-          label={l.status}
-          color={l.status === 'SUCCESS' ? 'green' : l.status === 'OFFLINE' ? 'yellow' : 'red'}
-          size="sm"
-        />
-      ),
-    },
-    {
-      key: 'message',
-      header: 'Details',
-      width: proportional(2, { minWidth: 220 }),
-    },
-  ];
+  async function handleUnlink(forceOffline = false) {
+    if (!electron) return;
+    setUnlinkBusy(true);
+    try {
+      const res = await electron.bridge<LocalStatus>('/local/unlink', {
+        method: 'POST',
+        body: { force_offline: forceOffline },
+      });
+      if (!res.ok || !res.data) {
+        if (res.error?.code === 'UNLINK_REQUIRES_ONLINE') setUnlinkNeedsForce(res.error.message);
+        else toast({ type: 'error', body: res.error?.message || 'Unlink failed' });
+        return;
+      }
+      setStatus(res.data);
+      setConfig(null);
+      setLogs([]);
+      setStaffSession(null);
+      setConfirmUnlink(false);
+      setUnlinkNeedsForce(null);
+      toast({ type: 'info', body: 'This PC has been unlinked.' });
+    } finally {
+      setUnlinkBusy(false);
+    }
+  }
 
-  // Boot Screen — Shimmer Logo on Warm Rasava Canvas
+  async function handleLogoutStaff() {
+    if (electron && staffSession) {
+      await electron.bridge('/local/staff/logout', { method: 'POST', body: { token: staffSession.token } });
+    }
+    setStaffSession(null);
+  }
+
   if (booting) {
     return (
       <LoginBackground>
-        <Layout
-          height="fill"
-          style={{ background: 'transparent' }}
-          header={<WindowTitleBar surfaceMode="transparent" />}
-          content={
-            <LayoutContent padding={0} isScrollable={false}>
-              <LogoLoading label="Starting Rasava Orbit & local SQLite engine..." />
-            </LayoutContent>
-          }
-        />
+        <Center axis="both" height="100%">
+          <LogoLoading label="Starting Rasava Orbit..." />
+        </Center>
       </LoginBackground>
     );
   }
 
-  // Screen 1 — Split-Card Sync Code Login (inspired directly by Rasava-The-Great)
+  if (!electron) {
+    return (
+      <Center axis="both" height="100%">
+        <Card padding={6}>
+          <Heading level={4}>Rasava Orbit Desktop</Heading>
+          <Text color="secondary">Launch this app inside Electron to access the local SQLite bridge.</Text>
+        </Card>
+      </Center>
+    );
+  }
+
+  // 1. Unpaired PC -> Exact Rasava-The-Great Split Card Sync Code Pairing
   if (!status?.paired) {
     return (
       <LoginBackground>
@@ -390,93 +374,97 @@ export default function App() {
               <Center axis="both" padding={6} height="100%">
                 <Card padding={6} width="100%" maxWidth={960} elevation="low">
                   <Grid columns={{ minWidth: 280, max: 2, repeat: 'fit' }} gap={8} align="stretch">
-                    {/* Form Column */}
                     <VStack gap={6} height="100%" justify="between">
                       <HStack gap={2} vAlign="center" justify="between" width="100%">
                         <HStack gap={2} vAlign="center">
                           <Icon icon={RasavaLogo} color="accent" />
-                          <Heading level={5} weight="bold">
-                            Rasava
-                          </Heading>
+                          <Heading level={5} weight="bold">Rasava Orbit</Heading>
                         </HStack>
-                        <Token
-                          label={status?.db.journal_mode?.toUpperCase() || 'WAL'}
-                          color="green"
-                          size="sm"
-                        />
+                        <Badge label="Master Station" variant="info" />
                       </HStack>
 
                       <StackItem size="fill">
                         <Center axis="both" height="100%" width="100%">
-                          <form onSubmit={handlePair} style={{ width: '100%' }} noValidate>
-                            <VStack gap={5} width="100%">
-                              <VStack gap={1.5} width="100%">
-                                <Heading level={2} weight="bold">
-                                  Link your terminal
-                                </Heading>
-                                <Text color="secondary" size="sm">
-                                  Enter your Sync Code from Rasava Dashboard to connect this PC.
-                                </Text>
+                          {!preview ? (
+                            <form onSubmit={handlePreview} style={{ width: '100%' }}>
+                              <VStack gap={5} width="100%">
+                                <VStack gap={1} width="100%">
+                                  <Heading level={2} weight="bold">Connect Outlet</Heading>
+                                  <Text color="secondary" size="sm">
+                                    Enter the 12-character Master Station Sync Code from your dashboard.
+                                  </Text>
+                                </VStack>
+                                {pairError && <Banner status="error" title="Pairing Error" description={pairError} />}
+                                <FormLayout>
+                                  <TextInput
+                                    label="Master Station Sync Code"
+                                    placeholder="ABCD-EFGH-JKLM"
+                                    value={syncCode}
+                                    onChange={(v) => setSyncCode(v.toUpperCase())}
+                                    startIcon={KeyRound}
+                                    size="lg"
+                                    width="100%"
+                                    isRequired
+                                  />
+                                </FormLayout>
+                                <Button
+                                  type="submit"
+                                  label="Verify Sync Code"
+                                  variant="primary"
+                                  size="lg"
+                                  width="100%"
+                                  isLoading={pairBusy}
+                                  icon={<Icon icon={KeyRound} size="sm" />}
+                                />
                               </VStack>
-
-                              <FormLayout>
-                                <TextInput
-                                  label="Sync Code"
-                                  placeholder="ABCD-EFGH-JKLM"
-                                  value={syncCode}
-                                  onChange={(v) => {
-                                    setSyncCode(v.toUpperCase());
-                                    if (pairError) setPairError(null);
-                                  }}
-                                  status={pairError ? { type: 'error', message: pairError } : undefined}
-                                  startIcon={KeyRound}
-                                  size="lg"
-                                  width="100%"
-                                  isRequired
+                            </form>
+                          ) : (
+                            <VStack gap={4} width="100%">
+                              <VStack gap={1} width="100%">
+                                <Heading level={2} weight="bold">Confirm Master Station</Heading>
+                                <Text color="secondary" size="sm">Verify the assigned outlet and terminal.</Text>
+                              </VStack>
+                              <Card variant="muted" padding={4} width="100%">
+                                <MetadataList columns="single">
+                                  <MetadataListItem label="Outlet">
+                                    {preview.trade_name} ({preview.city}, {preview.state_name})
+                                  </MetadataListItem>
+                                  <MetadataListItem label="Terminal Name">{preview.device_name}</MetadataListItem>
+                                  <MetadataListItem label="Reference ID">
+                                    <Text type="code">{preview.device_code}</Text>
+                                  </MetadataListItem>
+                                  <MetadataListItem label="Role">
+                                    <Token label={preview.role} color="blue" size="sm" />
+                                  </MetadataListItem>
+                                </MetadataList>
+                              </Card>
+                              {preview.is_transfer && (
+                                <Banner
+                                  status="warning"
+                                  title={`Replaces ${preview.replaces_device_code || 'current Master Station'}`}
+                                  description="Confirming revokes the previous Master Station immediately."
                                 />
-                                <TextInput
-                                  label="Terminal Name"
-                                  placeholder="Main Cash Counter"
-                                  value={deviceName}
-                                  onChange={setDeviceName}
-                                  size="lg"
+                              )}
+                              {pairError && <Banner status="error" title="Could Not Link" description={pairError} />}
+                              <HStack gap={2} width="100%">
+                                <Button label="Back" variant="secondary" width="100%" onClick={() => setPreview(null)} />
+                                <Button
+                                  label={preview.is_transfer ? 'Transfer & Link' : 'Confirm & Link'}
+                                  variant="primary"
                                   width="100%"
-                                  isRequired
+                                  isLoading={pairBusy}
+                                  clickAction={handleConfirmPair}
                                 />
-                              </FormLayout>
-
-                              <Collapsible trigger="Advanced Server Settings" defaultIsOpen={false}>
-                                <TextInput
-                                  label="Cloud API URL"
-                                  value={apiUrl}
-                                  onChange={setApiUrl}
-                                  placeholder="https://api.rasava.in"
-                                  width="100%"
-                                />
-                              </Collapsible>
-
-                              <Button
-                                type="submit"
-                                label="Connect Terminal"
-                                variant="primary"
-                                size="lg"
-                                width="100%"
-                                isLoading={busy}
-                                icon={<Icon icon={KeyRound} size="sm" />}
-                              />
+                              </HStack>
                             </VStack>
-                          </form>
+                          )}
                         </Center>
                       </StackItem>
 
                       <VStack hAlign="center" width="100%">
-                        <Text type="supporting" color="secondary" justify="center">
-                          Connected to <Link href="https://rasava.in" type="supporting">{apiUrl}</Link>
-                        </Text>
+                        <Text type="supporting" color="secondary">Secured by Rasava Cloud</Text>
                       </VStack>
                     </VStack>
-
-                    {/* Split Image Column */}
                     <Card variant="muted" padding={0} elevation="none" width="100%">
                       <AspectRatio ratio={4 / 5} fit="cover">
                         <img src={COVER_IMAGE_URL} alt="Rasava dining experience" />
@@ -492,27 +480,15 @@ export default function App() {
     );
   }
 
-  const badge = stateBadge(status.license_state);
-  const isLocked = ['EXPIRED_LOCK', 'SUSPENDED', 'REVOKED', 'CLOCK_TAMPER_LOCK', 'TAMPERED_LOCK'].includes(
-    status.license_state,
-  );
   const outlet = status.outlet!;
   const device = status.device!;
   const lic = status.license!;
+  const isLocked = ['EXPIRED_LOCK', 'SUSPENDED', 'REVOKED', 'CLOCK_TAMPER_LOCK', 'TAMPERED_LOCK'].includes(
+    status.license_state,
+  );
 
-  // Hard Lock Screen (Tamper / Clock Rollback / Expired / Suspended / Revoked)
+  // 2. Hard License / Security Lock Screen
   if (isLocked) {
-    const lockMsg =
-      status.license_state === 'TAMPERED_LOCK'
-        ? 'Local license signature verification failed. Please check online or re-link this PC.'
-        : status.license_state === 'CLOCK_TAMPER_LOCK'
-          ? 'System clock appears to have moved backward. Restore accurate date/time and sync online.'
-          : status.license_state === 'REVOKED'
-            ? 'This terminal was revoked from the web dashboard. Unlink and enter a new Sync Code.'
-            : status.license_state === 'SUSPENDED'
-              ? 'This outlet license is currently suspended by Rasava Admin.'
-              : 'This outlet license and grace period have expired. Please renew to resume.';
-
     return (
       <LoginBackground>
         <Layout
@@ -526,22 +502,15 @@ export default function App() {
                   <VStack gap={4} hAlign="center">
                     <Icon icon={ShieldAlert} size="lg" color="error" />
                     <Heading level={3}>{outlet.trade_name}</Heading>
-                    <Token label={badge.label} color={badge.color} />
-                    <Banner status="error" title="Terminal Locked" description={lockMsg} />
-                    <HStack gap={2} wrap="wrap" justify="center">
-                      <Button
-                        label="Check License Online"
-                        variant="primary"
-                        icon={<Icon icon={RefreshCw} size="sm" />}
-                        isLoading={busy}
-                        clickAction={handleSyncNow}
-                      />
-                      <Button
-                        label="Unlink This PC"
-                        variant="secondary"
-                        icon={<Icon icon={Unlink} size="sm" />}
-                        onClick={() => setConfirmUnlink(true)}
-                      />
+                    <Token label={status.license_state} color="red" />
+                    <Banner
+                      status="error"
+                      title="Terminal Locked"
+                      description={status.revoked_reason || 'Please check license online or contact support.'}
+                    />
+                    <HStack gap={2}>
+                      <Button label="Check License Online" variant="primary" isLoading={syncBusy} clickAction={handleSyncNow} />
+                      <Button label="Unlink This PC" variant="secondary" onClick={() => setConfirmUnlink(true)} />
                     </HStack>
                   </VStack>
                 </Card>
@@ -549,220 +518,146 @@ export default function App() {
             </LayoutContent>
           }
         />
-        <Dialog isOpen={confirmUnlink} onOpenChange={setConfirmUnlink} width={420} purpose="form">
-          <VStack gap={4}>
-            <DialogHeader
-              title="Unlink This PC?"
-              subtitle="Clears local device identity and license cache."
-              onOpenChange={setConfirmUnlink}
-            />
-            <HStack justify="end" gap={2}>
-              <Button label="Cancel" variant="secondary" onClick={() => setConfirmUnlink(false)} />
-              <Button label="Unlink" variant="destructive" isLoading={busy} clickAction={handleUnlink} />
-            </HStack>
-          </VStack>
-        </Dialog>
       </LoginBackground>
     );
   }
 
-  // Paired Workspace Shell — Matches Rasava-The-Great DashboardShell
+  // 3. Paired + Staff profiles exist -> Offline Staff Password / Quick PIN Login
+  if ((status.staff_count ?? 0) > 0 && !staffSession) {
+    return (
+      <StaffLoginPage
+        outletName={outlet.trade_name}
+        deviceCode={device.device_code}
+        realtimeConnected={Boolean(status.realtime_connected)}
+        onLoggedIn={(sess) => {
+          setStaffSession(sess);
+          setRoute('tables');
+        }}
+      />
+    );
+  }
+
+  const logColumns: TableColumn<SyncLogRow>[] = [
+    { key: 'created_at', header: 'Time (IST)', width: pixel(165), renderCell: (l) => <Text size="sm">{formatUnixDateTimeIST(l.created_at)}</Text> },
+    { key: 'event_type', header: 'Event', width: pixel(120), renderCell: (l) => <Token label={l.event_type} color="gray" size="sm" /> },
+    {
+      key: 'status',
+      header: 'Status',
+      width: pixel(105),
+      renderCell: (l) => (
+        <Token label={l.status} color={l.status === 'SUCCESS' ? 'green' : l.status === 'OFFLINE' ? 'yellow' : 'red'} size="sm" />
+      ),
+    },
+    { key: 'message', header: 'Details', width: proportional(1, { minWidth: 220 }), renderCell: (l) => <Text size="sm">{l.message}</Text> },
+  ];
+
+  // 4. Exact Rasava-The-Great PosShell Workspace
   return (
-    <AppShell
-      variant="elevated"
-      contentPadding={0}
-      height="fill"
-      topNav={<WindowTitleBar surfaceMode="transparent" />}
-      banner={
-        status.license_state === 'GRACE_PERIOD' ? (
-          <Banner
-            status="warning"
-            container="section"
-            title="License in Grace Period"
-            description={`Expired on ${formatUnixIST(lic.valid_until_utc)}. Grace ends ${formatUnixIST(lic.grace_until_utc)}. Please renew soon.`}
-            endContent={
-              <Button
-                label="Check License"
-                variant="secondary"
-                size="sm"
-                isLoading={busy}
-                clickAction={handleSyncNow}
-              />
-            }
-          />
-        ) : undefined
-      }
-      sideNav={
-        <SideNav
-          collapsible={{ defaultIsCollapsed: false }}
-          topContent={
-            <Button
-              label="Sync Now"
-              icon={<Icon icon={RefreshCw} size="sm" />}
-              variant="primary"
-              width="100%"
-              isLoading={busy}
-              clickAction={handleSyncNow}
-            />
-          }
-          footerIcons={
-            <TerminalUserMenu
-              outletName={outlet.trade_name}
-              deviceName={device.device_name}
-              deviceCode={device.device_code}
-              onSyncNow={() => void handleSyncNow()}
-              onOpenUnlink={() => setConfirmUnlink(true)}
-            />
-          }
-        >
-          <SideNavSection title="Terminal">
-            <SideNavItem
-              label="Overview"
-              icon={Store}
-              isSelected={tab === 'overview'}
-              onClick={() => setTab('overview')}
-            />
-            <SideNavItem
-              label="Sync Logs"
-              icon={History}
-              isSelected={tab === 'logs'}
-              endContent={<Badge label={String(logs.length)} variant="neutral" />}
-              onClick={() => setTab('logs')}
-            />
-            <SideNavItem
-              label="Device & DB"
-              icon={Settings}
-              isSelected={tab === 'device'}
-              onClick={() => setTab('device')}
-            />
-          </SideNavSection>
-        </SideNav>
-      }
+    <PosShell
+      outletName={outlet.trade_name}
+      deviceCode={device.device_code}
+      deviceName={device.device_name}
+      session={staffSession}
+      realtimeConnected={Boolean(status.realtime_connected)}
+      bridgeState={bridgeState}
+      clockSkewSecs={status.clock_skew_secs ?? 0}
+      licenseState={status.license_state}
+      graceDesc={`Expired on ${formatUnixIST(lic.valid_until_utc)}. Grace ends ${formatUnixIST(lic.grace_until_utc)}.`}
+      activeRoute={route}
+      syncBusy={syncBusy}
+      onSelectRoute={setRoute}
+      onSyncNow={() => void handleSyncNow()}
+      onRestartBridge={() => void electron.restartBridge()}
+      onOpenUnlink={() => setConfirmUnlink(true)}
+      onSessionChanged={setStaffSession}
+      onLoggedOut={() => void handleLogoutStaff()}
     >
       <Layout
         height="fill"
         header={
-          <LayoutHeader hasDivider padding={4}>
-            <HStack justify="between" vAlign="center" wrap="wrap" gap={3}>
-              <VStack gap={1}>
-                <HStack gap={2} vAlign="center" wrap="wrap">
-                  <Heading level={3} weight="bold">
-                    {outlet.trade_name}
-                  </Heading>
-                  <Token label={badge.label} color={badge.color} size="sm" />
-                  <Token
-                    label={status.online === false ? 'Offline Mode' : 'Online Ready'}
-                    color={status.online === false ? 'yellow' : 'teal'}
-                    icon={<Icon icon={status.online === false ? WifiOff : Wifi} size="xsm" />}
-                    size="sm"
-                  />
-                </HStack>
-                <Text color="secondary" size="sm">
-                  {outlet.outlet_code} · {outlet.city}, {outlet.state_name} · {device.device_name}
-                </Text>
-              </VStack>
-              <Button
-                label="Sync Now"
-                variant="secondary"
-                icon={<Icon icon={RefreshCw} size="sm" />}
-                isLoading={busy}
-                clickAction={handleSyncNow}
-              />
-            </HStack>
-          </LayoutHeader>
+          <WorkspaceHeader
+            title={
+              route === 'tables'
+                ? 'Dining Tables'
+                : route === 'orders'
+                  ? 'Orders & Billing'
+                  : route === 'kots'
+                    ? 'Running KOTs'
+                    : route === 'customers'
+                      ? 'Customers & Credits'
+                      : route === 'reservations'
+                        ? 'Reservations'
+                        : route === 'waitlist'
+                          ? 'Waitlist'
+                          : route === 'menu'
+                            ? 'Menu Catalog'
+                            : route === 'reports'
+                              ? 'Reports & Day-End'
+                              : 'Settings & Device'
+            }
+            endContent={
+              <HStack gap={2} vAlign="center">
+                <Token
+                  label={status.realtime_connected ? 'Live Sync' : 'Offline Mode'}
+                  color={status.realtime_connected ? 'green' : 'yellow'}
+                  size="sm"
+                />
+                <Button
+                  label="Sync Now"
+                  size="sm"
+                  variant="secondary"
+                  icon={<Icon icon={RefreshCw} size="sm" />}
+                  isLoading={syncBusy}
+                  clickAction={handleSyncNow}
+                />
+              </HStack>
+            }
+          />
         }
         content={
-          <LayoutContent padding={6}>
-            <VStack gap={5}>
-              {tab === 'overview' && (
-                <VStack gap={5}>
-                  <Grid columns={{ minWidth: 200, max: 4, repeat: 'fit' }} gap={4}>
-                    <Card padding={4}>
-                      <VStack gap={1}>
-                        <Text color="secondary" size="sm">Offline License</Text>
-                        <Token label={badge.label} color={badge.color} size="sm" />
-                        <Text color="secondary" size="sm">Ed25519 verified locally</Text>
-                      </VStack>
-                    </Card>
-                    <Card padding={4}>
-                      <VStack gap={1}>
-                        <Text color="secondary" size="sm">Active Plan</Text>
-                        <Heading level={4}>{lic.plan_name || '—'}</Heading>
-                        <Text color="secondary" size="sm">Lease v{status.lease_version ?? 1}</Text>
-                      </VStack>
-                    </Card>
-                    <Card padding={4}>
-                      <VStack gap={1}>
-                        <Text color="secondary" size="sm">Valid Until (IST)</Text>
-                        <Heading level={4}>{formatUnixIST(lic.valid_until_utc)}</Heading>
-                        <Text color="secondary" size="sm">{status.days_remaining ?? 0} days remaining</Text>
-                      </VStack>
-                    </Card>
-                    <Card padding={4}>
-                      <VStack gap={1}>
-                        <Text color="secondary" size="sm">Last Cloud Sync</Text>
-                        <Heading level={4}>{formatUnixIST(lic.last_cloud_sync_utc)}</Heading>
-                        <Text color="secondary" size="sm">Works fully offline</Text>
-                      </VStack>
-                    </Card>
-                  </Grid>
+          <LayoutContent padding={5}>
+            {(status.staff_count ?? 0) === 0 && route !== 'settings' && (
+              <VStack gap={4}>
+                <Banner
+                  status="info"
+                  title="Add Your First Staff PIN on app.rasava.in"
+                  description="Once you create a Manager or Cashier profile with a Quick PIN in the Owner Dashboard, this terminal automatically syncs it and enables offline PIN login."
+                  endContent={<Button label="Sync Now" size="sm" variant="secondary" clickAction={handleSyncNow} />}
+                />
+              </VStack>
+            )}
 
-                  <Section variant="section" padding={4}>
-                    <VStack gap={3}>
-                      <Heading level={4}>Outlet Profile (Cached Locally)</Heading>
-                      <MetadataList columns="multi">
-                        <MetadataListItem label="Legal Name">{outlet.legal_name}</MetadataListItem>
-                        <MetadataListItem label="Outlet Code">{outlet.outlet_code}</MetadataListItem>
-                        <MetadataListItem label="GSTIN">{outlet.gstin || 'Unregistered / None'}</MetadataListItem>
-                        <MetadataListItem label="State Code">{outlet.gst_state_code || '—'}</MetadataListItem>
-                        <MetadataListItem label="FSSAI">{outlet.fssai_number || '—'}</MetadataListItem>
-                        <MetadataListItem label="Phone">{outlet.phone}</MetadataListItem>
-                        <MetadataListItem label="Address">
-                          {outlet.address_line1}, {outlet.city}, {outlet.state_name} - {outlet.pincode}
-                        </MetadataListItem>
-                        <MetadataListItem label="Day Cutoff">
-                          {String(outlet.day_cutoff_hour).padStart(2, '0')}:00 AM IST
-                        </MetadataListItem>
-                      </MetadataList>
-                    </VStack>
-                  </Section>
-                </VStack>
-              )}
-
-              {tab === 'logs' && (
-                <VStack gap={3}>
-                  <Heading level={4}>Local Sync Activity</Heading>
-                  {logs.length === 0 ? (
-                    <EmptyState
-                      title="No sync logs yet"
-                      description="Pairing and cloud heartbeat events appear here."
-                      icon={<Icon icon={History} size="lg" />}
-                    />
-                  ) : (
-                    <Table<SyncLogRow> data={logs} columns={logColumns} idKey="id" hasHover />
-                  )}
-                </VStack>
-              )}
-
-              {tab === 'device' && (
+            {route === 'settings' && (
+              <VStack gap={5}>
                 <Grid columns={{ minWidth: 280, max: 2, repeat: 'fit' }} gap={4}>
                   <Card padding={5}>
                     <VStack gap={3}>
-                      <Heading level={4}>Terminal Identity</Heading>
+                      <Heading level={4}>Terminal & Offline License</Heading>
                       <MetadataList columns="single">
-                        <MetadataListItem label="Device Name">{device.device_name}</MetadataListItem>
-                        <MetadataListItem label="Device Code">
-                          <Text type="code">{device.device_code}</Text>
-                        </MetadataListItem>
-                        <MetadataListItem label="Role">{device.device_role}</MetadataListItem>
-                        <MetadataListItem label="Paired At">{formatUnixDateTimeIST(device.paired_at)}</MetadataListItem>
-                        <MetadataListItem label="Cloud API">
-                          <Text type="code">{status.api_base_url}</Text>
-                        </MetadataListItem>
-                        <MetadataListItem label="Lease Key ID">
-                          <Text type="code">{status.lease_kid || '—'}</Text>
-                        </MetadataListItem>
+                        <MetadataListItem label="Outlet">{outlet.trade_name} ({outlet.outlet_code})</MetadataListItem>
+                        <MetadataListItem label="Terminal">{device.device_name} · <Text type="code">{device.device_code}</Text></MetadataListItem>
+                        <MetadataListItem label="Plan">{lic.plan_name || '—'} · Valid until {formatUnixIST(lic.valid_until_utc)}</MetadataListItem>
+                        <MetadataListItem label="Lease">{status.lease_kid || '—'} (v{status.lease_version ?? 1})</MetadataListItem>
+                        <MetadataListItem label="Last Cloud Sync">{formatUnixDateTimeIST(lic.last_cloud_sync_utc)}</MetadataListItem>
                       </MetadataList>
+                    </VStack>
+                  </Card>
+
+                  <Card padding={5}>
+                    <VStack gap={3}>
+                      <Heading level={4}>Synced Billing Config (Cloud)</Heading>
+                      {config?.outlet_settings ? (
+                        <MetadataList columns="single">
+                          <MetadataListItem label="GST Mode">{config.outlet_settings.gst_registration_type}</MetadataListItem>
+                          <MetadataListItem label="Tax Pricing">{config.outlet_settings.tax_pricing_mode}</MetadataListItem>
+                          <MetadataListItem label="Invoice Template"><Text type="code">{config.outlet_settings.invoice_number_template}</Text></MetadataListItem>
+                          <MetadataListItem label="KOT Prefix"><Text type="code">{config.outlet_settings.kot_prefix}</Text></MetadataListItem>
+                          <MetadataListItem label="Synced Staff / Roles">{config.staff_count} staff · {config.roles_count} roles</MetadataListItem>
+                          <MetadataListItem label="Tax Groups / Stations">{config.tax_groups.length} taxes · {config.kitchen_stations.length} stations</MetadataListItem>
+                        </MetadataList>
+                      ) : (
+                        <Text color="secondary">Press Sync Now to pull outlet billing configuration.</Text>
+                      )}
                     </VStack>
                   </Card>
 
@@ -770,41 +665,122 @@ export default function App() {
                     <VStack gap={3}>
                       <HStack gap={2} vAlign="center">
                         <Icon icon={Database} />
-                        <Heading level={4}>Local SQLite Database</Heading>
+                        <Heading level={4}>Local SQLite Database (DPAPI)</Heading>
                       </HStack>
                       <MetadataList columns="single">
-                        <MetadataListItem label="Journal Mode">
-                          <Token label={status.db.journal_mode.toUpperCase()} color="green" size="sm" />
-                        </MetadataListItem>
-                        <MetadataListItem label="File Size">
-                          {`${Math.round(status.db.size_bytes / 1024)} KB`}
-                        </MetadataListItem>
-                        <MetadataListItem label="Path">
-                          <Text type="code">{status.db.path}</Text>
+                        <MetadataListItem label="Journal Mode"><Token label={status.db.journal_mode.toUpperCase()} color="green" size="sm" /></MetadataListItem>
+                        <MetadataListItem label="Integrity"><Token label={(status.db.integrity || 'ok').toUpperCase()} color={status.db.integrity === 'ok' ? 'green' : 'red'} size="sm" /></MetadataListItem>
+                        <MetadataListItem label="Size">{Math.round(status.db.size_bytes / 1024)} KB</MetadataListItem>
+                        <MetadataListItem label="Last Backup">
+                          {status.db.last_backup ? formatUnixDateTimeIST(status.db.last_backup.created_at) : 'Scheduled shortly'}
                         </MetadataListItem>
                       </MetadataList>
+                      <HStack gap={2} wrap="wrap">
+                        <Button label="Backup Local DB" size="sm" variant="secondary" isLoading={backupBusy} clickAction={handleBackupNow} />
+                        <Button
+                          label="Export Diagnostics"
+                          size="sm"
+                          variant="secondary"
+                          icon={<Icon icon={Download} size="sm" />}
+                          clickAction={async () => {
+                            const r = await electron.exportDiagnostics();
+                            if (r.ok) toast({ type: 'info', body: 'Diagnostics exported.' });
+                          }}
+                        />
+                      </HStack>
+                    </VStack>
+                  </Card>
+
+                  <Card padding={5}>
+                    <VStack gap={3}>
+                      <Heading level={4}>Startup & Display</Heading>
+                      <Switch
+                        label="Launch automatically on startup"
+                        description="Starts Rasava Orbit when Windows logs in."
+                        value={settings.launchOnStartup}
+                        onChange={async (checked) => setSettings(await electron.saveSettings({ ...settings, launchOnStartup: checked }))}
+                      />
+                      <Switch
+                        label="Start in fullscreen kiosk mode"
+                        description="Opens maximized with no window border (F11 toggles)."
+                        value={settings.startInFullScreen}
+                        onChange={async (checked) => setSettings(await electron.saveSettings({ ...settings, startInFullScreen: checked }))}
+                      />
                     </VStack>
                   </Card>
                 </Grid>
-              )}
-            </VStack>
+
+                <Section variant="section" padding={4}>
+                  <VStack gap={3}>
+                    <Heading level={4}>Local Sync Activity</Heading>
+                    <Table<SyncLogRow> data={logs} columns={logColumns} idKey="id" hasHover />
+                  </VStack>
+                </Section>
+              </VStack>
+            )}
+
+            {route === 'tables' && (
+              <EmptyState
+                title="Dining Floor Ready for Milestone 2B"
+                description="Your Master Station is paired, DPAPI-protected, and synced with Rasava Cloud. Areas, Tables, and Master Menu sync next."
+                icon={<Icon icon={UtensilsCrossed} size="lg" />}
+                actions={<Button label="View Settings & Sync" variant="secondary" onClick={() => setRoute('settings')} />}
+              />
+            )}
+            {route === 'orders' && (
+              <EmptyState title="Orders & Billing (Milestone 2C)" description="Offline-first KOT, split/merge/move bills, and FIFO outbox sync." icon={<Icon icon={ClipboardList} size="lg" />} />
+            )}
+            {route === 'kots' && (
+              <EmptyState title="Running KOTs (Milestone 2C)" description="Kitchen station routing and KDS status board." icon={<Icon icon={Flame} size="lg" />} />
+            )}
+            {route === 'customers' && (
+              <EmptyState title="Customers & Khata Credits (Milestone 2C)" description="Customer directory and append-only credit ledger." icon={<Icon icon={Users} size="lg" />} />
+            )}
+            {route === 'reservations' && (
+              <EmptyState title="Reservations (Milestone 2C)" description="Upcoming bookings and table assignment." icon={<Icon icon={CalendarClock} size="lg" />} />
+            )}
+            {route === 'waitlist' && (
+              <EmptyState title="Waitlist (Milestone 2C)" description="Walk-in queue and quoted wait times." icon={<Icon icon={Clock} size="lg" />} />
+            )}
+            {route === 'menu' && (
+              <EmptyState title="Menu Catalog (Milestone 2B)" description="Tenant Master Menu synced in real time with local 86 stock toggle." icon={<Icon icon={BookOpenText} size="lg" />} />
+            )}
+            {route === 'reports' && (
+              <EmptyState title="Shifts & Day-End Z-Report (Milestone 2D)" description="X-Report, cash denominations, and Cloud reconciliation checksum." icon={<Icon icon={Users} size="lg" />} />
+            )}
           </LayoutContent>
         }
       />
 
-      <Dialog isOpen={confirmUnlink} onOpenChange={setConfirmUnlink} width={440} purpose="form">
+      <Dialog
+        isOpen={confirmUnlink}
+        onOpenChange={(open) => {
+          setConfirmUnlink(open);
+          if (!open) setUnlinkNeedsForce(null);
+        }}
+        width={440}
+        purpose="form"
+      >
         <VStack gap={4}>
           <DialogHeader
             title="Unlink This PC?"
-            subtitle="Clears local device identity, outlet cache, and license lease from this computer."
-            onOpenChange={setConfirmUnlink}
+            subtitle="Clears local device identity, DPAPI keys, staff cache, and license lease."
+            onOpenChange={(open) => {
+              setConfirmUnlink(open);
+              if (!open) setUnlinkNeedsForce(null);
+            }}
           />
+          {unlinkNeedsForce && <Banner status="warning" title="Offline Unlink Warning" description={unlinkNeedsForce} />}
           <HStack justify="end" gap={2}>
             <Button label="Cancel" variant="secondary" onClick={() => setConfirmUnlink(false)} />
-            <Button label="Unlink PC" variant="destructive" isLoading={busy} clickAction={handleUnlink} />
+            {unlinkNeedsForce ? (
+              <Button label="Force Offline Unlink" variant="destructive" isLoading={unlinkBusy} clickAction={() => handleUnlink(true)} />
+            ) : (
+              <Button label="Unlink PC" variant="destructive" isLoading={unlinkBusy} clickAction={() => handleUnlink(false)} />
+            )}
           </HStack>
         </VStack>
       </Dialog>
-    </AppShell>
+    </PosShell>
   );
 }

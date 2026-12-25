@@ -1,8 +1,13 @@
 use anyhow::Result;
+use argon2::password_hash::{PasswordHash, PasswordVerifier};
+use argon2::Argon2;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::Mutex;
+
+use crate::dpapi::{protect_secret, unprotect_secret};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalIdentity {
@@ -16,7 +21,6 @@ pub struct LocalIdentity {
     pub device_privkey_b64: String,
     pub device_pubkey_b64: String,
     pub device_token: String,
-    pub api_base_url: String,
     pub server_kid: String,
     pub server_pubkey_b64: String,
     pub paired_at: i64,
@@ -65,6 +69,13 @@ pub struct SyncLogEntry {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupInfo {
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub created_at: i64,
+}
+
 pub struct LocalDb {
     pub path: String,
     conn: Mutex<Connection>,
@@ -95,7 +106,6 @@ impl LocalDb {
               device_privkey_b64   TEXT NOT NULL,
               device_pubkey_b64    TEXT NOT NULL,
               device_token         TEXT NOT NULL,
-              api_base_url         TEXT NOT NULL,
               server_kid           TEXT NOT NULL,
               server_pubkey_b64    TEXT NOT NULL,
               paired_at            INTEGER NOT NULL
@@ -141,6 +151,56 @@ impl LocalDb {
               message              TEXT NOT NULL,
               created_at           INTEGER NOT NULL
             );
+
+            -- Phase 2A Mirror Tables (Cloud -> Master PC Delta Sync)
+            CREATE TABLE IF NOT EXISTS sync_cursors (
+              id               INTEGER PRIMARY KEY CHECK (id = 1),
+              settings_version INTEGER NOT NULL DEFAULT 0,
+              staff_version    INTEGER NOT NULL DEFAULT 0,
+              catalog_version  INTEGER NOT NULL DEFAULT 0,
+              tables_version   INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS outlet_settings (
+              id                                   INTEGER PRIMARY KEY CHECK (id = 1),
+              payload_json                         TEXT NOT NULL,
+              updated_at                           INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ref_bundles (
+              key          TEXT PRIMARY KEY,
+              payload_json TEXT NOT NULL,
+              updated_at   INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS roles (
+              id               TEXT PRIMARY KEY,
+              name             TEXT NOT NULL,
+              description      TEXT NOT NULL,
+              is_super_role    INTEGER NOT NULL DEFAULT 0,
+              permissions_json TEXT NOT NULL DEFAULT '[]',
+              max_discount_pct REAL NOT NULL DEFAULT 0,
+              max_void_minor   INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS staff_profiles (
+              id                      TEXT PRIMARY KEY,
+              username                TEXT NOT NULL UNIQUE,
+              full_name               TEXT NOT NULL,
+              role_id                 TEXT NOT NULL,
+              password_hash           TEXT,
+              pin_hash                TEXT,
+              explicit_overrides_json TEXT NOT NULL DEFAULT '[]',
+              is_active               INTEGER NOT NULL DEFAULT 1,
+              version                 INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS staff_sessions (
+              token_hash TEXT PRIMARY KEY,
+              staff_id   TEXT NOT NULL,
+              created_at INTEGER NOT NULL,
+              expires_at INTEGER NOT NULL
+            );
             "#,
         )?;
         Ok(Self {
@@ -152,24 +212,25 @@ impl LocalDb {
     pub fn save_pair_state(&self, ident: &LocalIdentity, outlet: &LocalOutlet, lic: &LocalLicense) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        let wrapped_priv = protect_secret(&ident.device_privkey_b64);
         tx.execute(
             r#"
             INSERT INTO local_device_identity
               (id, device_id, tenant_id, outlet_id, device_code, device_name, device_role, device_status,
-               device_privkey_b64, device_pubkey_b64, device_token, api_base_url, server_kid, server_pubkey_b64, paired_at)
-            VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+               device_privkey_b64, device_pubkey_b64, device_token, server_kid, server_pubkey_b64, paired_at)
+            VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
             ON CONFLICT(id) DO UPDATE SET
               device_id = excluded.device_id, tenant_id = excluded.tenant_id, outlet_id = excluded.outlet_id,
               device_code = excluded.device_code, device_name = excluded.device_name, device_role = excluded.device_role,
               device_status = excluded.device_status, device_privkey_b64 = excluded.device_privkey_b64,
               device_pubkey_b64 = excluded.device_pubkey_b64, device_token = excluded.device_token,
-              api_base_url = excluded.api_base_url, server_kid = excluded.server_kid,
-              server_pubkey_b64 = excluded.server_pubkey_b64, paired_at = excluded.paired_at
+              server_kid = excluded.server_kid, server_pubkey_b64 = excluded.server_pubkey_b64,
+              paired_at = excluded.paired_at
             "#,
             params![
                 ident.device_id, ident.tenant_id, ident.outlet_id, ident.device_code, ident.device_name,
-                ident.device_role, ident.device_status, ident.device_privkey_b64, ident.device_pubkey_b64,
-                ident.device_token, ident.api_base_url, ident.server_kid, ident.server_pubkey_b64, ident.paired_at,
+                ident.device_role, ident.device_status, wrapped_priv, ident.device_pubkey_b64,
+                ident.device_token, ident.server_kid, ident.server_pubkey_b64, ident.paired_at,
             ],
         )?;
         tx.execute("DELETE FROM local_outlet_snapshot", [])?;
@@ -254,18 +315,36 @@ impl LocalDb {
         Ok(())
     }
 
+    pub fn set_device_status(&self, device_status: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE local_device_identity SET device_status = ?1 WHERE id = 1",
+            params![device_status],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_device_token(&self, new_token: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE local_device_identity SET device_token = ?1 WHERE id = 1",
+            params![new_token],
+        )?;
+        Ok(())
+    }
+
     pub fn load_identity(&self) -> Result<Option<LocalIdentity>> {
         let conn = self.conn.lock().unwrap();
         Ok(conn
             .query_row(
-                "SELECT device_id, tenant_id, outlet_id, device_code, device_name, device_role, device_status, device_privkey_b64, device_pubkey_b64, device_token, api_base_url, server_kid, server_pubkey_b64, paired_at FROM local_device_identity WHERE id = 1",
+                "SELECT device_id, tenant_id, outlet_id, device_code, device_name, device_role, device_status, device_privkey_b64, device_pubkey_b64, device_token, server_kid, server_pubkey_b64, paired_at FROM local_device_identity WHERE id = 1",
                 [],
                 |r| Ok(LocalIdentity {
                     device_id: r.get(0)?, tenant_id: r.get(1)?, outlet_id: r.get(2)?, device_code: r.get(3)?,
                     device_name: r.get(4)?, device_role: r.get(5)?, device_status: r.get(6)?,
-                    device_privkey_b64: r.get(7)?, device_pubkey_b64: r.get(8)?, device_token: r.get(9)?,
-                    api_base_url: r.get(10)?, server_kid: r.get(11)?, server_pubkey_b64: r.get(12)?,
-                    paired_at: r.get(13)?,
+                    device_privkey_b64: unprotect_secret(&r.get::<_, String>(7)?), device_pubkey_b64: r.get(8)?, device_token: r.get(9)?,
+                    server_kid: r.get(10)?, server_pubkey_b64: r.get(11)?,
+                    paired_at: r.get(12)?,
                 }),
             )
             .optional()?)
@@ -309,7 +388,98 @@ impl LocalDb {
             "INSERT INTO local_sync_log (event_type, status, message, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![event_type, status, message, created_at],
         )?;
+        // Retain the latest 500 log rows to prevent unbounded SQLite growth
+        conn.execute(
+            "DELETE FROM local_sync_log WHERE id NOT IN (SELECT id FROM local_sync_log ORDER BY id DESC LIMIT 500)",
+            [],
+        )?;
         Ok(())
+    }
+
+    pub fn quick_check(&self) -> String {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("PRAGMA quick_check(1);", [], |r| r.get::<_, String>(0))
+            .unwrap_or_else(|e| format!("error: {e}"))
+    }
+
+    pub fn checkpoint_wal(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+
+    pub fn create_backup(&self, backup_dir: &Path, keep_count: usize) -> Result<BackupInfo> {
+        std::fs::create_dir_all(backup_dir)?;
+        let ts = chrono::Utc::now();
+        let file_name = format!("rasava-backup-{}.sqlite", ts.format("%Y%m%d-%H%M%S"));
+        let dest = backup_dir.join(&file_name);
+        let escaped = dest.to_string_lossy().replace('\'', "''");
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
+        }
+        let size_bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+
+        // Prune oldest backups beyond retention limit
+        if let Ok(entries) = std::fs::read_dir(backup_dir) {
+            let mut files: Vec<_> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("rasava-backup-") && n.ends_with(".sqlite"))
+                })
+                .collect();
+            files.sort();
+            while files.len() > keep_count {
+                let oldest = files.remove(0);
+                let _ = std::fs::remove_file(oldest);
+            }
+        }
+
+        Ok(BackupInfo {
+            file_name,
+            size_bytes,
+            created_at: ts.timestamp(),
+        })
+    }
+
+    pub fn latest_backup_info(&self, backup_dir: &Path) -> Option<BackupInfo> {
+        let entries = std::fs::read_dir(backup_dir).ok()?;
+        let mut files: Vec<_> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("rasava-backup-") && n.ends_with(".sqlite"))
+            })
+            .collect();
+        files.sort();
+        let latest = files.pop()?;
+        let meta = std::fs::metadata(&latest).ok()?;
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Some(BackupInfo {
+            file_name: latest.file_name()?.to_string_lossy().to_string(),
+            size_bytes: meta.len(),
+            created_at: modified,
+        })
+    }
+
+    pub fn latest_revoked_reason(&self) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT message FROM local_sync_log WHERE status = 'REVOKED' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
     }
 
     pub fn list_sync_logs(&self, limit: i64) -> Result<Vec<SyncLogEntry>> {
@@ -331,8 +501,325 @@ impl LocalDb {
         tx.execute("DELETE FROM local_device_identity", [])?;
         tx.execute("DELETE FROM local_outlet_snapshot", [])?;
         tx.execute("DELETE FROM local_license_state", [])?;
+        tx.execute("DELETE FROM sync_cursors", [])?;
+        tx.execute("DELETE FROM outlet_settings", [])?;
+        tx.execute("DELETE FROM ref_bundles", [])?;
+        tx.execute("DELETE FROM roles", [])?;
+        tx.execute("DELETE FROM staff_profiles", [])?;
+        tx.execute("DELETE FROM staff_sessions", [])?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn load_cursors(&self) -> (i64, i64, i64, i64) {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT settings_version, staff_version, catalog_version, tables_version FROM sync_cursors WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap_or((0, 0, 0, 0))
+    }
+
+    pub fn save_cursors(&self, settings: i64, staff: i64, catalog: i64, tables: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO sync_cursors (id, settings_version, staff_version, catalog_version, tables_version)
+            VALUES (1, ?1, ?2, ?3, ?4)
+            ON CONFLICT(id) DO UPDATE SET
+              settings_version = excluded.settings_version,
+              staff_version = excluded.staff_version,
+              catalog_version = excluded.catalog_version,
+              tables_version = excluded.tables_version
+            "#,
+            params![settings, staff, catalog, tables],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_settings_bundle(&self, bundle: &serde_json::Value, now_ts: i64) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if let Some(settings) = bundle.get("outlet_settings") {
+            tx.execute(
+                r#"
+                INSERT INTO outlet_settings (id, payload_json, updated_at)
+                VALUES (1, ?1, ?2)
+                ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at
+                "#,
+                params![settings.to_string(), now_ts],
+            )?;
+        }
+        for key in [
+            "tax_groups",
+            "order_channels",
+            "payment_methods",
+            "kitchen_stations",
+            "cancellation_reasons",
+            "cooking_instructions",
+        ] {
+            if let Some(val) = bundle.get(key) {
+                tx.execute(
+                    r#"
+                    INSERT INTO ref_bundles (key, payload_json, updated_at)
+                    VALUES (?1, ?2, ?3)
+                    ON CONFLICT(key) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at
+                    "#,
+                    params![key, val.to_string(), now_ts],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_staff_bundle(&self, bundle: &serde_json::Value) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if let Some(roles) = bundle.get("roles").and_then(|v| v.as_array()) {
+            tx.execute("DELETE FROM roles", [])?;
+            for r in roles {
+                let id = r.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if id.is_empty() || name.is_empty() {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO roles (id, name, description, is_super_role, permissions_json, max_discount_pct, max_void_minor) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        id,
+                        name,
+                        r.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                        i64::from(r.get("is_super_role").and_then(|v| v.as_bool()).unwrap_or(false)),
+                        r.get("permissions_json").map(|v| v.to_string()).unwrap_or_else(|| "[]".into()),
+                        r.get("max_discount_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        r.get("max_void_minor").and_then(|v| v.as_i64()).unwrap_or(0),
+                    ],
+                )?;
+            }
+        }
+        if let Some(staff) = bundle.get("staff").and_then(|v| v.as_array()) {
+            tx.execute("DELETE FROM staff_profiles", [])?;
+            for s in staff {
+                let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let username = s.get("username").and_then(|v| v.as_str()).unwrap_or("");
+                if id.is_empty() || username.is_empty() {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO staff_profiles (id, username, full_name, role_id, password_hash, pin_hash, explicit_overrides_json, is_active, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        id,
+                        username,
+                        s.get("full_name").and_then(|v| v.as_str()).unwrap_or(username),
+                        s.get("role_id").and_then(|v| v.as_str()).unwrap_or(""),
+                        s.get("password_hash").and_then(|v| v.as_str()),
+                        s.get("pin_hash").and_then(|v| v.as_str()),
+                        s.get("explicit_overrides_json").map(|v| v.to_string()).unwrap_or_else(|| "[]".into()),
+                        i64::from(s.get("is_active").and_then(|v| v.as_bool()).unwrap_or(true)),
+                        s.get("version").and_then(|v| v.as_i64()).unwrap_or(1),
+                    ],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_config_payload(&self) -> serde_json::Value {
+        let conn = self.conn.lock().unwrap();
+        let settings: serde_json::Value = conn
+            .query_row("SELECT payload_json FROM outlet_settings WHERE id = 1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let mut out = serde_json::json!({ "outlet_settings": settings });
+        for key in [
+            "tax_groups",
+            "order_channels",
+            "payment_methods",
+            "kitchen_stations",
+            "cancellation_reasons",
+            "cooking_instructions",
+        ] {
+            let val: serde_json::Value = conn
+                .query_row("SELECT payload_json FROM ref_bundles WHERE key = ?1", params![key], |r| {
+                    r.get::<_, String>(0)
+                })
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| serde_json::json!([]));
+            out[key] = val;
+        }
+        let staff_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM staff_profiles WHERE is_active = 1", [], |r| r.get(0))
+            .unwrap_or(0);
+        let roles_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM roles", [], |r| r.get(0))
+            .unwrap_or(0);
+        out["staff_count"] = serde_json::json!(staff_count);
+        out["roles_count"] = serde_json::json!(roles_count);
+        out
+    }
+
+    fn verify_argon2(plain: &str, hash: &str) -> bool {
+        let Ok(parsed) = PasswordHash::new(hash) else {
+            return false;
+        };
+        Argon2::default()
+            .verify_password(plain.as_bytes(), &parsed)
+            .is_ok()
+    }
+
+    fn sha256_hex(raw: &str) -> String {
+        let mut h = Sha256::new();
+        h.update(raw.as_bytes());
+        let bytes = h.finalize();
+        let mut out = String::with_capacity(64);
+        for b in bytes {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
+    }
+
+    fn build_staff_session_json(
+        conn: &Connection,
+        staff_id: &str,
+        token: &str,
+        now_ts: i64,
+    ) -> Result<serde_json::Value> {
+        let row: (String, String, String, String, i64, String, f64, i64) = conn.query_row(
+            r#"
+            SELECT s.username, s.full_name, s.role_id, r.name, r.is_super_role,
+                   r.permissions_json, r.max_discount_pct, r.max_void_minor
+            FROM staff_profiles s
+            JOIN roles r ON r.id = s.role_id
+            WHERE s.id = ?1
+            "#,
+            params![staff_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        )?;
+        let permissions: serde_json::Value =
+            serde_json::from_str(&row.5).unwrap_or_else(|_| serde_json::json!([]));
+        Ok(serde_json::json!({
+            "token": token,
+            "staff_id": staff_id,
+            "username": row.0,
+            "name": row.1,
+            "role_id": row.2,
+            "role_name": row.3,
+            "is_super_role": row.4 != 0,
+            "permissions": permissions,
+            "max_discount_pct": row.6,
+            "max_void_minor": row.7,
+            "logged_in_at": now_ts,
+        }))
+    }
+
+    pub fn login_staff_password(&self, username: &str, password: &str, now_ts: i64) -> Option<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT id, password_hash FROM staff_profiles WHERE lower(username) = lower(?1) AND is_active = 1",
+                params![username.trim()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()?;
+        let (staff_id, Some(pw_hash)) = row? else { return None };
+        if !Self::verify_argon2(password, &pw_hash) {
+            return None;
+        }
+        let token = format!("rst_{}", uuid::Uuid::now_v7().simple());
+        let token_hash = Self::sha256_hex(&token);
+        let _ = conn.execute(
+            "INSERT INTO staff_sessions (token_hash, staff_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![token_hash, staff_id, now_ts, now_ts + 12 * 3600],
+        );
+        Self::build_staff_session_json(&conn, &staff_id, &token, now_ts).ok()
+    }
+
+    pub fn login_staff_pin(&self, pin: &str, now_ts: i64) -> Option<serde_json::Value> {
+        let clean = pin.trim();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, pin_hash FROM staff_profiles WHERE is_active = 1 AND pin_hash IS NOT NULL")
+            .ok()?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .ok()?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        for (staff_id, pin_hash) in rows {
+            if Self::verify_argon2(clean, &pin_hash) {
+                let token = format!("rst_{}", uuid::Uuid::now_v7().simple());
+                let token_hash = Self::sha256_hex(&token);
+                let _ = conn.execute(
+                    "INSERT INTO staff_sessions (token_hash, staff_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![token_hash, staff_id, now_ts, now_ts + 12 * 3600],
+                );
+                return Self::build_staff_session_json(&conn, &staff_id, &token, now_ts).ok();
+            }
+        }
+        None
+    }
+
+    pub fn verify_staff_pin_permission(&self, pin: &str, required_perm: Option<&str>) -> Option<serde_json::Value> {
+        let clean = pin.trim();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT s.id, s.full_name, r.name, r.is_super_role, r.permissions_json, s.pin_hash
+                FROM staff_profiles s
+                JOIN roles r ON r.id = s.role_id
+                WHERE s.is_active = 1 AND s.pin_hash IS NOT NULL
+                "#,
+            )
+            .ok()?;
+        let rows: Vec<(String, String, String, i64, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .ok()?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        for (id, full_name, role_name, is_super, perms_raw, pin_hash) in rows {
+            if !Self::verify_argon2(clean, &pin_hash) {
+                continue;
+            }
+            if let Some(req) = required_perm {
+                let perms: Vec<String> = serde_json::from_str(&perms_raw).unwrap_or_default();
+                let allowed = is_super != 0 || perms.iter().any(|p| p == "*" || p == req);
+                if !allowed {
+                    continue;
+                }
+            }
+            return Some(serde_json::json!({
+                "staff_id": id,
+                "name": full_name,
+                "role_name": role_name,
+                "is_super_role": is_super != 0,
+            }));
+        }
+        None
+    }
+
+    pub fn active_staff_count(&self) -> i64 {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM staff_profiles WHERE is_active = 1", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    pub fn logout_staff_session(&self, token: &str) {
+        let conn = self.conn.lock().unwrap();
+        let token_hash = Self::sha256_hex(token);
+        let _ = conn.execute("DELETE FROM staff_sessions WHERE token_hash = ?1", params![token_hash]);
     }
 
     pub fn file_size_bytes(&self) -> u64 {
@@ -343,5 +830,31 @@ impl LocalDb {
         let conn = self.conn.lock().unwrap();
         conn.query_row("PRAGMA journal_mode;", [], |r| r.get::<_, String>(0))
             .unwrap_or_else(|_| "unknown".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_check_log_pruning_and_backup_retention() {
+        let tmp_dir = std::env::temp_dir().join(format!("rasava-db-test-{}", uuid::Uuid::now_v7()));
+        let db_path = tmp_dir.join("local.sqlite");
+        let backup_dir = tmp_dir.join("backups");
+        let db = LocalDb::open(&db_path).unwrap();
+
+        assert_eq!(db.quick_check(), "ok");
+
+        for i in 0..520 {
+            db.add_sync_log("HEARTBEAT", "SUCCESS", &format!("tick {i}"), 1_800_000_000 + i).unwrap();
+        }
+        assert_eq!(db.list_sync_logs(600).unwrap().len(), 500);
+
+        let b = db.create_backup(&backup_dir, 2).unwrap();
+        assert!(b.size_bytes > 0);
+        assert!(db.latest_backup_info(&backup_dir).is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
