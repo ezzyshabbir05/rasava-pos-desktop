@@ -1,3 +1,4 @@
+mod catalog;
 mod db;
 mod dpapi;
 mod lease;
@@ -27,7 +28,7 @@ use crate::db::{LocalDb, LocalIdentity, LocalLicense, LocalOutlet};
 use crate::lease::{
     default_trusted_keys, evaluate_offline_state_bound, generate_device_keypair_b64,
     hardware_fingerprint_hash, is_pinned_server_key_valid, is_valid_sync_code_format,
-    sign_device_pop, verify_license_lease, DeviceRole, DEFAULT_API_BASE_URL,
+    sign_device_pop, verify_license_lease, DeviceRole, LeaseEvalInput, DEFAULT_API_BASE_URL,
 };
 use crate::staff::{local_staff_login, local_staff_logout, local_staff_pin_verify};
 use crate::sync::{
@@ -63,7 +64,11 @@ impl AppState {
         if self.realtime_connected.load(Ordering::Relaxed) {
             "LIVE"
         } else if self.cloud_reachable.load(Ordering::Relaxed) {
-            "ONLINE"
+            if self.last_sync_error.read().ok().and_then(|v| v.clone()).is_some() {
+                "ERROR"
+            } else {
+                "ONLINE"
+            }
         } else {
             "OFFLINE"
         }
@@ -164,13 +169,15 @@ fn build_status_payload(state: &AppState) -> serde_json::Value {
 
     let keys = default_trusted_keys(Some(&ident.server_kid), Some(&ident.server_pubkey_b64));
     let (effective, hdr, claims, days_remaining) = evaluate_offline_state_bound(
-        &lic.license_lease_jwt,
-        &ident.device_status,
-        &ident.device_id,
-        &ident.tenant_id,
-        &ident.outlet_id,
-        lic.last_seen_wall_utc,
-        now,
+        &LeaseEvalInput {
+            lease_jwt: &lic.license_lease_jwt,
+            device_status: &ident.device_status,
+            expected_device_id: &ident.device_id,
+            expected_tenant_id: &ident.tenant_id,
+            expected_outlet_id: &ident.outlet_id,
+            last_seen_wall_utc: lic.last_seen_wall_utc,
+            now_utc: now,
+        },
         &keys,
     );
     if effective != "CLOCK_TAMPER_LOCK" {
@@ -307,14 +314,18 @@ async fn local_pair(
             "Sync Code must be 12 characters (XXXX-XXXX-XXXX) without 0, O, 1, or I.",
         ));
     }
-    if let Some(existing) = state.db.load_identity().ok().flatten() {
-        if existing.device_status == "ACTIVE" {
-            return Err(json_err(
-                StatusCode::CONFLICT,
-                "ALREADY_PAIRED",
-                "This PC is already linked to a Master Station. Unlink it before pairing a new Sync Code.",
-            ));
-        }
+    if state
+        .db
+        .load_identity()
+        .ok()
+        .flatten()
+        .is_some_and(|existing| existing.device_status == "ACTIVE")
+    {
+        return Err(json_err(
+            StatusCode::CONFLICT,
+            "ALREADY_PAIRED",
+            "This PC is already linked to a Master Station. Unlink it before pairing a new Sync Code.",
+        ));
     }
     let (priv_b64, pub_b64) = generate_device_keypair_b64();
     let hw_hash = hardware_fingerprint_hash();
@@ -631,6 +642,9 @@ async fn main() -> Result<()> {
         .route("/local/health", get(local_health))
         .route("/local/status", get(local_status))
         .route("/local/config", get(local_config))
+        .route("/local/menu", get(catalog::local_menu))
+        .route("/local/menu/{id}/availability", post(catalog::local_set_item_availability))
+        .route("/local/floorplan", get(catalog::local_floorplan))
         .route("/local/staff/login", post(local_staff_login))
         .route("/local/staff/pin-switch", post(local_staff_login))
         .route("/local/staff/pin-verify", post(local_staff_pin_verify))

@@ -176,12 +176,11 @@ pub fn default_trusted_keys(extra_kid: Option<&str>, extra_pub: Option<&str>) ->
     if let Ok(vk) = verifying_key_from_b64(PINNED_SERVER_PUBKEY_B64) {
         keys.insert(PINNED_SERVER_KID.to_string(), vk);
     }
-    if let (Some(kid), Some(pub_b64)) = (extra_kid, extra_pub) {
-        if kid != PINNED_SERVER_KID {
-            if let Ok(vk) = verifying_key_from_b64(pub_b64) {
-                keys.insert(kid.to_string(), vk);
-            }
-        }
+    if let (Some(kid), Some(pub_b64)) = (extra_kid, extra_pub)
+        && kid != PINNED_SERVER_KID
+        && let Ok(vk) = verifying_key_from_b64(pub_b64)
+    {
+        keys.insert(kid.to_string(), vk);
     }
     keys
 }
@@ -242,27 +241,35 @@ pub fn verify_license_lease(
     Ok((header, claims))
 }
 
+pub struct LeaseEvalInput<'a> {
+    pub lease_jwt: &'a str,
+    pub device_status: &'a str,
+    pub expected_device_id: &'a str,
+    pub expected_tenant_id: &'a str,
+    pub expected_outlet_id: &'a str,
+    pub last_seen_wall_utc: i64,
+    pub now_utc: i64,
+}
+
 /// Evaluates offline license state with tamper, identity-binding, and monotonic clock-rollback detection.
 pub fn evaluate_offline_state_bound(
-    lease_jwt: &str,
-    device_status: &str,
-    expected_device_id: &str,
-    expected_tenant_id: &str,
-    expected_outlet_id: &str,
-    last_seen_wall_utc: i64,
-    now_utc: i64,
+    input: &LeaseEvalInput<'_>,
     trusted_keys: &HashMap<String, VerifyingKey>,
 ) -> (&'static str, Option<LeaseHeader>, Option<LicenseLeaseClaims>, i64) {
-    let (state, hdr, claims, days_left) =
-        evaluate_offline_state(lease_jwt, device_status, last_seen_wall_utc, now_utc, trusted_keys);
-    if let Some(ref c) = claims {
-        if c.device_id.to_string() != expected_device_id
-            || c.tenant_id.to_string() != expected_tenant_id
-            || c.outlet_id.to_string() != expected_outlet_id
-            || c.device_role != DeviceRole::MasterPc
-        {
-            return ("TAMPERED_LOCK", hdr, None, 0);
-        }
+    let (state, hdr, claims, days_left) = evaluate_offline_state(
+        input.lease_jwt,
+        input.device_status,
+        input.last_seen_wall_utc,
+        input.now_utc,
+        trusted_keys,
+    );
+    if let Some(ref c) = claims
+        && (c.device_id.to_string() != input.expected_device_id
+            || c.tenant_id.to_string() != input.expected_tenant_id
+            || c.outlet_id.to_string() != input.expected_outlet_id
+            || c.device_role != DeviceRole::MasterPc)
+    {
+        return ("TAMPERED_LOCK", hdr, None, 0);
     }
     (state, hdr, claims, days_left)
 }
@@ -373,28 +380,32 @@ mod tests {
         // Identity binding prevents transplanting a valid lease from another outlet/PC
         assert_eq!(
             evaluate_offline_state_bound(
-                &jwt,
-                "ACTIVE",
-                &claims.device_id.to_string(),
-                &claims.tenant_id.to_string(),
-                &claims.outlet_id.to_string(),
-                now,
-                now + 60,
-                &keys
+                &LeaseEvalInput {
+                    lease_jwt: &jwt,
+                    device_status: "ACTIVE",
+                    expected_device_id: &claims.device_id.to_string(),
+                    expected_tenant_id: &claims.tenant_id.to_string(),
+                    expected_outlet_id: &claims.outlet_id.to_string(),
+                    last_seen_wall_utc: now,
+                    now_utc: now + 60,
+                },
+                &keys,
             )
             .0,
             "ACTIVE"
         );
         assert_eq!(
             evaluate_offline_state_bound(
-                &jwt,
-                "ACTIVE",
-                &Uuid::now_v7().to_string(),
-                &claims.tenant_id.to_string(),
-                &claims.outlet_id.to_string(),
-                now,
-                now + 60,
-                &keys
+                &LeaseEvalInput {
+                    lease_jwt: &jwt,
+                    device_status: "ACTIVE",
+                    expected_device_id: &Uuid::now_v7().to_string(),
+                    expected_tenant_id: &claims.tenant_id.to_string(),
+                    expected_outlet_id: &claims.outlet_id.to_string(),
+                    last_seen_wall_utc: now,
+                    now_utc: now + 60,
+                },
+                &keys,
             )
             .0,
             "TAMPERED_LOCK"

@@ -20,7 +20,6 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import { Token } from '@astryxdesign/core/Token';
 import {
-  BookOpenText,
   CalendarClock,
   ClipboardList,
   Clock,
@@ -31,12 +30,13 @@ import {
   RefreshCw,
   ShieldAlert,
   Users,
-  UtensilsCrossed,
 } from 'lucide-react';
-import { PosShell } from './components/PosShell.tsx';
 import { LoginBackground } from './components/LoginBackground.tsx';
 import { LogoLoading } from './components/LogoLoading.tsx';
+import { MenuPage, type LocalMenuPayload } from './components/MenuPage.tsx';
+import { PosShell } from './components/PosShell.tsx';
 import { StaffLoginPage } from './components/StaffLoginPage.tsx';
+import { TablesPage, type LocalFloorplanPayload } from './components/TablesPage.tsx';
 import { WindowTitleBar } from './components/WindowTitleBar.tsx';
 import { WorkspaceHeader } from './components/WorkspaceHeader.tsx';
 import { RasavaLogo } from './icons.tsx';
@@ -57,7 +57,7 @@ interface LocalStatus {
   license_state: string;
   revoked_reason?: string | null;
   days_remaining?: number;
-  sync_state?: 'LIVE' | 'ONLINE' | 'OFFLINE';
+  sync_state?: 'LIVE' | 'ONLINE' | 'ERROR' | 'OFFLINE';
   realtime_connected?: boolean;
   cloud_reachable?: boolean;
   last_sync_error?: string | null;
@@ -161,6 +161,8 @@ export default function App() {
   const [booting, setBooting] = useState(true);
   const [status, setStatus] = useState<LocalStatus | null>(null);
   const [config, setConfig] = useState<LocalConfig | null>(null);
+  const [menu, setMenu] = useState<LocalMenuPayload>({ categories: [], items: [], price_overrides: [] });
+  const [floorplan, setFloorplan] = useState<LocalFloorplanPayload>({ sections: [], tables: [] });
   const [logs, setLogs] = useState<SyncLogRow[]>([]);
   const [staffSession, setStaffSession] = useState<StaffSession | null>(null);
   const [route, setRoute] = useState<WorkspaceRouteId>('tables');
@@ -186,12 +188,16 @@ export default function App() {
     if (res.ok && res.data) {
       setStatus(res.data);
       if (res.data.paired) {
-        const [cfgRes, logRes] = await Promise.all([
+        const [cfgRes, logRes, menuRes, floorRes] = await Promise.all([
           electron.bridge<LocalConfig>('/local/config'),
           electron.bridge<{ logs: SyncLogRow[] }>('/local/sync-logs'),
+          electron.bridge<LocalMenuPayload>('/local/menu'),
+          electron.bridge<LocalFloorplanPayload>('/local/floorplan'),
         ]);
         if (cfgRes.ok && cfgRes.data) setConfig(cfgRes.data);
         if (logRes.ok && logRes.data) setLogs(logRes.data.logs);
+        if (menuRes.ok && menuRes.data) setMenu(menuRes.data);
+        if (floorRes.ok && floorRes.data) setFloorplan(floorRes.data);
       }
     }
   }, [electron]);
@@ -335,6 +341,8 @@ export default function App() {
       }
       setStatus(res.data);
       setConfig(null);
+      setMenu({ categories: [], items: [], price_overrides: [] });
+      setFloorplan({ sections: [], tables: [] });
       setLogs([]);
       setStaffSession(null);
       setSyncCode('');
@@ -614,7 +622,7 @@ export default function App() {
   ];
 
   // 4. Exact Rasava-The-Great PosShell Workspace
-  const effectiveSyncState: 'LIVE' | 'ONLINE' | 'OFFLINE' =
+  const effectiveSyncState: 'LIVE' | 'ONLINE' | 'ERROR' | 'OFFLINE' =
     status.sync_state ?? (status.realtime_connected ? 'LIVE' : status.cloud_reachable ? 'ONLINE' : 'OFFLINE');
 
   return (
@@ -669,14 +677,18 @@ export default function App() {
                       ? 'Live Sync'
                       : effectiveSyncState === 'ONLINE'
                         ? 'Cloud Online'
-                        : 'Offline Mode'
+                        : effectiveSyncState === 'ERROR'
+                          ? 'Sync Error'
+                          : 'Offline Mode'
                   }
                   color={
                     effectiveSyncState === 'LIVE'
                       ? 'green'
                       : effectiveSyncState === 'ONLINE'
                         ? 'blue'
-                        : 'yellow'
+                        : effectiveSyncState === 'ERROR'
+                          ? 'red'
+                          : 'yellow'
                   }
                   size="sm"
                 />
@@ -720,7 +732,7 @@ export default function App() {
                         {status.sync_cursors && (
                           <MetadataListItem label="Sync Versions">
                             <Text type="code">
-                              settings v{status.sync_cursors.settings_version} · staff v{status.sync_cursors.staff_version}
+                              settings v{status.sync_cursors.settings_version} · staff v{status.sync_cursors.staff_version} · catalog v{status.sync_cursors.catalog_version} · tables v{status.sync_cursors.tables_version}
                             </Text>
                           </MetadataListItem>
                         )}
@@ -819,12 +831,7 @@ export default function App() {
             )}
 
             {route === 'tables' && (
-              <EmptyState
-                title="Dining Floor Ready for Milestone 2B"
-                description="Your Master Station is paired, DPAPI-protected, and synced with Rasava Cloud. Areas, Tables, and Master Menu sync next."
-                icon={<Icon icon={UtensilsCrossed} size="lg" />}
-                actions={<Button label="View Settings & Sync" variant="secondary" onClick={() => setRoute('settings')} />}
-              />
+              <TablesPage floorplan={floorplan} onSyncNow={() => void handleSyncNow(false)} />
             )}
             {route === 'orders' && (
               <EmptyState title="Orders & Billing (Milestone 2C)" description="Offline-first KOT, split/merge/move bills, and FIFO outbox sync." icon={<Icon icon={ClipboardList} size="lg" />} />
@@ -842,7 +849,24 @@ export default function App() {
               <EmptyState title="Waitlist (Milestone 2C)" description="Walk-in queue and quoted wait times." icon={<Icon icon={Clock} size="lg" />} />
             )}
             {route === 'menu' && (
-              <EmptyState title="Menu Catalog (Milestone 2B)" description="Tenant Master Menu synced in real time with local 86 stock toggle." icon={<Icon icon={BookOpenText} size="lg" />} />
+              <MenuPage
+                menu={menu}
+                onSyncNow={() => void handleSyncNow(false)}
+                onToggleAvailability={async (itemId, nextAvail) => {
+                  const res = await electron.bridge<{ synced_cloud: boolean }>(
+                    `/local/menu/${itemId}/availability`,
+                    { method: 'POST', body: { is_available: nextAvail } },
+                  );
+                  if (!res.ok) throw new Error(res.error?.message || 'Failed to update stock');
+                  await loadAll();
+                  toast({
+                    type: 'info',
+                    body: res.data?.synced_cloud
+                      ? `Updated & synced to Rasava Cloud.`
+                      : `Saved locally (will sync when online).`,
+                  });
+                }}
+              />
             )}
             {route === 'reports' && (
               <EmptyState title="Shifts & Day-End Z-Report (Milestone 2D)" description="X-Report, cash denominations, and Cloud reconciliation checksum." icon={<Icon icon={Users} size="lg" />} />

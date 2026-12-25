@@ -71,7 +71,7 @@ export interface PosShellProps {
   deviceCode: string;
   deviceName: string;
   session: StaffSession | null;
-  syncState: 'LIVE' | 'ONLINE' | 'OFFLINE';
+  syncState: 'LIVE' | 'ONLINE' | 'ERROR' | 'OFFLINE';
   lastSyncError?: string | null;
   bridgeState: BridgeLifecycleState;
   clockSkewSecs: number;
@@ -291,7 +291,11 @@ export function PosShell({
 }: PosShellProps) {
   const groups: Array<Exclude<NavGroupId, 'system'>> = ['floor', 'guests', 'backoffice'];
   const showBanner =
-    bridgeState !== 'ready' || clockSkewSecs > 300 || licenseState === 'GRACE_PERIOD' || syncState === 'OFFLINE';
+    bridgeState !== 'ready' ||
+    clockSkewSecs > 300 ||
+    licenseState === 'GRACE_PERIOD' ||
+    syncState === 'OFFLINE' ||
+    syncState === 'ERROR';
 
   return (
     <AppShell
@@ -331,6 +335,17 @@ export function PosShell({
                 description={graceDesc || 'Please renew soon to avoid interruption.'}
                 endContent={
                   <Button label="Check License" size="sm" variant="secondary" isLoading={syncBusy} clickAction={onSyncNow} />
+                }
+              />
+            )}
+            {syncState === 'ERROR' && bridgeState === 'ready' && (
+              <Banner
+                status="error"
+                container="section"
+                title="Cloud Sync Error"
+                description={lastSyncError || 'Rasava Cloud returned an error during sync. Check Settings → Local Sync Activity for details.'}
+                endContent={
+                  <Button label="Retry Sync" size="sm" variant="secondary" isLoading={syncBusy} clickAction={onSyncNow} />
                 }
               />
             )}

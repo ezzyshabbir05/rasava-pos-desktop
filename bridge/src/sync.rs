@@ -84,13 +84,62 @@ fn jitter_secs(base: u64) -> u64 {
 
 pub(crate) async fn refresh_clock_skew(state: &AppState) {
     let url = format!("{}/api/v1/time", DEFAULT_API_BASE_URL.trim_end_matches('/'));
-    if let Ok(resp) = state.http.get(&url).send().await {
-        if let Ok(t) = resp.json::<CloudTimeResponse>().await {
-            let local_now = Utc::now().timestamp();
-            state
-                .clock_skew_secs
-                .store((t.server_unix - local_now).abs(), Ordering::Relaxed);
-            state.emit_local("CLOCK_SKEW");
+    if let Ok(resp) = state.http.get(&url).send().await
+        && let Ok(t) = resp.json::<CloudTimeResponse>().await
+    {
+        let local_now = Utc::now().timestamp();
+        state
+            .clock_skew_secs
+            .store((t.server_unix - local_now).abs(), Ordering::Relaxed);
+        state.emit_local("CLOCK_SKEW");
+    }
+}
+
+/// Drains queued offline 86 (Out-of-Stock) toggles upstream before delta pulls overwrite local rows.
+pub(crate) async fn flush_pending_availability(state: &AppState) {
+    let pending = state.db.list_pending_availability();
+    if pending.is_empty() {
+        return;
+    }
+    let Some(ident) = state
+        .db
+        .load_identity()
+        .ok()
+        .flatten()
+        .filter(|i| i.device_status == "ACTIVE")
+    else {
+        return;
+    };
+    let url = format!("{}/api/v1/devices/menu/availability", DEFAULT_API_BASE_URL.trim_end_matches('/'));
+    for (item_id, is_available) in pending {
+        let now = Utc::now().timestamp();
+        let Some(pop_sig) = sign_device_pop(&ident.device_privkey_b64, &ident.device_id, now) else {
+            return;
+        };
+        match state
+            .http
+            .post(&url)
+            .bearer_auth(&ident.device_token)
+            .header("x-device-timestamp", now.to_string())
+            .header("x-device-signature", pop_sig)
+            .json(&serde_json::json!({
+                "item_id": item_id,
+                "is_available": is_available,
+            }))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND => {
+                let _ = state.db.clear_pending_availability(&item_id);
+            }
+            Ok(r) => {
+                tracing::warn!("pending 86 flush returned HTTP {} for {item_id}", r.status());
+                break;
+            }
+            Err(e) => {
+                tracing::warn!("pending 86 flush paused: {e}");
+                break;
+            }
         }
     }
 }
@@ -136,7 +185,8 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
             let (code, msg) = serde_json::from_str::<CloudErrorEnvelope>(&text)
                 .map(|e| (e.error.code, e.error.message))
                 .unwrap_or_else(|_| ("SYNC_FAILED".into(), format!("Cloud heartbeat returned {status}")));
-            state.cloud_reachable.store(false, Ordering::Relaxed);
+            // The server WAS reachable — never falsely report "Offline Mode" for auth, clock, or 4xx/5xx responses.
+            state.cloud_reachable.store(true, Ordering::Relaxed);
             state.set_last_error(Some(msg.clone()));
             if code == "DEVICE_POP_EXPIRED" {
                 refresh_clock_skew(state).await;
@@ -144,8 +194,11 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
                 state.emit_local("SYNC_STATE_CHANGED");
                 return Err(json_err(StatusCode::BAD_GATEWAY, &code, msg));
             }
-            if code == "DEVICE_REVOKED" || code == "DEVICE_UNLINKED" || code == "DEVICE_NOT_FOUND" {
-                let next_status = if code == "DEVICE_REVOKED" { "REVOKED" } else { "UNLINKED" };
+            if matches!(
+                code.as_str(),
+                "DEVICE_REVOKED" | "DEVICE_UNLINKED" | "DEVICE_NOT_FOUND" | "INVALID_DEVICE_TOKEN" | "MISSING_DEVICE_TOKEN"
+            ) {
+                let next_status = if code == "DEVICE_UNLINKED" { "UNLINKED" } else { "REVOKED" };
                 let _ = state.db.set_device_status(next_status);
                 let _ = state.db.add_sync_log("HEARTBEAT", "REVOKED", &msg, now);
                 state.realtime_connected.store(false, Ordering::Relaxed);
@@ -159,10 +212,10 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
 
         let hb = resp.json::<CloudHeartbeatResponse>().await
             .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "BAD_CLOUD_RESPONSE", e.to_string()))?;
-        if let Some(ref rotated_token) = hb.new_device_token {
-            if let Err(e) = state.db.update_device_token(rotated_token) {
-                tracing::error!("failed to persist rotated device token: {e}");
-            }
+        if let Some(ref rotated_token) = hb.new_device_token
+            && let Err(e) = state.db.update_device_token(rotated_token)
+        {
+            tracing::error!("failed to persist rotated device token: {e}");
         }
         let keys = default_trusted_keys(Some(&ident.server_kid), Some(&ident.server_pubkey_b64));
         let (_, claims) = verify_license_lease(&hb.license_lease_jwt, &keys)
@@ -179,25 +232,25 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
                 "Signed lease claims did not match this Master Station.",
             ));
         }
-        if let Some(prev) = state.db.load_license().ok().flatten() {
-            if claims.license_version < prev.license_version {
-                let _ = state.db.add_sync_log("HEARTBEAT", "ERROR", "Rejected older replayed license lease version", now);
-                return Err(json_err(
-                    StatusCode::BAD_GATEWAY,
-                    "LEASE_DOWNGRADE_REJECTED",
-                    "Rejected outdated license lease (possible replay).",
-                ));
-            }
+        if let Some(prev) = state.db.load_license().ok().flatten()
+            && claims.license_version < prev.license_version
+        {
+            let _ = state.db.add_sync_log("HEARTBEAT", "ERROR", "Rejected older replayed license lease version", now);
+            return Err(json_err(
+                StatusCode::BAD_GATEWAY,
+                "LEASE_DOWNGRADE_REJECTED",
+                "Rejected outdated license lease (possible replay).",
+            ));
         }
 
         let server_ts = hb.server_time_utc.timestamp();
         state.clock_skew_secs.store((server_ts - now).abs(), Ordering::Relaxed);
         state.cloud_reachable.store(true, Ordering::Relaxed);
         state.set_last_error(None);
-        if let Some(upd) = hb.app_update {
-            if let Ok(mut w) = state.app_update.write() {
-                *w = upd;
-            }
+        if let Some(upd) = hb.app_update
+            && let Ok(mut w) = state.app_update.write()
+        {
+            *w = upd;
         }
         let outlet = LocalOutlet {
             outlet_id: hb.outlet.outlet_id, tenant_id: hb.outlet.tenant_id, outlet_code: hb.outlet.outlet_code,
@@ -230,7 +283,8 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
         }
     };
 
-    // Release heartbeat_lock before pulling deltas so concurrent UI calls don't stall.
+    // Release heartbeat_lock before flushing offline 86 queue and pulling deltas.
+    flush_pending_availability(state).await;
     if cursors_to_pull {
         let _ = perform_delta_pull(state, false).await;
     }
@@ -254,9 +308,13 @@ pub(crate) async fn perform_delta_pull(state: &AppState, force_full: bool) -> Re
     };
 
     let (local_s, local_st, local_c, local_t) = state.db.load_cursors();
-    let (settings_since, staff_since) = if force_full { (0, 0) } else { (local_s, local_st) };
+    let (settings_since, staff_since, catalog_since, tables_since) = if force_full {
+        (0, 0, 0, 0)
+    } else {
+        (local_s, local_st, local_c, local_t)
+    };
     let url = format!(
-        "{}/api/v1/devices/sync/pull?settings_since={settings_since}&staff_since={staff_since}",
+        "{}/api/v1/devices/sync/pull?settings_since={settings_since}&staff_since={staff_since}&catalog_since={catalog_since}&tables_since={tables_since}",
         DEFAULT_API_BASE_URL.trim_end_matches('/')
     );
     let resp = match state
@@ -317,19 +375,39 @@ pub(crate) async fn perform_delta_pull(state: &AppState, force_full: bool) -> Re
             }
         }
     }
-    if let Some(c) = cursors {
-        if let Some(v) = c.get("catalog_version").and_then(|v| v.as_i64()) {
-            next_c = next_c.max(v);
+    if let Some(cb) = payload.get("catalog_bundle") {
+        match state.db.save_catalog_bundle(cb) {
+            Ok(()) => {
+                if let Some(v) = cursors.and_then(|c| c.get("catalog_version")).and_then(|v| v.as_i64()) {
+                    next_c = v;
+                }
+                updated = true;
+            }
+            Err(e) => {
+                tracing::error!("failed to save catalog_bundle locally: {e}");
+                let _ = state.db.add_sync_log("CATALOG_SYNC", "ERROR", &format!("Catalog save failed: {e}"), now);
+            }
         }
-        if let Some(v) = c.get("tables_version").and_then(|v| v.as_i64()) {
-            next_t = next_t.max(v);
+    }
+    if let Some(tb) = payload.get("tables_bundle") {
+        match state.db.save_tables_bundle(tb) {
+            Ok(()) => {
+                if let Some(v) = cursors.and_then(|c| c.get("tables_version")).and_then(|v| v.as_i64()) {
+                    next_t = v;
+                }
+                updated = true;
+            }
+            Err(e) => {
+                tracing::error!("failed to save tables_bundle locally: {e}");
+                let _ = state.db.add_sync_log("TABLES_SYNC", "ERROR", &format!("Floorplan save failed: {e}"), now);
+            }
         }
     }
 
-    if next_s != local_s || next_st != local_st || next_c != local_c || next_t != local_t {
-        if let Err(e) = state.db.save_cursors(next_s, next_st, next_c, next_t) {
-            tracing::error!("failed to persist sync cursors: {e}");
-        }
+    if (next_s != local_s || next_st != local_st || next_c != local_c || next_t != local_t)
+        && let Err(e) = state.db.save_cursors(next_s, next_st, next_c, next_t)
+    {
+        tracing::error!("failed to persist sync cursors: {e}");
     }
     if updated {
         let label = if force_full { "Full config & staff resync completed" } else { "Synced outlet settings & staff profiles" };
@@ -421,8 +499,12 @@ pub(crate) fn spawn_realtime_sse_daemon(state: AppState) {
                         if data.is_empty() || data.contains("\"CONNECTED\"") {
                             continue;
                         }
-                        // Smart dispatch: avoid wasteful license signing on pure config/staff pushes.
-                        if data.contains("\"SETTINGS_UPDATED\"") || data.contains("\"STAFF_UPDATED\"") {
+                        // Smart dispatch: avoid wasteful license signing on pure config/staff/menu/floorplan pushes.
+                        if data.contains("\"SETTINGS_UPDATED\"")
+                            || data.contains("\"STAFF_UPDATED\"")
+                            || data.contains("\"CATALOG_UPDATED\"")
+                            || data.contains("\"TABLES_UPDATED\"")
+                        {
                             let _ = perform_delta_pull(&state, false).await;
                         } else if data.contains("\"RESYNC\"") {
                             let _ = perform_heartbeat(&state).await;
@@ -463,10 +545,10 @@ pub(crate) fn spawn_background_daemon(state: AppState) {
                     .map(|b| b.created_at)
                     .unwrap_or(0);
                 let now = Utc::now().timestamp();
-                if now - last_backup_ts >= DAILY_BACKUP_INTERVAL_SECS {
-                    if let Ok(info) = state.db.create_backup(&state.backup_dir, BACKUP_KEEP_COUNT) {
-                        let _ = state.db.add_sync_log("BACKUP", "SUCCESS", &format!("Auto-backup {}", info.file_name), info.created_at);
-                    }
+                if now - last_backup_ts >= DAILY_BACKUP_INTERVAL_SECS
+                    && let Ok(info) = state.db.create_backup(&state.backup_dir, BACKUP_KEEP_COUNT)
+                {
+                    let _ = state.db.add_sync_log("BACKUP", "SUCCESS", &format!("Auto-backup {}", info.file_name), info.created_at);
                 }
 
                 match perform_heartbeat(&state).await {
