@@ -4,18 +4,20 @@ import { Button } from '@astryxdesign/core/Button';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Grid } from '@astryxdesign/core/Grid';
 import { Icon } from '@astryxdesign/core/Icon';
-import { HStack, VStack } from '@astryxdesign/core/Layout';
+import { HStack, StackItem, VStack } from '@astryxdesign/core/Layout';
 import { Section } from '@astryxdesign/core/Section';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Switch } from '@astryxdesign/core/Switch';
-import { Table, pixel, proportional, type TableColumn } from '@astryxdesign/core/Table';
+import { paginateData, pixel, proportional, Table, type TableColumn } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Token } from '@astryxdesign/core/Token';
 import { useToast } from '@astryxdesign/core/Toast';
 import { BookOpenText, Search } from 'lucide-react';
+import { formatINR } from '../lib/pos-types.ts';
 import { DietaryIcon } from './DietaryIcon.tsx';
+import { TablePagination } from './ui/TablePagination.tsx';
 
 export interface LocalMenuCategory {
   id: string;
@@ -49,14 +51,6 @@ export interface LocalMenuPayload {
   }>;
 }
 
-function formatINR(paise: number): string {
-  return new Intl.NumberFormat('en-IN', {
-    style: 'currency',
-    currency: 'INR',
-    minimumFractionDigits: 2,
-  }).format((paise || 0) / 100);
-}
-
 export function MenuPage({
   menu,
   onSyncNow,
@@ -70,6 +64,8 @@ export function MenuPage({
   const [selectedCat, setSelectedCat] = useState('all');
   const [stockFilter, setStockFilter] = useState<'all' | 'available' | 'unavailable'>('all');
   const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
   const [togglingId, setTogglingId] = useState<string | null>(null);
 
   const filtered = useMemo(() => {
@@ -87,6 +83,12 @@ export function MenuPage({
     });
   }, [menu.items, search, selectedCat, stockFilter]);
 
+  const safePage = Math.min(page, Math.max(1, Math.ceil(filtered.length / pageSize)));
+  const pagedRows = useMemo(
+    () => paginateData(filtered, safePage, pageSize),
+    [filtered, pageSize, safePage],
+  );
+
   if (menu.items.length === 0) {
     return (
       <EmptyState
@@ -102,27 +104,45 @@ export function MenuPage({
     {
       key: 'name',
       header: 'Dish',
-      width: proportional(1.5, { minWidth: 220 }),
+      width: proportional(1.5, { minWidth: 240 }),
       renderCell: (i) => {
         const overrideCount = menu.price_overrides.filter((p) => p.item_id === i.id).length;
         return (
-          <VStack gap={0.5}>
-            <HStack gap={2} vAlign="center">
-              <DietaryIcon type={i.dietary_type} size={15} />
-              <Text weight="semibold">{i.name}</Text>
-              {i.short_code && <Text type="code" size="sm">#{i.short_code}</Text>}
-              {overrideCount > 0 && <Token label={`${overrideCount} area/ch`} color="blue" size="sm" />}
-            </HStack>
-            <Text type="supporting" color="secondary">{i.category_name} · {i.kitchen_station}</Text>
-          </VStack>
+          <HStack gap={2} vAlign="start">
+            <DietaryIcon type={i.dietary_type} size={14} />
+            <StackItem size="fill">
+              <VStack gap={0.5} width="100%">
+                <HStack gap={1.5} vAlign="center" wrap="wrap">
+                  <Text weight="medium" size="sm">{i.name}</Text>
+                  {i.short_code && (
+                    <Text type="supporting" color="secondary" size="xsm">#{i.short_code}</Text>
+                  )}
+                  {overrideCount > 0 && <Token label={`${overrideCount} area/ch`} color="blue" size="sm" />}
+                </HStack>
+                <Text type="supporting" color="secondary" size="xsm">
+                  {i.kitchen_station}
+                </Text>
+              </VStack>
+            </StackItem>
+          </HStack>
         );
       },
+    },
+    {
+      key: 'category_name',
+      header: 'Category',
+      width: pixel(160),
+      renderCell: (i) => <Text color="secondary" size="sm" maxLines={1}>{i.category_name}</Text>,
     },
     {
       key: 'effective_price_minor',
       header: 'Price',
       width: pixel(130),
-      renderCell: (i) => <Text weight="semibold">{formatINR(i.effective_price_minor)}</Text>,
+      renderCell: (i) => (
+        <Text weight="semibold" size="sm" hasTabularNumbers>
+          {formatINR(i.effective_price_minor)}
+        </Text>
+      ),
     },
     {
       key: 'is_available',
@@ -157,7 +177,17 @@ export function MenuPage({
       />
 
       <Grid columns={{ minWidth: 200, max: 3, repeat: 'fit' }} gap={3}>
-        <TextInput label="Search" placeholder="Name or #short code" value={search} onChange={setSearch} startIcon={Search} />
+        <TextInput
+          label="Search"
+          placeholder="Name or #short code"
+          value={search}
+          onChange={(v) => {
+            setSearch(v);
+            setPage(1);
+          }}
+          startIcon={Search}
+          hasClear
+        />
         <Selector
           label="Category"
           options={[
@@ -165,11 +195,21 @@ export function MenuPage({
             ...menu.categories.map((c) => ({ value: c.id, label: c.name })),
           ]}
           value={selectedCat}
-          onChange={(v) => setSelectedCat(v || 'all')}
+          onChange={(v) => {
+            setSelectedCat(v || 'all');
+            setPage(1);
+          }}
         />
         <VStack gap={1}>
           <Text size="sm" weight="medium">Availability</Text>
-          <SegmentedControl label="Stock filter" value={stockFilter} onChange={(v) => setStockFilter(v as 'all' | 'available' | 'unavailable')}>
+          <SegmentedControl
+            label="Stock filter"
+            value={stockFilter}
+            onChange={(v) => {
+              setStockFilter(v as 'all' | 'available' | 'unavailable');
+              setPage(1);
+            }}
+          >
             <SegmentedControlItem label="All" value="all" />
             <SegmentedControlItem label="In Stock" value="available" />
             <SegmentedControlItem label="86'd" value="unavailable" />
@@ -177,8 +217,18 @@ export function MenuPage({
         </VStack>
       </Grid>
 
-      <Section variant="section" padding={4}>
-        <Table<LocalMenuItem> data={filtered} columns={columns} idKey="id" hasHover />
+      <Section variant="section" padding={0}>
+        <Table<LocalMenuItem> data={pagedRows} columns={columns} idKey="id" hasHover />
+        <TablePagination
+          page={safePage}
+          pageSize={pageSize}
+          totalItems={filtered.length}
+          onPageChange={setPage}
+          onPageSizeChange={(n) => {
+            setPageSize(n);
+            setPage(1);
+          }}
+        />
       </Section>
     </VStack>
   );

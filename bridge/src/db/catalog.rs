@@ -338,4 +338,14 @@ impl LocalDb {
         conn.execute("DELETE FROM pending_86_queue WHERE item_id = ?1", params![item_id])?;
         Ok(())
     }
+
+    pub fn active_menu_item_count(&self) -> i64 {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT COUNT(*) FROM menu_items WHERE is_active = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
 }

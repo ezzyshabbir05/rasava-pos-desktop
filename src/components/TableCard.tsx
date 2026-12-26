@@ -1,3 +1,4 @@
+import { useEffect, useMemo, useState } from 'react';
 import { ClickableCard } from '@astryxdesign/core/ClickableCard';
 import { ContextMenu, type ContextMenuOption } from '@astryxdesign/core/ContextMenu';
 import type { DropdownMenuOption } from '@astryxdesign/core/DropdownMenu';
@@ -5,8 +6,13 @@ import { Icon } from '@astryxdesign/core/Icon';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { MoreMenu } from '@astryxdesign/core/MoreMenu';
 import { Heading, Text } from '@astryxdesign/core/Text';
-import { UserPlus } from 'lucide-react';
-import { TABLE_STATUS_CONFIG, type NormalizedTableStatus } from '../lib/presenters.ts';
+import { CreditCard, PauseCircle, Receipt, UserPlus, UtensilsCrossed } from 'lucide-react';
+import { formatINR } from '../lib/pos-types.ts';
+import {
+  formatDurationMinutes,
+  TABLE_STATUS_CONFIG,
+  type NormalizedTableStatus,
+} from '../lib/presenters.ts';
 
 export interface LocalDiningTable {
   id: string;
@@ -18,6 +24,11 @@ export interface LocalDiningTable {
   is_active: boolean;
   version: number;
   status?: NormalizedTableStatus;
+  running_total_minor?: number;
+  order_number?: string | null;
+  guest_name?: string | null;
+  opened_at?: number | null;
+  is_hold?: boolean;
 }
 
 export interface TableCardProps {
@@ -29,19 +40,64 @@ export function TableCard({ table, onSelect }: TableCardProps) {
   const statusKey: NormalizedTableStatus = table.status ?? 'vacant';
   const config = TABLE_STATUS_CONFIG[statusKey];
 
-  const menuItems: DropdownMenuOption[] = [
-    {
-      id: 'seat',
-      label: 'Seat Walk-in Party (Milestone 2C)',
-      icon: <Icon icon={UserPlus} size="sm" />,
-      onClick: () => onSelect(table),
-    },
-  ];
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (statusKey === 'vacant' || !table.opened_at) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, [statusKey, table.opened_at]);
 
-  const contextItems: ContextMenuOption[] = menuItems.map((item) => item as ContextMenuOption);
+  const elapsedMins = useMemo(() => {
+    if (statusKey === 'vacant' || !table.opened_at) return 0;
+    return Math.max(0, Math.floor((nowMs / 1000 - table.opened_at) / 60));
+  }, [nowMs, statusKey, table.opened_at]);
+
+  const statusSubtitle =
+    statusKey === 'vacant'
+      ? 'Vacant'
+      : table.is_hold
+        ? `Hold · ${formatDurationMinutes(elapsedMins)}`
+        : `${config.label}${table.opened_at ? ` · ${formatDurationMinutes(elapsedMins)}` : ''}`;
+
+  const menuItems = useMemo<DropdownMenuOption[]>(() => {
+    if (statusKey === 'vacant') {
+      return [
+        {
+          id: 'seat',
+          label: 'Seat Walk-in Party',
+          icon: <Icon icon={UserPlus} size="sm" />,
+          onClick: () => onSelect(table),
+        },
+      ];
+    }
+    const items: DropdownMenuOption[] = [
+      {
+        id: 'open-order',
+        label: table.is_hold ? 'Resume Held Order' : 'Open in POS Order Punch',
+        icon: <Icon icon={table.is_hold ? PauseCircle : UtensilsCrossed} size="sm" />,
+        onClick: () => onSelect(table),
+      },
+      {
+        id: 'bill',
+        label: statusKey === 'billed' ? 'Collect Settlement' : 'Bill & Settle Order',
+        icon: <Icon icon={statusKey === 'billed' ? CreditCard : Receipt} size="sm" />,
+        onClick: () => onSelect(table),
+      },
+    ];
+    return items;
+  }, [onSelect, statusKey, table]);
+
+  const contextItems = useMemo<ContextMenuOption[]>(
+    () => menuItems.map((item) => item as ContextMenuOption),
+    [menuItems],
+  );
 
   return (
-    <ContextMenu items={contextItems} style={{ width: '100%' }} label={`Table ${table.table_code} Actions`}>
+    <ContextMenu
+      items={contextItems}
+      style={{ width: '100%' }}
+      label={`Table ${table.table_code} Actions`}
+    >
       <ClickableCard
         label={`Table ${table.table_code}`}
         padding={2}
@@ -69,10 +125,15 @@ export function TableCard({ table, onSelect }: TableCardProps) {
             </Heading>
             <Text
               type="supporting"
+              size="xsm"
               weight="semibold"
-              style={{ color: config.textColor, marginTop: '2px', letterSpacing: '0.01em' }}
+              style={{
+                color: config.textColor,
+                marginTop: '2px',
+                letterSpacing: '0.01em',
+              }}
             >
-              {config.label}
+              {statusSubtitle}
             </Text>
           </VStack>
           <HStack
@@ -92,12 +153,45 @@ export function TableCard({ table, onSelect }: TableCardProps) {
         </HStack>
 
         <HStack justify="between" vAlign="center" width="100%">
-          <Text type="supporting" color="secondary">
-            {table.capacity} seats
-          </Text>
-          <Text type="supporting" color="secondary" weight="medium">
-            Floorplan synced
-          </Text>
+          {statusKey === 'vacant' ? (
+            <>
+              <Text type="supporting" color="secondary" size="xsm">
+                {table.capacity} seats
+              </Text>
+              <Text type="supporting" color="secondary" size="xsm" weight="medium">
+                Tap to seat
+              </Text>
+            </>
+          ) : statusKey === 'billed' ? (
+            <>
+              <Text
+                type="supporting"
+                size="xsm"
+                weight="semibold"
+                style={{ color: config.textColor }}
+              >
+                Awaiting payment
+              </Text>
+              <Text
+                type="body"
+                weight="bold"
+                size="sm"
+                hasTabularNumbers
+                style={{ color: config.textColor }}
+              >
+                {formatINR(table.running_total_minor)}
+              </Text>
+            </>
+          ) : (
+            <>
+              <Text type="supporting" color="secondary" size="xsm" maxLines={1}>
+                {table.guest_name ? table.guest_name : `${table.capacity} pax`}
+              </Text>
+              <Text type="body" weight="bold" size="sm" hasTabularNumbers>
+                {formatINR(table.running_total_minor)}
+              </Text>
+            </>
+          )}
         </HStack>
       </ClickableCard>
     </ContextMenu>

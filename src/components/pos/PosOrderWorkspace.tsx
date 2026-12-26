@@ -1,0 +1,1152 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Badge } from '@astryxdesign/core/Badge';
+import { Banner } from '@astryxdesign/core/Banner';
+import { Button } from '@astryxdesign/core/Button';
+import { Center } from '@astryxdesign/core/Center';
+import { ClickableCard } from '@astryxdesign/core/ClickableCard';
+import { Drawer } from '@astryxdesign/core/Drawer';
+import type { DropdownMenuOption } from '@astryxdesign/core/DropdownMenu';
+import { EmptyState } from '@astryxdesign/core/EmptyState';
+import { Grid } from '@astryxdesign/core/Grid';
+import { Icon } from '@astryxdesign/core/Icon';
+import { IconButton } from '@astryxdesign/core/IconButton';
+import {
+  HStack,
+  Layout,
+  LayoutContent,
+  LayoutFooter,
+  LayoutHeader,
+  LayoutPanel,
+  StackItem,
+  VStack,
+} from '@astryxdesign/core/Layout';
+import { List, ListItem } from '@astryxdesign/core/List';
+import { MoreMenu } from '@astryxdesign/core/MoreMenu';
+import { ResizeHandle, useResizable } from '@astryxdesign/core/Resizable';
+import { Selector } from '@astryxdesign/core/Selector';
+import { Tab, TabList } from '@astryxdesign/core/TabList';
+import { Text } from '@astryxdesign/core/Text';
+import { TextInput } from '@astryxdesign/core/TextInput';
+import { useToast } from '@astryxdesign/core/Toast';
+import {
+  ArrowLeft,
+  Ban,
+  CheckCircle2,
+  Hash,
+  Info,
+  Minus,
+  Plus,
+  Search,
+  ShoppingBag,
+  SlidersHorizontal,
+  Star,
+} from 'lucide-react';
+import { DietaryIcon } from '../DietaryIcon.tsx';
+import type { LocalMenuItem, LocalMenuPayload } from '../MenuPage.tsx';
+import type { LocalFloorplanPayload } from '../TablesPage.tsx';
+import { FormDialog } from '../ui/FormDialog.tsx';
+import { WorkspaceHeader } from '../WorkspaceHeader.tsx';
+import {
+  formatINR,
+  type CustomerDto,
+  type InvoiceRecord,
+  type OrderDetail,
+  type OrderSummary,
+  type SelectedModifier,
+} from '../../lib/pos-types.ts';
+import { getChannelLabel } from '../../lib/presenters.ts';
+import { CancelKotItemDialog, type CancelItemTarget } from './CancelKotItemDialog.tsx';
+import { ItemCustomizeDialog } from './ItemCustomizeDialog.tsx';
+import { ItemDetailsDialog, type ExtendedMenuItem } from './ItemDetailsDialog.tsx';
+import { ManagerPinDialog } from './ManagerPinDialog.tsx';
+import { OrderBillingPanel } from './OrderBillingPanel.tsx';
+import { ReceiptPreviewDialog } from './ReceiptPreviewDialog.tsx';
+import { SettlePaymentDialog } from './SettlePaymentDialog.tsx';
+import { SplitBillDialog } from './SplitBillDialog.tsx';
+
+function parseShortCode(raw: string): { code: string; qty: number; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed.includes('*')) return { code: trimmed, qty: 1 };
+  const parts = trimmed.split('*');
+  if (parts.length !== 2) return { code: '', qty: 1, error: 'Use qty*code (e.g. 2*101)' };
+  const left = parts[0]!.trim();
+  const right = parts[1]!.trim();
+  if (/^\d+$/.test(left) && right) return { code: right, qty: Math.max(1, Number(left)) };
+  if (/^\d+$/.test(right) && left) return { code: left, qty: Math.max(1, Number(right)) };
+  return { code: '', qty: 1, error: 'Use qty*code (e.g. 2*101)' };
+}
+
+const PosMenuItemCard = memo(function PosMenuItemCard({
+  item,
+  stagedQty,
+  isFavorite,
+  disabled,
+  onSelectCard,
+  onDecrement,
+  onToggleFavorite,
+  onToggleStock,
+  onShowDetails,
+}: {
+  item: ExtendedMenuItem;
+  stagedQty: number;
+  isFavorite: boolean;
+  disabled: boolean;
+  onSelectCard: (item: ExtendedMenuItem) => void;
+  onDecrement: (itemId: string) => void;
+  onToggleFavorite: (itemId: string) => void;
+  onToggleStock: (item: ExtendedMenuItem) => void;
+  onShowDetails: (item: ExtendedMenuItem) => void;
+}) {
+  const formattedPrice = formatINR(item.effective_price_minor);
+  const hasCustomizations = Boolean(item.modifiers_json && item.modifiers_json.length > 0);
+
+  const menuOptions: DropdownMenuOption[] = [
+    {
+      id: 'fav',
+      label: isFavorite ? 'Remove from Favourites' : 'Mark as Favourite',
+      icon: <Icon icon={Star} size="sm" color={isFavorite ? 'accent' : 'secondary'} />,
+      onClick: () => onToggleFavorite(item.id),
+    },
+    {
+      id: 'details',
+      label: 'Item Details',
+      icon: <Icon icon={Info} size="sm" />,
+      onClick: () => onShowDetails(item),
+    },
+    {
+      id: 'stock',
+      label: item.is_available ? 'Mark Out of Stock (86)' : 'Mark In Stock',
+      icon: <Icon icon={item.is_available ? Ban : CheckCircle2} size="sm" />,
+      onClick: () => onToggleStock(item),
+    },
+  ];
+
+  if (hasCustomizations && item.is_available) {
+    menuOptions.push({ type: 'divider' });
+    menuOptions.push({
+      id: 'customize-add',
+      label: 'Customise & Add',
+      icon: <Icon icon={SlidersHorizontal} size="sm" />,
+      onClick: () => onSelectCard(item),
+    });
+  }
+
+  return (
+    <ClickableCard
+      label={`${item.name} — ${formattedPrice}`}
+      padding={2}
+      variant={item.is_available ? 'default' : 'muted'}
+      elevation="none"
+      isDisabled={!item.is_available || disabled}
+      onClick={() => onSelectCard(item)}
+    >
+      <VStack gap={1} width="100%" height="100%" justify="between">
+        <VStack gap={0.5} width="100%">
+          <HStack justify="between" vAlign="center" width="100%" gap={1}>
+            <HStack gap={1.5} vAlign="center">
+              <DietaryIcon type={item.dietary_type} size={14} />
+              {item.short_code && (
+                <Text type="supporting" size="xsm" color="secondary" weight="semibold" hasTabularNumbers>
+                  {item.short_code.toUpperCase()}
+                </Text>
+              )}
+              {isFavorite && <Icon icon={Star} size="xsm" color="accent" />}
+            </HStack>
+            <HStack
+              onClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+            >
+              <MoreMenu
+                items={menuOptions}
+                label={`${item.name} options`}
+                size="sm"
+                variant="ghost"
+                placement="below"
+                alignment="end"
+              />
+            </HStack>
+          </HStack>
+
+          <Text type="body" weight="semibold" size="sm" maxLines={2}>
+            {item.name}
+          </Text>
+        </VStack>
+
+        <HStack justify="between" vAlign="center" width="100%" gap={1.5}>
+          <Text type="body" weight="bold" size="sm" hasTabularNumbers style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
+            {formattedPrice}
+          </Text>
+
+          {!item.is_available ? (
+            <Text type="supporting" size="xsm" color="secondary" weight="medium">
+              Out
+            </Text>
+          ) : (
+            <HStack
+              gap={0}
+              vAlign="center"
+              style={{
+                borderRadius: 'var(--radius-element)',
+                border: '1px solid var(--color-border)',
+                flexShrink: 0,
+              }}
+              onClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+            >
+              {stagedQty > 0 && (
+                <>
+                  <IconButton
+                    icon={<Icon icon={Minus} size="xsm" />}
+                    label={`Remove one ${item.name}`}
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => onDecrement(item.id)}
+                  />
+                  <HStack width={18} justify="center" vAlign="center">
+                    <Text type="body" size="xsm" weight="semibold" hasTabularNumbers>
+                      {stagedQty}
+                    </Text>
+                  </HStack>
+                </>
+              )}
+              <IconButton
+                icon={<Icon icon={Plus} size="xsm" />}
+                label={`Add ${item.name}`}
+                variant="ghost"
+                size="sm"
+                isDisabled={disabled}
+                onClick={() => onSelectCard(item)}
+              />
+            </HStack>
+          )}
+        </HStack>
+      </VStack>
+    </ClickableCard>
+  );
+});
+
+export function PosOrderWorkspace({
+  order,
+  menu,
+  floorplan,
+  allOrders,
+  customers,
+  cookingPresets,
+  actorName,
+  outletName,
+  gstin,
+  requirePinForCancel,
+  requirePinForReprint,
+  requirePinForDiscountBps = 0,
+  onOrderUpdated,
+  onMenuChanged,
+  onBack,
+}: {
+  order: OrderDetail;
+  menu: LocalMenuPayload;
+  floorplan: LocalFloorplanPayload;
+  allOrders: OrderSummary[];
+  customers: CustomerDto[];
+  cookingPresets: string[];
+  actorName: string;
+  outletName: string;
+  gstin?: string | null;
+  requirePinForCancel: boolean;
+  requirePinForReprint: boolean;
+  requirePinForDiscountBps?: number;
+  onOrderUpdated: (next: OrderDetail) => void;
+  onMenuChanged?: () => void;
+  onBack: () => void;
+}) {
+  const toast = useToast();
+  const electron = window.rasavaElectron;
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const desktopContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const [selectedCat, setSelectedCat] = useState('all');
+  const [search, setSearch] = useState('');
+  const [shortCode, setShortCode] = useState('');
+  const [shortCodeError, setShortCodeError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const [isCompactViewport, setIsCompactViewport] = useState(false);
+  const [isCartDrawerOpen, setIsCartDrawerOpen] = useState(false);
+  const [containerWidth, setContainerWidth] = useState(0);
+
+  const [favoriteIds, setFavoriteIds] = useState<Set<string>>(() => {
+    try {
+      const raw = window.localStorage.getItem('rasava:pos-favorites');
+      const arr = raw ? (JSON.parse(raw) as unknown) : [];
+      return Array.isArray(arr) ? new Set(arr.map(String)) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
+
+  const [customItem, setCustomItem] = useState<ExtendedMenuItem | null>(null);
+  const [detailsItem, setDetailsItem] = useState<ExtendedMenuItem | null>(null);
+  const [cancelTarget, setCancelTarget] = useState<CancelItemTarget | null>(null);
+  const [splitOpen, setSplitOpen] = useState(false);
+  const [moveOpen, setMoveOpen] = useState(false);
+  const [targetTableId, setTargetTableId] = useState('');
+  const [cancelInvTarget, setCancelInvTarget] = useState<InvoiceRecord | null>(null);
+  const [cancelInvReason, setCancelInvReason] = useState('');
+  const [settleInvoice, setSettleInvoice] = useState<InvoiceRecord | null>(null);
+  const [previewInvoice, setPreviewInvoice] = useState<InvoiceRecord | null>(null);
+  const [pinAction, setPinAction] = useState<{ title: string; run: (approver: string) => Promise<void> } | null>(null);
+
+  const categoriesMaxSize =
+    containerWidth > 0 ? Math.min(280, Math.max(150, Math.floor((containerWidth - 320) * 0.35))) : 280;
+  const billingMaxSize =
+    containerWidth > 0 ? Math.min(560, Math.max(320, containerWidth - 150 - 320)) : 560;
+
+  const categoriesResizable = useResizable({ defaultSize: 196, minSize: 150, maxSize: categoriesMaxSize });
+  const billingResizable = useResizable({ defaultSize: 410, minSize: 320, maxSize: billingMaxSize });
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const sync = () => {
+      setIsCompactViewport(mq.matches);
+      if (!mq.matches) setIsCartDrawerOpen(false);
+    };
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+
+  useEffect(() => {
+    if (isCompactViewport) return;
+    const el = desktopContainerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    setContainerWidth(el.clientWidth);
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) setContainerWidth(Math.round(entry.contentRect.width));
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isCompactViewport]);
+
+  // F2 / `/` focuses the menu search input like Rasava-The-Great
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'F2') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if (e.key === '/' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const toggleFavorite = useCallback((itemId: string) => {
+    setFavoriteIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(itemId)) next.delete(itemId);
+      else next.add(itemId);
+      try {
+        window.localStorage.setItem('rasava:pos-favorites', JSON.stringify(Array.from(next)));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  const catalogCategories = useMemo(() => {
+    const base = [{ id: 'all', name: `All (${menu.items.length})` }];
+    if (favoriteIds.size > 0) base.push({ id: 'favorites', name: `Favourites (${favoriteIds.size})` });
+    for (const c of menu.categories) base.push({ id: c.id, name: c.name });
+    return base;
+  }, [favoriteIds.size, menu.categories, menu.items.length]);
+
+  const filteredItems = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return (menu.items as ExtendedMenuItem[]).filter((i) => {
+      if (selectedCat === 'favorites' && !favoriteIds.has(i.id)) return false;
+      if (selectedCat !== 'all' && selectedCat !== 'favorites' && i.category_id !== selectedCat) return false;
+      if (!q) return true;
+      return i.name.toLowerCase().includes(q) || (i.short_code?.toLowerCase().includes(q) ?? false);
+    });
+  }, [favoriteIds, menu.items, search, selectedCat]);
+
+  const stagedQtyByMenuId = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const it of order.items) {
+      if (it.kot_status === 'STAGED' && it.item_id) {
+        map[it.item_id] = (map[it.item_id] ?? 0) + Math.round(it.qty_thousandths / 1000);
+      }
+    }
+    return map;
+  }, [order.items]);
+
+  const subtotalMinor = useMemo(
+    () =>
+      order.items
+        .filter((i) => i.kot_status !== 'VOID' && !i.is_complimentary)
+        .reduce((sum, i) => sum + Math.round((i.unit_price_minor * i.qty_thousandths) / 1000), 0),
+    [order.items],
+  );
+  const grandTotalMinor = Math.max(0, subtotalMinor - order.discount_minor + order.charges_minor);
+  const totalOrderQty = useMemo(
+    () => order.items.filter((i) => i.kot_status !== 'VOID').reduce((s, i) => s + i.qty_thousandths / 1000, 0),
+    [order.items],
+  );
+
+  const occupiedTableIds = useMemo(
+    () =>
+      new Set(
+        allOrders
+          .filter((o) => o.id !== order.id && o.table_id && ['OPEN', 'BILLED', 'HOLD'].includes(o.status))
+          .map((o) => o.table_id as string),
+      ),
+    [allOrders, order.id],
+  );
+  const vacantTables = floorplan.tables.filter((t) => !occupiedTableIds.has(t.id));
+  const isLockedForPunch = order.status === 'CLOSED' || order.status === 'CANCELLED' || order.status === 'BILLED';
+
+  const addItemToOrder = useCallback(
+    async (itemId: string, qty: number, modifiers: SelectedModifier[], note: string) => {
+      if (!electron) return;
+      setBusy(true);
+      try {
+        const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/items`, {
+          method: 'POST',
+          body: { item_id: itemId, qty_thousandths: qty * 1000, modifiers, note },
+        });
+        if (!res.ok || !res.data) {
+          toast({ type: 'error', body: res.error?.message || 'Failed to add item' });
+          return;
+        }
+        onOrderUpdated(res.data);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [electron, onOrderUpdated, order.id, toast],
+  );
+
+  const handleSelectCard = useCallback(
+    (item: ExtendedMenuItem) => {
+      if (!item.is_available) return;
+      if (isLockedForPunch) {
+        toast({ body: order.status === 'BILLED' ? 'Bill is locked — click Reopen to add items.' : 'Order is closed.' });
+        return;
+      }
+      if ((item.modifiers_json && item.modifiers_json.length > 0) || cookingPresets.length > 0) {
+        setCustomItem(item);
+      } else {
+        void addItemToOrder(item.id, 1, [], '');
+      }
+    },
+    [addItemToOrder, cookingPresets.length, isLockedForPunch, order.status, toast],
+  );
+
+  const handleDecrementMenuItem = useCallback(
+    async (itemId: string) => {
+      if (!electron) return;
+      const line = [...order.items].reverse().find((i) => i.kot_status === 'STAGED' && i.item_id === itemId);
+      if (!line) return;
+      const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/items/${line.id}`, {
+        method: 'PATCH',
+        body: { qty_thousandths: line.qty_thousandths - 1000 },
+      });
+      if (res.ok && res.data) onOrderUpdated(res.data);
+    },
+    [electron, onOrderUpdated, order.id, order.items],
+  );
+
+  const handleToggleStock = useCallback(
+    async (item: ExtendedMenuItem) => {
+      if (!electron) return;
+      const res = await electron.bridge(`/local/menu/${item.id}/availability`, {
+        method: 'POST',
+        body: { is_available: !item.is_available },
+      });
+      if (!res.ok) {
+        toast({ type: 'error', body: res.error?.message || 'Stock update failed' });
+        return;
+      }
+      toast({ type: 'info', body: `${item.name} marked ${!item.is_available ? 'In Stock' : 'Out of Stock (86)'}.` });
+      onMenuChanged?.();
+    },
+    [electron, onMenuChanged, toast],
+  );
+
+  async function handleShortCodeEnter() {
+    if (isLockedForPunch) {
+      toast({ body: 'Order is locked — reopen first to punch items.' });
+      return;
+    }
+    const parsed = parseShortCode(shortCode);
+    if (parsed.error) {
+      setShortCodeError(parsed.error);
+      return;
+    }
+    const norm = parsed.code.toLowerCase();
+    const match =
+      menu.items.find((i) => i.is_available && i.short_code?.toLowerCase() === norm) ??
+      menu.items.find((i) => i.is_available && i.short_code?.toLowerCase().startsWith(norm));
+    if (!match) {
+      setShortCodeError(`No dish matches "${parsed.code}"`);
+      return;
+    }
+    setShortCode('');
+    setShortCodeError(null);
+    await addItemToOrder(match.id, parsed.qty, [], '');
+    toast({ type: 'info', body: `Added ${parsed.qty} × ${match.name}` });
+  }
+
+  async function runReprint(inv: InvoiceRecord, approver?: string) {
+    if (!electron) return;
+    const res = await electron.bridge<{
+      is_reprint: boolean;
+      reprint_count: number;
+      original_printed_at: number | null;
+    }>(`/local/invoices/${inv.id}/reprint`, {
+      method: 'POST',
+      body: { actor_name: actorName, approved_by_name: approver },
+    });
+    if (!res.ok || !res.data) {
+      toast({ type: 'error', body: res.error?.message || 'Reprint failed' });
+      return;
+    }
+    const updatedInv: InvoiceRecord = {
+      ...inv,
+      reprint_count: res.data.reprint_count,
+      original_printed_at: res.data.original_printed_at,
+    };
+    setPreviewInvoice(updatedInv);
+    onOrderUpdated({ ...order, invoices: order.invoices.map((x) => (x.id === inv.id ? updatedInv : x)) });
+  }
+
+  async function applyDiscount(discountMinor: number, approver?: string) {
+    if (!electron) return;
+    const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/discount`, {
+      method: 'POST',
+      body: { discount_minor: discountMinor, actor_name: actorName, approved_by_name: approver },
+    });
+    if (!res.ok || !res.data) {
+      toast({ type: 'error', body: res.error?.message || 'Could not apply discount' });
+      return;
+    }
+    onOrderUpdated(res.data);
+  }
+
+  async function runCancelInvoice(inv: InvoiceRecord, reason: string, approver?: string) {
+    if (!electron) return;
+    setBusy(true);
+    try {
+      const res = await electron.bridge<OrderDetail>(`/local/invoices/${inv.id}/cancel`, {
+        method: 'POST',
+        body: { reason: reason.trim() || 'Cancelled by cashier', actor_name: actorName, approved_by_name: approver },
+      });
+      if (!res.ok || !res.data) {
+        toast({ type: 'error', body: res.error?.message || 'Cancel failed' });
+        return;
+      }
+      onOrderUpdated(res.data);
+      setCancelInvTarget(null);
+      setCancelInvReason('');
+      toast({ type: 'info', body: `Cancelled ${inv.invoice_number}.` });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleGenerateBill(splitLabel?: string, splitItems?: Array<{ order_item_id: string; qty_thousandths: number }>) {
+    if (!electron) return;
+    setBusy(true);
+    try {
+      const res = await electron.bridge<{ invoice_id: string; invoice_number: string; order: OrderDetail }>(
+        `/local/orders/${order.id}/bill`,
+        {
+          method: 'POST',
+          body: { split_label: splitLabel, split_items: splitItems, actor_name: actorName },
+        },
+      );
+      if (!res.ok || !res.data) {
+        toast({ type: 'error', body: res.error?.message || 'Bill generation failed' });
+        return;
+      }
+      onOrderUpdated(res.data.order);
+      setSplitOpen(false);
+      toast({ type: 'info', body: `Generated ${res.data.invoice_number}` });
+      const created = res.data.order.invoices.find((x) => x.id === res.data!.invoice_id);
+      if (created) setSettleInvoice(created);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const toolbarTitle = order.table_code
+    ? `Table ${order.table_code} · ${order.order_number}`
+    : `${getChannelLabel(order.channel_code)} · ${order.order_number}`;
+
+  const searchInputs = (
+    <HStack gap={2} vAlign="center" width="100%">
+      <StackItem size="fill" style={{ flex: 3 }}>
+        <TextInput
+          ref={searchInputRef}
+          label="Search Menu"
+          isLabelHidden
+          type="search"
+          placeholder="Search dish or code... (F2 / /)"
+          value={search}
+          onChange={setSearch}
+          size="sm"
+          startIcon={Search}
+          width="100%"
+          hasClear
+          autoComplete="off"
+        />
+      </StackItem>
+      <StackItem size="fill" style={{ flex: 2 }}>
+        <TextInput
+          label="Short Code"
+          isLabelHidden
+          placeholder="2*101 + Enter"
+          value={shortCode}
+          onChange={(val) => {
+            setShortCode(val);
+            if (shortCodeError) setShortCodeError(null);
+          }}
+          onEnter={() => void handleShortCodeEnter()}
+          status={shortCodeError ? { type: 'error', message: shortCodeError } : undefined}
+          statusVariant="tooltip"
+          size="sm"
+          startIcon={Hash}
+          width="100%"
+          hasClear
+          autoComplete="off"
+        />
+      </StackItem>
+    </HStack>
+  );
+
+  const menuGridContent = (
+    <LayoutContent isScrollable padding={3}>
+      {filteredItems.length === 0 ? (
+        <Center axis="both" width="100%" minHeight="260px">
+          <EmptyState
+            title="No matching items"
+            description="Try clearing your search or selecting another category."
+            isCompact
+            actions={
+              <Button
+                label="Show All Dishes"
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  setSearch('');
+                  setShortCode('');
+                  setSelectedCat('all');
+                }}
+              />
+            }
+          />
+        </Center>
+      ) : (
+        <Grid columns={{ minWidth: isCompactViewport ? 156 : 168, repeat: 'fill' }} align="stretch" gap={2} width="100%">
+          {filteredItems.map((item) => (
+            <PosMenuItemCard
+              key={item.id}
+              item={item}
+              stagedQty={stagedQtyByMenuId[item.id] ?? 0}
+              isFavorite={favoriteIds.has(item.id)}
+              disabled={isLockedForPunch}
+              onSelectCard={handleSelectCard}
+              onDecrement={(id) => void handleDecrementMenuItem(id)}
+              onToggleFavorite={toggleFavorite}
+              onToggleStock={(m) => void handleToggleStock(m)}
+              onShowDetails={setDetailsItem}
+            />
+          ))}
+        </Grid>
+      )}
+    </LayoutContent>
+  );
+
+  const billingPanelProps = {
+    order,
+    customers,
+    isBusy: busy,
+    canMoveTable: Boolean(order.table_id && vacantTables.length > 0),
+    onSaveGuest: async (payload: {
+      customer_id: string | null;
+      guest_name: string;
+      guest_phone: string;
+      delivery_address: string;
+      notes: string;
+    }) => {
+      if (!electron) return;
+      const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/guest`, {
+        method: 'PATCH',
+        body: payload,
+      });
+      if (res.ok && res.data) {
+        onOrderUpdated(res.data);
+        toast({ type: 'info', body: 'Order details saved.' });
+      }
+    },
+    onApplyDiscount: (discountMinor: number) => {
+      const discountBps = subtotalMinor > 0 ? Math.round((discountMinor * 10000) / subtotalMinor) : 0;
+      if (requirePinForDiscountBps > 0 && discountBps > requirePinForDiscountBps) {
+        setPinAction({
+          title: `Authorize ${(discountBps / 100).toFixed(1)}% Discount`,
+          run: (approver) => applyDiscount(discountMinor, approver),
+        });
+        return;
+      }
+      void applyDiscount(discountMinor);
+    },
+    onHoldToggle: async () => {
+      if (!electron) return;
+      const nextHold = order.status !== 'HOLD';
+      const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/hold`, {
+        method: 'POST',
+        body: { hold: nextHold },
+      });
+      if (res.ok && res.data) {
+        onOrderUpdated(res.data);
+        toast({ type: 'info', body: nextHold ? 'Order parked (Hold).' : 'Order resumed.' });
+      }
+    },
+    onOpenMoveTable: () => {
+      setTargetTableId(vacantTables[0]?.id ?? '');
+      setMoveOpen(true);
+    },
+    onReopenOrder: async () => {
+      if (!electron) return;
+      setBusy(true);
+      try {
+        const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/reopen`, {
+          method: 'POST',
+          body: { actor_name: actorName },
+        });
+        if (res.ok && res.data) {
+          onOrderUpdated(res.data);
+          toast({ type: 'info', body: 'Order reopened for additional items.' });
+        } else {
+          toast({ type: 'error', body: res.error?.message || 'Could not reopen order' });
+        }
+      } finally {
+        setBusy(false);
+      }
+    },
+    onUpdateStagedQty: async (item: OrderDetail['items'][number], nextQtyTh: number) => {
+      if (!electron) return;
+      const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/items/${item.id}`, {
+        method: 'PATCH',
+        body: { qty_thousandths: nextQtyTh },
+      });
+      if (res.ok && res.data) onOrderUpdated(res.data);
+    },
+    onFireKot: async () => {
+      if (!electron) return;
+      setBusy(true);
+      try {
+        const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/fire-kot`, {
+          method: 'POST',
+          body: { actor_name: actorName },
+        });
+        if (!res.ok || !res.data) {
+          toast({ type: 'error', body: res.error?.message || 'Could not fire KOT' });
+          return;
+        }
+        onOrderUpdated(res.data);
+        toast({ type: 'info', body: `KOT fired (${res.data.kots[0]?.kot_number || 'OK'})` });
+      } finally {
+        setBusy(false);
+      }
+    },
+    onToggleComp: async (it: OrderDetail['items'][number]) => {
+      if (!electron) return;
+      const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/items/${it.id}/comp`, {
+        method: 'POST',
+        body: { is_complimentary: !it.is_complimentary, reason: 'Guest courtesy', actor_name: actorName },
+      });
+      if (res.ok && res.data) onOrderUpdated(res.data);
+    },
+    onVoidItem: (it: OrderDetail['items'][number]) => {
+      setCancelTarget({
+        orderId: order.id,
+        orderItemId: it.id,
+        itemName: it.item_name,
+        maxQty: Math.round((it.qty_thousandths - it.invoiced_qty_th) / 1000) || 1,
+        kotStatus: it.kot_status,
+      });
+    },
+    onOpenSplit: () => setSplitOpen(true),
+    onGenerateBill: () => void handleGenerateBill(),
+    onPrintInvoice: (inv: InvoiceRecord) => {
+      if (requirePinForReprint && Boolean(inv.original_printed_at)) {
+        setPinAction({
+          title: `Authorize Reprint (${inv.invoice_number})`,
+          run: (approver) => runReprint(inv, approver),
+        });
+      } else {
+        void runReprint(inv);
+      }
+    },
+    onSettleInvoice: (inv: InvoiceRecord) => setSettleInvoice(inv),
+    onCancelInvoice: (inv: InvoiceRecord) => {
+      setCancelInvReason('');
+      setCancelInvTarget(inv);
+    },
+  };
+
+  return (
+    <>
+      <Layout
+        height="fill"
+        header={
+          <WorkspaceHeader
+            title={toolbarTitle}
+            endContent={
+              <HStack gap={2} vAlign="center">
+                <Badge
+                  label={order.status}
+                  variant={order.status === 'CLOSED' ? 'success' : order.status === 'BILLED' ? 'error' : order.status === 'HOLD' ? 'warning' : 'info'}
+                />
+                <Button
+                  label="Back to Orders"
+                  size="sm"
+                  variant="secondary"
+                  icon={<Icon icon={ArrowLeft} size="sm" />}
+                  onClick={onBack}
+                />
+              </HStack>
+            }
+          />
+        }
+        content={
+          <LayoutContent padding={0} isScrollable={false}>
+            {isCompactViewport ? (
+              <>
+                <Layout
+                  height="fill"
+                  defaultHasDividers
+                  header={
+                    <LayoutHeader padding={3} hasDivider>
+                      <VStack gap={2} width="100%">
+                        {searchInputs}
+                        <TabList
+                          aria-label="Menu categories"
+                          value={selectedCat}
+                          onChange={setSelectedCat}
+                          size="sm"
+                          overflow="scroll"
+                          hasDivider={false}
+                        >
+                          {catalogCategories.map((cat) => (
+                            <Tab key={cat.id} value={cat.id} label={cat.name} />
+                          ))}
+                        </TabList>
+                      </VStack>
+                    </LayoutHeader>
+                  }
+                  content={menuGridContent}
+                  footer={
+                    <LayoutFooter padding={3} hasDivider>
+                      <HStack justify="between" vAlign="center" width="100%" gap={3}>
+                        <VStack gap={0}>
+                          <Text type="supporting" color="secondary" size="xsm" hasTabularNumbers>
+                            {totalOrderQty === 0 ? 'No items in order' : `${totalOrderQty} ${totalOrderQty === 1 ? 'item' : 'items'}`}
+                          </Text>
+                          <Text type="body" weight="bold" size="base" hasTabularNumbers>
+                            {formatINR(grandTotalMinor)}
+                          </Text>
+                        </VStack>
+                        <Button
+                          label={totalOrderQty > 0 ? `View Bill (${totalOrderQty})` : 'View Bill'}
+                          variant="primary"
+                          size="md"
+                          icon={<Icon icon={ShoppingBag} size="sm" />}
+                          onClick={() => setIsCartDrawerOpen(true)}
+                        />
+                      </HStack>
+                    </LayoutFooter>
+                  }
+                />
+                <Drawer
+                  isOpen={isCartDrawerOpen}
+                  onOpenChange={setIsCartDrawerOpen}
+                  side="end"
+                  width={440}
+                  padding={0}
+                  label="Order Cart"
+                >
+                  <OrderBillingPanel {...billingPanelProps} onClose={() => setIsCartDrawerOpen(false)} />
+                </Drawer>
+              </>
+            ) : (
+              <Layout
+                ref={desktopContainerRef}
+                height="fill"
+                defaultHasDividers
+                start={
+                  <>
+                    <LayoutPanel
+                      resizable={{ ...categoriesResizable.props }}
+                      hasDivider={false}
+                      isScrollable
+                      padding={3}
+                      role="navigation"
+                      label="Menu categories"
+                    >
+                      <List
+                        density="compact"
+                        edge="padded"
+                        header={
+                          <Text type="label" size="sm" color="secondary" weight="semibold">
+                            CATEGORIES
+                          </Text>
+                        }
+                      >
+                        {catalogCategories.map((cat) => {
+                          const isSelected = selectedCat === cat.id;
+                          return (
+                            <ListItem
+                              key={cat.id}
+                              itemKey={cat.id}
+                              isSelected={isSelected}
+                              style={isSelected ? { backgroundColor: 'var(--color-neutral)' } : undefined}
+                              onClick={() => setSelectedCat(cat.id)}
+                              label={
+                                <Text type="body" size="sm" weight={isSelected ? 'semibold' : 'medium'} maxLines={1}>
+                                  {cat.name}
+                                </Text>
+                              }
+                            />
+                          );
+                        })}
+                      </List>
+                    </LayoutPanel>
+                    <ResizeHandle resizable={categoriesResizable} hasDivider>
+                      {null}
+                    </ResizeHandle>
+                  </>
+                }
+                content={
+                  <LayoutContent padding={0} isScrollable={false}>
+                    <Layout
+                      height="fill"
+                      header={
+                        <LayoutHeader padding={3} hasDivider>
+                          {searchInputs}
+                        </LayoutHeader>
+                      }
+                      content={menuGridContent}
+                    />
+                  </LayoutContent>
+                }
+                end={
+                  <>
+                    <ResizeHandle resizable={billingResizable} isReversed hasDivider>
+                      {null}
+                    </ResizeHandle>
+                    <OrderBillingPanel {...billingPanelProps} resizable={{ ...billingResizable.props }} />
+                  </>
+                }
+              />
+            )}
+          </LayoutContent>
+        }
+      />
+
+      <ItemCustomizeDialog
+        item={customItem as (LocalMenuItem & { modifiers_json?: ExtendedMenuItem['modifiers_json'] }) | null}
+        cookingPresets={cookingPresets}
+        onClose={() => setCustomItem(null)}
+        onConfirm={(qty, mods, note) => {
+          if (customItem) void addItemToOrder(customItem.id, qty, mods, note);
+          setCustomItem(null);
+        }}
+      />
+
+      <ItemDetailsDialog
+        item={detailsItem}
+        isOpen={Boolean(detailsItem)}
+        isFavorite={detailsItem ? favoriteIds.has(detailsItem.id) : false}
+        onClose={() => setDetailsItem(null)}
+        onToggleFavorite={toggleFavorite}
+        onAddToOrder={handleSelectCard}
+      />
+
+      <CancelKotItemDialog
+        target={cancelTarget}
+        requireManagerPin={requirePinForCancel}
+        isLoading={busy}
+        onClose={() => setCancelTarget(null)}
+        onConfirm={async ({ cancelQty, reason, managerPin }) => {
+          if (!electron || !cancelTarget) return;
+          let approver: string | undefined;
+          if (requirePinForCancel) {
+            const verify = await electron.bridge<{ name: string; role_name: string }>('/local/staff/pin-verify', {
+              method: 'POST',
+              body: { pin: managerPin, required_permission: 'pos.void_item' },
+            });
+            if (!verify.ok || !verify.data) {
+              toast({ type: 'error', body: verify.error?.message || 'Manager PIN rejected' });
+              return;
+            }
+            approver = `${verify.data.name} (${verify.data.role_name})`;
+          }
+          const res = await electron.bridge<OrderDetail>(
+            `/local/orders/${cancelTarget.orderId}/items/${cancelTarget.orderItemId}/void`,
+            {
+              method: 'POST',
+              body: { cancel_qty_th: cancelQty * 1000, reason, actor_name: actorName, approved_by_name: approver },
+            },
+          );
+          if (!res.ok || !res.data) {
+            toast({ type: 'error', body: res.error?.message || 'Void failed' });
+            return;
+          }
+          onOrderUpdated(res.data);
+          setCancelTarget(null);
+          toast({ type: 'info', body: 'Item voided & Void KOT logged.' });
+        }}
+      />
+
+      <SplitBillDialog
+        isOpen={splitOpen}
+        items={order.items}
+        onClose={() => setSplitOpen(false)}
+        onConfirm={(label, lines) => void handleGenerateBill(label, lines)}
+      />
+
+      <SettlePaymentDialog
+        invoice={settleInvoice}
+        customers={customers}
+        defaultCustomerId={order.customer_id}
+        isSettling={busy}
+        onClose={() => setSettleInvoice(null)}
+        onConfirm={async (payload) => {
+          if (!electron || !settleInvoice) return;
+          setBusy(true);
+          try {
+            const res = await electron.bridge<OrderDetail>(`/local/invoices/${settleInvoice.id}/settle`, {
+              method: 'POST',
+              body: { ...payload, actor_name: actorName },
+            });
+            if (!res.ok || !res.data) {
+              toast({ type: 'error', body: res.error?.message || 'Settlement failed' });
+              return;
+            }
+            onOrderUpdated(res.data);
+            setSettleInvoice(null);
+            toast({ type: 'info', body: 'Payment recorded & queued for Cloud sync.' });
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
+
+      <ReceiptPreviewDialog
+        invoice={previewInvoice}
+        outletName={outletName}
+        gstin={gstin}
+        onClose={() => setPreviewInvoice(null)}
+      />
+
+      <FormDialog
+        isOpen={moveOpen}
+        onClose={() => setMoveOpen(false)}
+        title="Move Order to Another Table"
+        width={400}
+        submitLabel="Move Table"
+        isSubmitting={busy}
+        onSubmit={async () => {
+          if (!electron || !targetTableId) return;
+          setBusy(true);
+          try {
+            const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/move-table`, {
+              method: 'POST',
+              body: { target_table_id: targetTableId, actor_name: actorName },
+            });
+            if (!res.ok || !res.data) {
+              toast({ type: 'error', body: res.error?.message || 'Move failed' });
+              return;
+            }
+            onOrderUpdated(res.data);
+            setMoveOpen(false);
+            toast({ type: 'info', body: `Moved to Table ${res.data.table_code} (area pricing updated).` });
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        <Banner
+          status="info"
+          title="Area Pricing Updates Automatically"
+          description="Unbilled items recalculate prices for the destination dining area (e.g. Non-AC → AC)."
+        />
+        <Selector
+          label="Target Vacant Table"
+          options={vacantTables.map((t) => ({ value: t.id, label: `Table ${t.table_code} (${t.capacity} seats)` }))}
+          value={targetTableId}
+          onChange={(v) => v && setTargetTableId(v)}
+        />
+      </FormDialog>
+
+      <FormDialog
+        isOpen={Boolean(cancelInvTarget)}
+        onClose={() => {
+          setCancelInvTarget(null);
+          setCancelInvReason('');
+        }}
+        title={`Cancel ${cancelInvTarget?.invoice_number ?? 'Invoice'}?`}
+        subtitle="Only this bill's items will be released back to the order."
+        width={420}
+        submitLabel="Cancel Invoice"
+        submitVariant="destructive"
+        isSubmitting={busy}
+        isSubmitDisabled={cancelInvReason.trim().length < 2}
+        onSubmit={() => {
+          if (!cancelInvTarget) return;
+          if (requirePinForCancel) {
+            const target = cancelInvTarget;
+            const reason = cancelInvReason;
+            setCancelInvTarget(null);
+            setPinAction({
+              title: `Authorize Cancel (${target.invoice_number})`,
+              run: (approver) => runCancelInvoice(target, reason, approver),
+            });
+            return;
+          }
+          void runCancelInvoice(cancelInvTarget, cancelInvReason);
+        }}
+      >
+        <Banner
+          status="warning"
+          title="Split-bill safe cancellation"
+          description="Sibling split bills on the same order remain untouched."
+        />
+        <TextInput
+          label="Cancellation Reason"
+          placeholder="e.g. Wrong table, guest modified order"
+          value={cancelInvReason}
+          onChange={setCancelInvReason}
+          isRequired
+        />
+      </FormDialog>
+
+      <ManagerPinDialog
+        isOpen={Boolean(pinAction)}
+        title={pinAction?.title}
+        onClose={() => setPinAction(null)}
+        onApproved={(approver) => {
+          const fn = pinAction?.run;
+          setPinAction(null);
+          if (fn) void fn(approver);
+        }}
+      />
+    </>
+  );
+}

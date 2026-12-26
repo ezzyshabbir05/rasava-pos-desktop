@@ -2,9 +2,8 @@ use anyhow::Result;
 use argon2::password_hash::{PasswordHash, PasswordVerifier};
 use argon2::Argon2;
 use rusqlite::{params, Connection, OptionalExtension};
-use sha2::{Digest, Sha256};
 
-use super::LocalDb;
+use super::{sha256_hex, LocalDb};
 
 impl LocalDb {
     pub fn save_staff_bundle(&self, bundle: &serde_json::Value) -> Result<()> {
@@ -74,17 +73,6 @@ impl LocalDb {
             .is_ok()
     }
 
-    fn sha256_hex(raw: &str) -> String {
-        let mut h = Sha256::new();
-        h.update(raw.as_bytes());
-        let bytes = h.finalize();
-        let mut out = String::with_capacity(64);
-        for b in bytes {
-            out.push_str(&format!("{b:02x}"));
-        }
-        out
-    }
-
     fn build_staff_session_json(
         conn: &Connection,
         staff_id: &str,
@@ -134,7 +122,7 @@ impl LocalDb {
             return None;
         }
         let token = format!("rst_{}", uuid::Uuid::now_v7().simple());
-        let token_hash = Self::sha256_hex(&token);
+        let token_hash = sha256_hex(&token);
         let _ = conn.execute(
             "INSERT INTO staff_sessions (token_hash, staff_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
             params![token_hash, staff_id, now_ts, now_ts + 12 * 3600],
@@ -158,7 +146,7 @@ impl LocalDb {
         for (staff_id, pin_hash) in rows {
             if Self::verify_argon2(clean, &pin_hash) {
                 let token = format!("rst_{}", uuid::Uuid::now_v7().simple());
-                let token_hash = Self::sha256_hex(&token);
+                let token_hash = sha256_hex(&token);
                 let _ = conn.execute(
                     "INSERT INTO staff_sessions (token_hash, staff_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
                     params![token_hash, staff_id, now_ts, now_ts + 12 * 3600],
@@ -218,7 +206,7 @@ impl LocalDb {
 
     pub fn logout_staff_session(&self, token: &str) {
         let conn = self.conn();
-        let token_hash = Self::sha256_hex(token);
+        let token_hash = sha256_hex(token);
         let _ = conn.execute("DELETE FROM staff_sessions WHERE token_hash = ?1", params![token_hash]);
     }
 }

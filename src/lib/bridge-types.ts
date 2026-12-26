@@ -1,0 +1,110 @@
+export interface BackupInfo {
+  file_name: string;
+  size_bytes: number;
+  created_at: number;
+}
+
+export interface LocalStatus {
+  paired: boolean;
+  license_state: string;
+  revoked_reason?: string | null;
+  days_remaining?: number;
+  sync_state?: 'LIVE' | 'ONLINE' | 'ERROR' | 'OFFLINE';
+  realtime_connected?: boolean;
+  cloud_reachable?: boolean;
+  last_sync_error?: string | null;
+  sync_cursors?: {
+    settings_version: number;
+    staff_version: number;
+    catalog_version: number;
+    tables_version: number;
+  };
+  clock_skew_secs?: number;
+  app_update?: { status?: string };
+  staff_count?: number;
+  menu_count?: number;
+  lease_kid?: string;
+  lease_version?: number;
+  online?: boolean;
+  sync_message?: string;
+  device?: {
+    device_id: string;
+    device_code: string;
+    device_name: string;
+    device_role: string;
+    device_status: string;
+    paired_at: number;
+  };
+  outlet?: {
+    outlet_id: string;
+    outlet_code: string;
+    trade_name: string;
+    legal_name: string;
+    gstin: string | null;
+    gst_state_code: string | null;
+    fssai_number: string | null;
+    address_line1: string;
+    city: string;
+    state_name: string;
+    pincode: string;
+    phone: string;
+    day_cutoff_hour: number;
+  };
+  license?: {
+    plan_code: string | null;
+    plan_name: string | null;
+    status: string;
+    valid_until_utc: number;
+    grace_until_utc: number;
+    last_cloud_sync_utc: number;
+  };
+  db: {
+    path: string;
+    journal_mode: string;
+    size_bytes: number;
+    integrity?: string;
+    last_backup?: BackupInfo | null;
+  };
+}
+
+export interface PairPreview {
+  outlet_id: string;
+  outlet_code: string;
+  trade_name: string;
+  city: string;
+  state_name: string;
+  device_code: string;
+  device_name: string;
+  role: string;
+  is_transfer: boolean;
+  replaces_device_code?: string | null;
+}
+
+export interface LocalConfig {
+  outlet_settings: {
+    gst_registration_type: string;
+    tax_pricing_mode: string;
+    round_off_mode: string;
+    discount_base: string;
+    invoice_number_template: string;
+    kot_prefix: string;
+    kds_warning_min: number;
+    kds_overdue_min: number;
+    require_manager_pin_for_cancel: boolean;
+    require_manager_pin_for_reprint: boolean;
+    require_manager_pin_for_discount_bps?: number;
+  } | null;
+  tax_groups: Array<{ id: string; name: string; tax_regime: string }>;
+  kitchen_stations: Array<{ id: string; code: string; name: string }>;
+  cooking_instructions: Array<{ id: string; text: string }>;
+  staff_count: number;
+  roles_count: number;
+}
+
+export interface SyncLogRow extends Record<string, unknown> {
+  id: number;
+  event_type: string;
+  status: string;
+  message: string;
+  created_at: number;
+}

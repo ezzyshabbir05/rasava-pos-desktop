@@ -1,13 +1,56 @@
 mod catalog;
 mod identity;
+pub(crate) mod ops;
+pub(crate) mod pos;
 mod staff;
 
 use anyhow::Result;
+use chrono::{FixedOffset, Utc};
 use rusqlite::{params, Connection};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
+use uuid::Uuid;
 
 pub use identity::{BackupInfo, LocalIdentity, LocalLicense, LocalOutlet, SyncLogEntry};
+
+pub(crate) fn new_uuid() -> String {
+    Uuid::now_v7().to_string()
+}
+
+pub(crate) fn sha256_hex(raw: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(raw.as_bytes());
+    let bytes = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub(crate) fn ist_business_date(unix_ts: i64) -> String {
+    let ist = FixedOffset::east_opt(5 * 3600 + 1800).expect("valid IST offset");
+    chrono::DateTime::from_timestamp(unix_ts, 0)
+        .unwrap_or_else(Utc::now)
+        .with_timezone(&ist)
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+pub(crate) fn enqueue_outbox_tx(
+    conn: &Connection,
+    event_type: &str,
+    payload: &Value,
+    now_ts: i64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sync_outbox (event_id, event_type, payload_json, status, attempts, created_at) VALUES (?1, ?2, ?3, 'PENDING', 0, ?4)",
+        params![new_uuid(), event_type, payload.to_string(), now_ts],
+    )?;
+    Ok(())
+}
 
 pub struct LocalDb {
     pub path: String,
@@ -20,192 +63,9 @@ impl LocalDb {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(db_path)?;
-        conn.execute_batch(
-            r#"
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = FULL;
-            PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 5000;
-
-            CREATE TABLE IF NOT EXISTS local_device_identity (
-              id                   INTEGER PRIMARY KEY CHECK (id = 1),
-              device_id            TEXT NOT NULL,
-              tenant_id            TEXT NOT NULL,
-              outlet_id            TEXT NOT NULL,
-              device_code          TEXT NOT NULL,
-              device_name          TEXT NOT NULL,
-              device_role          TEXT NOT NULL,
-              device_status        TEXT NOT NULL DEFAULT 'ACTIVE',
-              device_privkey_b64   TEXT NOT NULL,
-              device_pubkey_b64    TEXT NOT NULL,
-              device_token         TEXT NOT NULL,
-              server_kid           TEXT NOT NULL,
-              server_pubkey_b64    TEXT NOT NULL,
-              paired_at            INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS local_outlet_snapshot (
-              outlet_id            TEXT PRIMARY KEY,
-              tenant_id            TEXT NOT NULL,
-              outlet_code          TEXT NOT NULL,
-              trade_name           TEXT NOT NULL,
-              legal_name           TEXT NOT NULL,
-              gstin                TEXT,
-              gst_state_code       TEXT,
-              fssai_number         TEXT,
-              address_line1        TEXT NOT NULL,
-              city                 TEXT NOT NULL,
-              state_name           TEXT NOT NULL,
-              pincode              TEXT NOT NULL,
-              phone                TEXT NOT NULL,
-              timezone             TEXT NOT NULL,
-              financial_year_start INTEGER NOT NULL,
-              day_cutoff_hour      INTEGER NOT NULL,
-              synced_at            INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS local_license_state (
-              id                   INTEGER PRIMARY KEY CHECK (id = 1),
-              license_lease_jwt    TEXT NOT NULL,
-              plan_code            TEXT,
-              plan_name            TEXT,
-              status               TEXT NOT NULL,
-              valid_until_utc      INTEGER NOT NULL,
-              grace_until_utc      INTEGER NOT NULL,
-              license_version      INTEGER NOT NULL,
-              last_cloud_sync_utc  INTEGER NOT NULL,
-              last_seen_wall_utc   INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS local_sync_log (
-              id                   INTEGER PRIMARY KEY AUTOINCREMENT,
-              event_type           TEXT NOT NULL,
-              status               TEXT NOT NULL,
-              message              TEXT NOT NULL,
-              created_at           INTEGER NOT NULL
-            );
-
-            -- Phase 2A Mirror Tables (Cloud -> Master PC Delta Sync)
-            CREATE TABLE IF NOT EXISTS sync_cursors (
-              id               INTEGER PRIMARY KEY CHECK (id = 1),
-              settings_version INTEGER NOT NULL DEFAULT 0,
-              staff_version    INTEGER NOT NULL DEFAULT 0,
-              catalog_version  INTEGER NOT NULL DEFAULT 0,
-              tables_version   INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS outlet_settings (
-              id                                   INTEGER PRIMARY KEY CHECK (id = 1),
-              payload_json                         TEXT NOT NULL,
-              updated_at                           INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS ref_bundles (
-              key          TEXT PRIMARY KEY,
-              payload_json TEXT NOT NULL,
-              updated_at   INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS roles (
-              id               TEXT PRIMARY KEY,
-              name             TEXT NOT NULL,
-              description      TEXT NOT NULL,
-              is_super_role    INTEGER NOT NULL DEFAULT 0,
-              permissions_json TEXT NOT NULL DEFAULT '[]',
-              max_discount_pct REAL NOT NULL DEFAULT 0,
-              max_void_minor   INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS staff_profiles (
-              id                      TEXT PRIMARY KEY,
-              username                TEXT NOT NULL UNIQUE,
-              full_name               TEXT NOT NULL,
-              role_id                 TEXT NOT NULL,
-              password_hash           TEXT,
-              pin_hash                TEXT,
-              explicit_overrides_json TEXT NOT NULL DEFAULT '[]',
-              is_active               INTEGER NOT NULL DEFAULT 1,
-              version                 INTEGER NOT NULL DEFAULT 1
-            );
-
-            CREATE TABLE IF NOT EXISTS staff_sessions (
-              token_hash TEXT PRIMARY KEY,
-              staff_id   TEXT NOT NULL,
-              created_at INTEGER NOT NULL,
-              expires_at INTEGER NOT NULL
-            );
-
-            -- Milestone 2B Mirror Tables (Master Menu, Price Overrides & Floorplan)
-            CREATE TABLE IF NOT EXISTS menu_categories (
-              id            TEXT PRIMARY KEY,
-              parent_id     TEXT,
-              name          TEXT NOT NULL,
-              description   TEXT NOT NULL DEFAULT '',
-              display_order INTEGER NOT NULL DEFAULT 1,
-              is_active     INTEGER NOT NULL DEFAULT 1,
-              version       INTEGER NOT NULL DEFAULT 1
-            );
-
-            CREATE TABLE IF NOT EXISTS menu_items (
-              id                     TEXT PRIMARY KEY,
-              category_id            TEXT NOT NULL,
-              category_name          TEXT NOT NULL,
-              name                   TEXT NOT NULL,
-              short_code             TEXT,
-              description            TEXT NOT NULL DEFAULT '',
-              dietary_type           TEXT NOT NULL DEFAULT 'VEG',
-              base_price_minor       INTEGER NOT NULL,
-              effective_price_minor  INTEGER NOT NULL,
-              container_charge_minor INTEGER NOT NULL DEFAULT 0,
-              tax_group_id           TEXT,
-              hsn_sac_code           TEXT,
-              kitchen_station        TEXT NOT NULL DEFAULT 'KITCHEN',
-              modifiers_json         TEXT NOT NULL DEFAULT '[]',
-              schedule_json          TEXT,
-              is_available           INTEGER NOT NULL DEFAULT 1,
-              is_active              INTEGER NOT NULL DEFAULT 1,
-              has_override           INTEGER NOT NULL DEFAULT 0,
-              version                INTEGER NOT NULL DEFAULT 1
-            );
-
-            CREATE TABLE IF NOT EXISTS pending_86_queue (
-              item_id      TEXT PRIMARY KEY,
-              is_available INTEGER NOT NULL,
-              updated_at   INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS item_price_overrides (
-              id           TEXT PRIMARY KEY,
-              outlet_id    TEXT NOT NULL,
-              item_id      TEXT NOT NULL,
-              section_id   TEXT,
-              channel_code TEXT,
-              price_minor  INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS floor_sections (
-              id                     TEXT PRIMARY KEY,
-              outlet_id              TEXT NOT NULL,
-              name                   TEXT NOT NULL,
-              service_charge_enabled INTEGER NOT NULL DEFAULT 0,
-              service_charge_bps     INTEGER NOT NULL DEFAULT 0,
-              display_order          INTEGER NOT NULL DEFAULT 1,
-              is_active              INTEGER NOT NULL DEFAULT 1,
-              version                INTEGER NOT NULL DEFAULT 1
-            );
-
-            CREATE TABLE IF NOT EXISTS dining_tables (
-              id            TEXT PRIMARY KEY,
-              outlet_id     TEXT NOT NULL,
-              section_id    TEXT NOT NULL,
-              table_code    TEXT NOT NULL,
-              capacity      INTEGER NOT NULL DEFAULT 4,
-              display_order INTEGER NOT NULL DEFAULT 1,
-              is_active     INTEGER NOT NULL DEFAULT 1,
-              version       INTEGER NOT NULL DEFAULT 1
-            );
-            "#,
-        )?;
+        conn.execute_batch(include_str!("schema.sql"))?;
+        // Forward-compatible column addition for existing local dev SQLite files.
+        let _ = conn.execute("ALTER TABLE invoices ADD COLUMN original_printed_at INTEGER", []);
         Ok(Self {
             path: db_path.to_string_lossy().to_string(),
             conn: Mutex::new(conn),
@@ -223,7 +83,6 @@ impl LocalDb {
             "INSERT INTO local_sync_log (event_type, status, message, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![event_type, status, message, created_at],
         )?;
-        // Retain the latest 500 log rows to prevent unbounded SQLite growth
         conn.execute(
             "DELETE FROM local_sync_log WHERE id NOT IN (SELECT id FROM local_sync_log ORDER BY id DESC LIMIT 500)",
             [],
@@ -263,7 +122,7 @@ impl LocalDb {
 
     pub fn create_backup(&self, backup_dir: &Path, keep_count: usize) -> Result<BackupInfo> {
         std::fs::create_dir_all(backup_dir)?;
-        let ts = chrono::Utc::now();
+        let ts = Utc::now();
         let file_name = format!("rasava-backup-{}.sqlite", ts.format("%Y%m%d-%H%M%S"));
         let dest = backup_dir.join(&file_name);
         let escaped = dest.to_string_lossy().replace('\'', "''");
@@ -273,7 +132,6 @@ impl LocalDb {
         }
         let size_bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
 
-        // Prune oldest backups beyond retention limit
         if let Ok(entries) = std::fs::read_dir(backup_dir) {
             let mut files: Vec<_> = entries
                 .filter_map(|e| e.ok())
@@ -328,21 +186,43 @@ impl LocalDb {
     pub fn wipe_pairing(&self) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM local_device_identity", [])?;
-        tx.execute("DELETE FROM local_outlet_snapshot", [])?;
-        tx.execute("DELETE FROM local_license_state", [])?;
-        tx.execute("DELETE FROM sync_cursors", [])?;
-        tx.execute("DELETE FROM outlet_settings", [])?;
-        tx.execute("DELETE FROM ref_bundles", [])?;
-        tx.execute("DELETE FROM roles", [])?;
-        tx.execute("DELETE FROM staff_profiles", [])?;
-        tx.execute("DELETE FROM staff_sessions", [])?;
-        tx.execute("DELETE FROM menu_categories", [])?;
-        tx.execute("DELETE FROM menu_items", [])?;
-        tx.execute("DELETE FROM pending_86_queue", [])?;
-        tx.execute("DELETE FROM item_price_overrides", [])?;
-        tx.execute("DELETE FROM floor_sections", [])?;
-        tx.execute("DELETE FROM dining_tables", [])?;
+        for table in [
+            "local_device_identity",
+            "local_outlet_snapshot",
+            "local_license_state",
+            "sync_cursors",
+            "outlet_settings",
+            "ref_bundles",
+            "roles",
+            "staff_profiles",
+            "staff_sessions",
+            "menu_categories",
+            "menu_items",
+            "pending_86_queue",
+            "item_price_overrides",
+            "floor_sections",
+            "dining_tables",
+            "local_seq_counters",
+            "customer_ledger",
+            "customers",
+            "reservations",
+            "waitlist_entries",
+            "payments",
+            "invoices",
+            "kots",
+            "order_items",
+            "orders",
+            "pos_audit_logs",
+            "sync_outbox",
+            "print_jobs",
+            "printers",
+            "cash_shifts",
+            "day_end_reports",
+            "lan_clients",
+            "lan_pairing_pin",
+        ] {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -364,7 +244,7 @@ mod tests {
 
     #[test]
     fn quick_check_log_pruning_and_backup_retention() {
-        let tmp_dir = std::env::temp_dir().join(format!("rasava-db-test-{}", uuid::Uuid::now_v7()));
+        let tmp_dir = std::env::temp_dir().join(format!("rasava-db-test-{}", Uuid::now_v7()));
         let db_path = tmp_dir.join("local.sqlite");
         let backup_dir = tmp_dir.join("backups");
         let db = LocalDb::open(&db_path).unwrap();
@@ -386,7 +266,7 @@ mod tests {
 
     #[test]
     fn catalog_floorplan_and_availability_round_trip() {
-        let tmp_dir = std::env::temp_dir().join(format!("rasava-cat-test-{}", uuid::Uuid::now_v7()));
+        let tmp_dir = std::env::temp_dir().join(format!("rasava-cat-test-{}", Uuid::now_v7()));
         let db = LocalDb::open(&tmp_dir.join("local.sqlite")).unwrap();
 
         db.save_catalog_bundle(&serde_json::json!({
@@ -422,7 +302,7 @@ mod tests {
 
     #[test]
     fn offline_86_toggle_survives_catalog_sync_until_flushed() {
-        let tmp_dir = std::env::temp_dir().join(format!("rasava-86-test-{}", uuid::Uuid::now_v7()));
+        let tmp_dir = std::env::temp_dir().join(format!("rasava-86-test-{}", Uuid::now_v7()));
         let db = LocalDb::open(&tmp_dir.join("local.sqlite")).unwrap();
 
         let bundle = serde_json::json!({
@@ -439,12 +319,10 @@ mod tests {
         assert!(db.set_item_availability("i1", false).unwrap());
         db.queue_pending_availability("i1", false, 1_800_000_000).unwrap();
 
-        // Simulate a stale cloud delta pull arriving before the offline 86 queue flushes
         db.save_catalog_bundle(&bundle).unwrap();
         assert_eq!(db.load_menu_payload()["items"][0]["is_available"], false);
         assert_eq!(db.list_pending_availability(), vec![("i1".to_string(), false)]);
 
-        // Once cloud acknowledges, clear queue and subsequent pull reflects server truth
         db.clear_pending_availability("i1").unwrap();
         assert!(db.list_pending_availability().is_empty());
         db.save_catalog_bundle(&bundle).unwrap();

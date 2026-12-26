@@ -1,7 +1,11 @@
 mod catalog;
 mod db;
 mod dpapi;
+mod lan_hub;
 mod lease;
+mod ops;
+mod pos;
+mod printer;
 mod staff;
 mod sync;
 
@@ -10,7 +14,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -47,6 +51,7 @@ pub(crate) struct AppState {
     pub http: reqwest::Client,
     pub sse_http: reqwest::Client,
     pub bridge_token: String,
+    pub lan_port: u16,
     pub backup_dir: PathBuf,
     pub db_integrity: String,
     pub clock_skew_secs: Arc<AtomicI64>,
@@ -216,6 +221,7 @@ fn build_status_payload(state: &AppState) -> serde_json::Value {
         "clock_skew_secs": state.clock_skew_secs.load(Ordering::Relaxed),
         "app_update": app_update,
         "staff_count": state.db.active_staff_count(),
+        "menu_count": state.db.active_menu_item_count(),
         "lease_kid": hdr.map(|h| h.kid),
         "lease_version": claims.as_ref().map(|c| c.license_version).unwrap_or(lic.license_version),
         "device": {
@@ -608,6 +614,7 @@ async fn main() -> Result<()> {
 
     let args: Vec<String> = env::args().collect();
     let port: u16 = parse_arg(&args, "--port").and_then(|s| s.parse().ok()).unwrap_or(17890);
+    let lan_port: u16 = parse_arg(&args, "--lan-port").and_then(|s| s.parse().ok()).unwrap_or(7000);
     let bridge_token = parse_arg(&args, "--token").unwrap_or_else(|| "dev-local-token".into());
     let data_dir = parse_arg(&args, "--data-dir").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("./rasava-local-data"));
 
@@ -624,6 +631,7 @@ async fn main() -> Result<()> {
         http,
         sse_http,
         bridge_token,
+        lan_port,
         backup_dir,
         db_integrity,
         clock_skew_secs: Arc::new(AtomicI64::new(0)),
@@ -637,6 +645,9 @@ async fn main() -> Result<()> {
     };
     spawn_background_daemon(state.clone());
     spawn_realtime_sse_daemon(state.clone());
+    sync::spawn_outbox_flusher(state.clone());
+    printer::spawn_print_worker(state.clone());
+    lan_hub::spawn_lan_hub(state.clone(), lan_port);
 
     let app = Router::new()
         .route("/local/health", get(local_health))
@@ -645,6 +656,48 @@ async fn main() -> Result<()> {
         .route("/local/menu", get(catalog::local_menu))
         .route("/local/menu/{id}/availability", post(catalog::local_set_item_availability))
         .route("/local/floorplan", get(catalog::local_floorplan))
+        .route("/local/pos/state", get(pos::local_pos_state))
+        .route("/local/orders", post(pos::local_create_order))
+        .route("/local/orders/{id}", get(pos::local_get_order))
+        .route("/local/orders/{id}/items", post(pos::local_add_order_item))
+        .route("/local/orders/{id}/items/{item_id}", patch(pos::local_update_staged_item))
+        .route("/local/orders/{id}/items/{item_id}/void", post(pos::local_void_item))
+        .route("/local/orders/{id}/items/{item_id}/comp", post(pos::local_comp_item))
+        .route("/local/orders/{id}/fire-kot", post(pos::local_fire_kot))
+        .route("/local/orders/{id}/discount", post(pos::local_discount))
+        .route("/local/orders/{id}/guest", patch(pos::local_guest))
+        .route("/local/orders/{id}/hold", post(pos::local_hold))
+        .route("/local/orders/{id}/move-table", post(pos::local_move_table))
+        .route("/local/orders/{id}/reopen", post(pos::local_reopen_order))
+        .route("/local/orders/{id}/bill", post(pos::local_generate_bill))
+        .route("/local/kots", get(pos::local_list_kots))
+        .route("/local/kots/{id}/status", post(pos::local_update_kot_status))
+        .route("/local/invoices", get(pos::local_list_invoices))
+        .route("/local/invoices/{id}/settle", post(pos::local_settle_invoice))
+        .route("/local/invoices/{id}/reprint", post(pos::local_reprint_invoice))
+        .route("/local/invoices/{id}/cancel", post(pos::local_cancel_invoice))
+        .route("/local/customers", get(pos::local_list_customers).post(pos::local_upsert_customer))
+        .route("/local/customers/{id}/ledger", get(pos::local_customer_ledger))
+        .route("/local/customers/{id}/payments", post(pos::local_customer_payment))
+        .route("/local/reservations", get(pos::local_list_reservations).post(pos::local_upsert_reservation))
+        .route("/local/reservations/{id}/status", post(pos::local_reservation_status))
+        .route("/local/waitlist", get(pos::local_list_waitlist).post(pos::local_upsert_waitlist))
+        .route("/local/waitlist/{id}/status", post(pos::local_waitlist_status))
+        .route("/local/outbox", get(pos::local_outbox))
+        .route("/local/outbox/flush", post(pos::local_outbox_flush))
+        .route("/local/shifts/current", get(ops::local_current_shift))
+        .route("/local/shifts/open", post(ops::local_open_shift))
+        .route("/local/shifts/cash-event", post(ops::local_cash_event))
+        .route("/local/shifts/close", post(ops::local_close_shift))
+        .route("/local/day-end", get(ops::local_list_day_end).post(ops::local_create_day_end))
+        .route("/local/printers", get(ops::local_list_printers).post(ops::local_upsert_printer))
+        .route("/local/printers/{id}", axum::routing::delete(ops::local_delete_printer))
+        .route("/local/print-jobs", get(ops::local_list_print_jobs).post(ops::local_enqueue_print_job))
+        .route("/local/print-jobs/retry", post(ops::local_retry_print_jobs))
+        .route("/local/print-jobs/dismiss", post(ops::local_dismiss_print_jobs))
+        .route("/local/lan/status", get(ops::local_lan_status))
+        .route("/local/lan/pin", post(ops::local_lan_rotate_pin))
+        .route("/local/lan/clients/{id}/revoke", post(ops::local_lan_revoke_client))
         .route("/local/staff/login", post(local_staff_login))
         .route("/local/staff/pin-switch", post(local_staff_login))
         .route("/local/staff/pin-verify", post(local_staff_pin_verify))

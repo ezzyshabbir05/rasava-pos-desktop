@@ -48,3 +48,103 @@ export const TABLE_STATUS_CONFIG: Record<
     borderTone: 'color-mix(in srgb, var(--color-border-red) 50%, var(--color-border))',
   },
 };
+
+export function formatDurationMinutes(minutes: number): string {
+  const mins = Math.max(0, Math.floor(minutes));
+  if (mins < 60) return `${mins}m`;
+  const h = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem > 0 ? `${h}h ${rem}m` : `${h}h`;
+}
+
+export function formatElapsedFromUnix(unixSecs: number | null | undefined, nowMs: number): string {
+  if (!unixSecs) return '';
+  const mins = Math.max(0, Math.floor((nowMs / 1000 - unixSecs) / 60));
+  return formatDurationMinutes(mins);
+}
+
+export function getChannelLabel(channel: string): string {
+  const norm = channel.trim().toLowerCase();
+  if (norm === 'dine_in' || norm === 'dine-in') return 'Dine-In';
+  if (norm === 'takeaway') return 'Takeaway';
+  if (norm === 'delivery') return 'Delivery';
+  return channel.replaceAll('_', ' ');
+}
+
+export function getOrderStatusDisplay(status: string): {
+  label: string;
+  variant: BadgeStatusVariant;
+} {
+  switch (status.toUpperCase()) {
+    case 'HOLD':
+      return { label: 'Hold', variant: 'warning' };
+    case 'BILLED':
+      return { label: 'Billed', variant: 'error' };
+    case 'CLOSED':
+    case 'COMPLETED':
+      return { label: 'Settled', variant: 'success' };
+    case 'CANCELLED':
+      return { label: 'Cancelled', variant: 'neutral' };
+    default:
+      return { label: 'Open', variant: 'info' };
+  }
+}
+
+export function getInvoiceStatusDisplay(status: string): {
+  label: string;
+  variant: BadgeStatusVariant;
+} {
+  switch (status.toUpperCase()) {
+    case 'PAID':
+      return { label: 'Paid', variant: 'success' };
+    case 'PARTIAL':
+      return { label: 'Partial', variant: 'warning' };
+    case 'CANCELLED':
+      return { label: 'Cancelled', variant: 'neutral' };
+    default:
+      return { label: 'Unpaid', variant: 'error' };
+  }
+}
+
+export function getKotStatusDisplay(status: string): {
+  label: string;
+  variant: BadgeStatusVariant;
+} {
+  switch (status.toUpperCase()) {
+    case 'READY':
+      return { label: 'Ready', variant: 'info' };
+    case 'SERVED':
+      return { label: 'Served', variant: 'success' };
+    case 'PREPARING':
+      return { label: 'Preparing', variant: 'warning' };
+    case 'VOID':
+    case 'CANCELLED':
+      return { label: 'Void', variant: 'error' };
+    default:
+      return { label: 'Pending', variant: 'warning' };
+  }
+}
+
+export function findCustomerByPhone<T extends { phone?: string | null }>(
+  customers: T[],
+  rawPhone: string,
+): T | null {
+  const trimmed = rawPhone.trim();
+  if (!trimmed) return null;
+  const digits = trimmed.replace(/\D+/g, '');
+  if (digits.length < 7) return null;
+  return (
+    customers.find((c) => {
+      const stored = (c.phone ?? '').trim();
+      if (!stored) return false;
+      if (stored === trimmed) return true;
+      const storedDigits = stored.replace(/\D+/g, '');
+      if (storedDigits === digits) return true;
+      return (
+        digits.length >= 10 &&
+        storedDigits.length >= 10 &&
+        storedDigits.slice(-10) === digits.slice(-10)
+      );
+    }) ?? null
+  );
+}

@@ -79,7 +79,14 @@ export interface PosShellProps {
   graceDesc?: string;
   activeRoute: WorkspaceRouteId;
   syncBusy: boolean;
+  openOrdersCount?: number;
+  runningKotsCount?: number;
+  failedPrintJobsCount?: number;
+  appUpdateStatus?: string;
+  onRetryPrintJobs?: () => void;
+  onDismissPrintJobs?: () => void;
   onSelectRoute: (route: WorkspaceRouteId) => void;
+  onNewOrder?: (channel: 'TAKEAWAY' | 'DELIVERY') => void;
   onSyncNow: () => void;
   onRestartBridge: () => void;
   onOpenUnlink: () => void;
@@ -88,7 +95,13 @@ export interface PosShellProps {
   children: ReactNode;
 }
 
-function CreateOrderButton({ onSelectRoute }: { onSelectRoute: (r: WorkspaceRouteId) => void }) {
+function CreateOrderButton({
+  onSelectRoute,
+  onNewOrder,
+}: {
+  onSelectRoute: (r: WorkspaceRouteId) => void;
+  onNewOrder?: (channel: 'TAKEAWAY' | 'DELIVERY') => void;
+}) {
   const { isCollapsed } = useSideNavCollapse();
   return (
     <DropdownMenu
@@ -106,8 +119,16 @@ function CreateOrderButton({ onSelectRoute }: { onSelectRoute: (r: WorkspaceRout
         />
       )}
     >
-      <DropdownMenuItem icon={ShoppingBag} label="New Takeaway" onClick={() => onSelectRoute('orders')} />
-      <DropdownMenuItem icon={Truck} label="New Delivery" onClick={() => onSelectRoute('orders')} />
+      <DropdownMenuItem
+        icon={ShoppingBag}
+        label="New Takeaway"
+        onClick={() => (onNewOrder ? onNewOrder('TAKEAWAY') : onSelectRoute('orders'))}
+      />
+      <DropdownMenuItem
+        icon={Truck}
+        label="New Delivery"
+        onClick={() => (onNewOrder ? onNewOrder('DELIVERY') : onSelectRoute('orders'))}
+      />
       <DropdownMenuDivider />
       <DropdownMenuItem icon={UtensilsCrossed} label="New Dine-In (Tables)" onClick={() => onSelectRoute('tables')} />
     </DropdownMenu>
@@ -281,7 +302,14 @@ export function PosShell({
   graceDesc,
   activeRoute,
   syncBusy,
+  openOrdersCount = 0,
+  runningKotsCount = 0,
+  failedPrintJobsCount = 0,
+  appUpdateStatus = 'OK',
+  onRetryPrintJobs,
+  onDismissPrintJobs,
   onSelectRoute,
+  onNewOrder,
   onSyncNow,
   onRestartBridge,
   onOpenUnlink,
@@ -295,7 +323,10 @@ export function PosShell({
     clockSkewSecs > 300 ||
     licenseState === 'GRACE_PERIOD' ||
     syncState === 'OFFLINE' ||
-    syncState === 'ERROR';
+    syncState === 'ERROR' ||
+    failedPrintJobsCount > 0 ||
+    appUpdateStatus === 'RECOMMENDED' ||
+    appUpdateStatus === 'REQUIRED';
 
   return (
     <AppShell
@@ -360,13 +391,39 @@ export function PosShell({
                 }
               />
             )}
+            {failedPrintJobsCount > 0 && (
+              <Banner
+                status="error"
+                container="section"
+                title={`${failedPrintJobsCount} Failed Print Job(s)`}
+                description="Check thermal printer power/network or fallback routing in Settings."
+                endContent={
+                  <HStack gap={1.5}>
+                    {onRetryPrintJobs && (
+                      <Button label="Retry All" size="sm" variant="secondary" clickAction={onRetryPrintJobs} />
+                    )}
+                    {onDismissPrintJobs && (
+                      <Button label="Dismiss" size="sm" variant="ghost" clickAction={onDismissPrintJobs} />
+                    )}
+                  </HStack>
+                }
+              />
+            )}
+            {(appUpdateStatus === 'RECOMMENDED' || appUpdateStatus === 'REQUIRED') && (
+              <Banner
+                status={appUpdateStatus === 'REQUIRED' ? 'error' : 'info'}
+                container="section"
+                title={appUpdateStatus === 'REQUIRED' ? 'App Update Required' : 'New Rasava Orbit Update Available'}
+                description="Install the latest Windows release to stay compatible with Rasava Cloud."
+              />
+            )}
           </VStack>
         ) : undefined
       }
       sideNav={
         <SideNav
           collapsible={{ defaultIsCollapsed: false }}
-          topContent={<CreateOrderButton onSelectRoute={onSelectRoute} />}
+          topContent={<CreateOrderButton onSelectRoute={onSelectRoute} onNewOrder={onNewOrder} />}
           footerIcons={
             <UserFooterMenu
               outletName={outletName}
@@ -397,6 +454,13 @@ export function PosShell({
                     label={item.title}
                     icon={ROUTE_ICONS[item.id]}
                     isSelected={activeRoute === item.id}
+                    endContent={
+                      item.id === 'orders' && openOrdersCount > 0 ? (
+                        <Badge label={String(openOrdersCount)} variant="neutral" />
+                      ) : item.id === 'kots' && runningKotsCount > 0 ? (
+                        <Badge label={String(runningKotsCount)} variant="warning" />
+                      ) : undefined
+                    }
                     onClick={() => onSelectRoute(item.id)}
                   />
                 ))}

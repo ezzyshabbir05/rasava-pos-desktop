@@ -144,6 +144,81 @@ pub(crate) async fn flush_pending_availability(state: &AppState) {
     }
 }
 
+/// Drains queued FIFO `sync_outbox` events upstream to `POST /api/v1/devices/sync/push`.
+/// Quarantined events stay marked for inspection without blocking later orders.
+pub(crate) async fn flush_sync_outbox(state: &AppState) {
+    let Some(ident) = state
+        .db
+        .load_identity()
+        .ok()
+        .flatten()
+        .filter(|i| i.device_status == "ACTIVE")
+    else {
+        return;
+    };
+    let url = format!("{}/api/v1/devices/sync/push", DEFAULT_API_BASE_URL.trim_end_matches('/'));
+    for _ in 0..5 {
+        let batch = state.db.pending_outbox_batch(50);
+        if batch.is_empty() {
+            return;
+        }
+        let now = Utc::now().timestamp();
+        let Some(pop_sig) = sign_device_pop(&ident.device_privkey_b64, &ident.device_id, now) else {
+            return;
+        };
+        let resp = match state
+            .http
+            .post(&url)
+            .bearer_auth(&ident.device_token)
+            .header("x-device-timestamp", now.to_string())
+            .header("x-device-signature", pop_sig)
+            .json(&serde_json::json!({ "events": batch }))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                tracing::warn!("sync outbox push returned HTTP {}", r.status());
+                return;
+            }
+            Err(e) => {
+                tracing::warn!("sync outbox push paused (offline): {e}");
+                return;
+            }
+        };
+        let Ok(body) = resp.json::<serde_json::Value>().await else {
+            return;
+        };
+        if let Some(results) = body.get("results").and_then(|v| v.as_array()) {
+            let mut progressed = false;
+            for r in results {
+                let Some(eid) = r.get("event_id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                match r.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+                    "ACK" | "DUPLICATE" => {
+                        state.db.mark_outbox_synced(eid, now);
+                        progressed = true;
+                    }
+                    "QUARANTINED" => {
+                        let msg = r.get("error").and_then(|v| v.as_str()).unwrap_or("Rejected by server");
+                        state.db.mark_outbox_quarantined(eid, msg);
+                        progressed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if progressed {
+                state.emit_local("OUTBOX_UPDATED");
+            } else {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+}
+
 /// Executes one cloud heartbeat with Ed25519 Proof-of-Possession signature.
 /// Piggybacks `sync_cursors` comparison (Petpooja-style version vector) so dropped push events
 /// are healed automatically on the very next heartbeat.
@@ -283,8 +358,9 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
         }
     };
 
-    // Release heartbeat_lock before flushing offline 86 queue and pulling deltas.
+    // Release heartbeat_lock before flushing offline 86 queue, outbox, and pulling deltas.
     flush_pending_availability(state).await;
+    flush_sync_outbox(state).await;
     if cursors_to_pull {
         let _ = perform_delta_pull(state, false).await;
     }
@@ -569,6 +645,20 @@ pub(crate) fn spawn_background_daemon(state: AppState) {
                 HEARTBEAT_INTERVAL_FALLBACK_SECS
             };
             tokio::time::sleep(Duration::from_secs(next_interval)).await;
+        }
+    });
+}
+
+/// Flushes queued FIFO outbox events every 30 s while online so closed bills appear on Cloud promptly
+/// instead of waiting up to 15 min for the next SSE heartbeat.
+pub(crate) fn spawn_outbox_flusher(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if state.cloud_reachable.load(Ordering::Relaxed) && state.db.outbox_pending_count() > 0 {
+                flush_pending_availability(&state).await;
+                flush_sync_outbox(&state).await;
+            }
         }
     });
 }

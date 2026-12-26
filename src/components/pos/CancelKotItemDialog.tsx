@@ -1,0 +1,158 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Banner } from '@astryxdesign/core/Banner';
+import { Button } from '@astryxdesign/core/Button';
+import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
+import { Icon } from '@astryxdesign/core/Icon';
+import { IconButton } from '@astryxdesign/core/IconButton';
+import { HStack, Layout, LayoutContent, LayoutFooter, VStack } from '@astryxdesign/core/Layout';
+import { Text } from '@astryxdesign/core/Text';
+import { TextInput } from '@astryxdesign/core/TextInput';
+import { Minus, Plus } from 'lucide-react';
+
+export interface CancelItemTarget {
+  orderId: string;
+  orderItemId: string;
+  itemName: string;
+  maxQty: number;
+  kotStatus: string;
+}
+
+const FALLBACK_REASONS = [
+  'Guest changed mind',
+  'Wrong item punched',
+  'Kitchen out of stock',
+  'Delay in preparation',
+];
+
+export function CancelKotItemDialog({
+  target,
+  reasons,
+  requireManagerPin = false,
+  isLoading = false,
+  onClose,
+  onConfirm,
+}: {
+  target: CancelItemTarget | null;
+  reasons?: string[];
+  requireManagerPin?: boolean;
+  isLoading?: boolean;
+  onClose: () => void;
+  onConfirm: (payload: { cancelQty: number; reason: string; managerPin?: string }) => void;
+}) {
+  const presetList = useMemo(
+    () => (reasons && reasons.length > 0 ? reasons : FALLBACK_REASONS),
+    [reasons],
+  );
+  const [cancelQty, setCancelQty] = useState(1);
+  const [selectedReason, setSelectedReason] = useState(presetList[0] ?? 'Guest changed mind');
+  const [notes, setNotes] = useState('');
+  const [managerPin, setManagerPin] = useState('');
+
+  useEffect(() => {
+    if (!target) return;
+    setCancelQty(target.maxQty);
+    setSelectedReason(presetList[0] ?? 'Guest changed mind');
+    setNotes('');
+    setManagerPin('');
+  }, [presetList, target]);
+
+  if (!target) return null;
+
+  const isPostCook = ['READY', 'SERVED', 'PREPARING'].includes(target.kotStatus.toUpperCase());
+  const combinedReason = notes.trim() ? `${selectedReason} — ${notes.trim()}` : selectedReason;
+
+  return (
+    <Dialog isOpen={Boolean(target)} onOpenChange={(o) => !o && onClose()} width={440} purpose="form">
+      <Layout height="auto">
+        <DialogHeader
+          title={`Cancel ${target.itemName}`}
+          subtitle="Logged to Void KOT & POS Audit Log"
+          onOpenChange={(o) => !o && onClose()}
+          hasDivider
+        />
+        <LayoutContent padding={4}>
+          <VStack gap={3}>
+            {isPostCook && (
+              <Banner
+                status="warning"
+                title="Kitchen preparation already started"
+                description="This item will be recorded as a post-prep void."
+              />
+            )}
+
+            {target.maxQty > 1 && (
+              <HStack justify="between" vAlign="center" width="100%">
+                <Text weight="medium">Quantity to Cancel</Text>
+                <HStack gap={1.5} vAlign="center">
+                  <IconButton
+                    icon={<Icon icon={Minus} size="sm" />}
+                    label="Decrease cancel quantity"
+                    variant="secondary"
+                    size="sm"
+                    isDisabled={cancelQty <= 1}
+                    onClick={() => setCancelQty((q) => Math.max(1, q - 1))}
+                  />
+                  <Text weight="semibold">{cancelQty}</Text>
+                  <IconButton
+                    icon={<Icon icon={Plus} size="sm" />}
+                    label="Increase cancel quantity"
+                    variant="secondary"
+                    size="sm"
+                    isDisabled={cancelQty >= target.maxQty}
+                    onClick={() => setCancelQty((q) => Math.min(target.maxQty, q + 1))}
+                  />
+                </HStack>
+              </HStack>
+            )}
+
+            <VStack gap={1.5}>
+              <Text type="label" weight="medium">Cancellation Reason</Text>
+              <HStack gap={1.5} wrap="wrap">
+                {presetList.map((r) => (
+                  <Button
+                    key={r}
+                    label={r}
+                    size="sm"
+                    variant={selectedReason === r ? 'primary' : 'secondary'}
+                    onClick={() => setSelectedReason(r)}
+                  />
+                ))}
+              </HStack>
+            </VStack>
+
+            <TextInput label="Remarks" isOptional value={notes} onChange={setNotes} width="100%" />
+
+            {requireManagerPin && (
+              <TextInput
+                label="Manager Quick PIN"
+                type="password"
+                placeholder="4–6 digit PIN"
+                value={managerPin}
+                onChange={(v) => setManagerPin(v.replace(/\D+/g, '').slice(0, 6))}
+                width="100%"
+              />
+            )}
+          </VStack>
+        </LayoutContent>
+        <LayoutFooter padding={4} hasDivider>
+          <HStack justify="end" gap={2} width="100%">
+            <Button label="Keep Active" variant="ghost" onClick={onClose} />
+            <Button
+              label={cancelQty < target.maxQty ? `Void ${cancelQty} of ${target.maxQty}` : 'Confirm Void'}
+              variant="destructive"
+              isLoading={isLoading}
+              isDisabled={requireManagerPin && managerPin.trim().length < 4}
+              onClick={() =>
+                onConfirm({
+                  cancelQty,
+                  reason: combinedReason,
+                  managerPin: managerPin.trim() || undefined,
+                })
+              }
+            />
+          </HStack>
+        </LayoutFooter>
+      </Layout>
+    </Dialog>
+  );
+}
