@@ -42,18 +42,22 @@ import {
   Star,
 } from 'lucide-react';
 import { DietaryIcon } from '../DietaryIcon.tsx';
-import type { LocalMenuItem, LocalMenuPayload } from '../MenuPage.tsx';
-import type { LocalFloorplanPayload } from '../TablesPage.tsx';
-import { FormDialog } from '../ui/FormDialog.tsx';
-import { WorkspaceHeader } from '../WorkspaceHeader.tsx';
 import {
   formatINR,
+  getApplicableAddonGroups,
+  getItemPriceLabel,
+  isScheduleActiveNow,
   type CustomerDto,
   type InvoiceRecord,
+  type LocalMenuItem,
+  type LocalMenuPayload,
   type OrderDetail,
   type OrderSummary,
   type SelectedModifier,
 } from '../../lib/pos-types.ts';
+import type { LocalFloorplanPayload } from '../TablesPage.tsx';
+import { FormDialog } from '../ui/FormDialog.tsx';
+import { WorkspaceHeader } from '../WorkspaceHeader.tsx';
 import { getChannelLabel } from '../../lib/presenters.ts';
 import { CancelKotItemDialog, type CancelItemTarget } from './CancelKotItemDialog.tsx';
 import { ItemCustomizeDialog } from './ItemCustomizeDialog.tsx';
@@ -78,6 +82,8 @@ function parseShortCode(raw: string): { code: string; qty: number; error?: strin
 
 const PosMenuItemCard = memo(function PosMenuItemCard({
   item,
+  priceLabel,
+  hasCustomizations,
   stagedQty,
   isFavorite,
   disabled,
@@ -88,6 +94,8 @@ const PosMenuItemCard = memo(function PosMenuItemCard({
   onShowDetails,
 }: {
   item: ExtendedMenuItem;
+  priceLabel: string;
+  hasCustomizations: boolean;
   stagedQty: number;
   isFavorite: boolean;
   disabled: boolean;
@@ -97,8 +105,7 @@ const PosMenuItemCard = memo(function PosMenuItemCard({
   onToggleStock: (item: ExtendedMenuItem) => void;
   onShowDetails: (item: ExtendedMenuItem) => void;
 }) {
-  const formattedPrice = formatINR(item.effective_price_minor);
-  const hasCustomizations = Boolean(item.modifiers_json && item.modifiers_json.length > 0);
+  const formattedPrice = priceLabel;
 
   const menuOptions: DropdownMenuOption[] = [
     {
@@ -364,15 +371,26 @@ export function PosOrderWorkspace({
     return base;
   }, [favoriteIds.size, menu.categories, menu.items.length]);
 
+  const activeSectionId = useMemo(() => {
+    if (!order.table_id) return null;
+    return floorplan.tables.find((t) => t.id === order.table_id)?.section_id ?? null;
+  }, [floorplan.tables, order.table_id]);
+
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return (menu.items as ExtendedMenuItem[]).filter((i) => {
-      if (selectedCat === 'favorites' && !favoriteIds.has(i.id)) return false;
+    const activeCatIds = new Set(
+      menu.categories.filter((c) => isScheduleActiveNow(c.schedule_json)).map((c) => c.id),
+    );
+    return menu.items.filter((i) => {
+      if (!activeCatIds.has(i.category_id)) return false;
+      if (!isScheduleActiveNow(i.schedule_json)) return false;
+      if (i.order_types.length > 0 && !i.order_types.includes(order.channel_code)) return false;
+      if (selectedCat === 'favorites' && !favoriteIds.has(i.id) && !i.is_favorite) return false;
       if (selectedCat !== 'all' && selectedCat !== 'favorites' && i.category_id !== selectedCat) return false;
       if (!q) return true;
       return i.name.toLowerCase().includes(q) || (i.short_code?.toLowerCase().includes(q) ?? false);
     });
-  }, [favoriteIds, menu.items, search, selectedCat]);
+  }, [favoriteIds, menu.categories, menu.items, order.channel_code, search, selectedCat]);
 
   const stagedQtyByMenuId = useMemo(() => {
     const map: Record<string, number> = {};
@@ -410,13 +428,27 @@ export function PosOrderWorkspace({
   const isLockedForPunch = order.status === 'CLOSED' || order.status === 'CANCELLED' || order.status === 'BILLED';
 
   const addItemToOrder = useCallback(
-    async (itemId: string, qty: number, modifiers: SelectedModifier[], note: string) => {
+    async (
+      itemId: string,
+      qtyThousandths: number,
+      modifiers: SelectedModifier[],
+      note: string,
+      variationId?: string | null,
+      openPriceMinor?: number | null,
+    ) => {
       if (!electron) return;
       setBusy(true);
       try {
         const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/items`, {
           method: 'POST',
-          body: { item_id: itemId, qty_thousandths: qty * 1000, modifiers, note },
+          body: {
+            item_id: itemId,
+            variation_id: variationId ?? null,
+            open_price_minor: openPriceMinor ?? null,
+            qty_thousandths: qtyThousandths,
+            modifiers,
+            note,
+          },
         });
         if (!res.ok || !res.data) {
           toast({ type: 'error', body: res.error?.message || 'Failed to add item' });
@@ -431,19 +463,26 @@ export function PosOrderWorkspace({
   );
 
   const handleSelectCard = useCallback(
-    (item: ExtendedMenuItem) => {
+    (item: LocalMenuItem) => {
       if (!item.is_available) return;
       if (isLockedForPunch) {
         toast({ body: order.status === 'BILLED' ? 'Bill is locked — click Reopen to add items.' : 'Order is closed.' });
         return;
       }
-      if ((item.modifiers_json && item.modifiers_json.length > 0) || cookingPresets.length > 0) {
+      const needsDialog =
+        item.has_variations ||
+        item.item_type === 'COMBO' ||
+        item.is_open_price ||
+        item.allow_decimals ||
+        getApplicableAddonGroups(menu, item.id, null).length > 0 ||
+        cookingPresets.length > 0;
+      if (needsDialog) {
         setCustomItem(item);
       } else {
-        void addItemToOrder(item.id, 1, [], '');
+        void addItemToOrder(item.id, 1000, [], '');
       }
     },
-    [addItemToOrder, cookingPresets.length, isLockedForPunch, order.status, toast],
+    [addItemToOrder, cookingPresets.length, isLockedForPunch, menu, order.status, toast],
   );
 
   const handleDecrementMenuItem = useCallback(
@@ -461,17 +500,18 @@ export function PosOrderWorkspace({
   );
 
   const handleToggleStock = useCallback(
-    async (item: ExtendedMenuItem) => {
+    async (item: LocalMenuItem, nextAvail?: boolean, autoTurnOnAt?: string | null) => {
       if (!electron) return;
+      const targetAvail = nextAvail ?? !item.is_available;
       const res = await electron.bridge(`/local/menu/${item.id}/availability`, {
         method: 'POST',
-        body: { is_available: !item.is_available },
+        body: { is_available: targetAvail, auto_turn_on_at: autoTurnOnAt ?? null },
       });
       if (!res.ok) {
         toast({ type: 'error', body: res.error?.message || 'Stock update failed' });
         return;
       }
-      toast({ type: 'info', body: `${item.name} marked ${!item.is_available ? 'In Stock' : 'Out of Stock (86)'}.` });
+      toast({ type: 'info', body: `${item.name} marked ${targetAvail ? 'In Stock' : 'Out of Stock (86)'}.` });
       onMenuChanged?.();
     },
     [electron, onMenuChanged, toast],
@@ -497,7 +537,11 @@ export function PosOrderWorkspace({
     }
     setShortCode('');
     setShortCodeError(null);
-    await addItemToOrder(match.id, parsed.qty, [], '');
+    if (match.has_variations || match.is_open_price || match.item_type === 'COMBO' || getApplicableAddonGroups(menu, match.id, null).length > 0) {
+      setCustomItem(match);
+      return;
+    }
+    await addItemToOrder(match.id, parsed.qty * 1000, [], '');
     toast({ type: 'info', body: `Added ${parsed.qty} × ${match.name}` });
   }
 
@@ -656,8 +700,15 @@ export function PosOrderWorkspace({
             <PosMenuItemCard
               key={item.id}
               item={item}
+              priceLabel={getItemPriceLabel(menu, item, activeSectionId, order.channel_code)}
+              hasCustomizations={
+                item.has_variations ||
+                item.item_type === 'COMBO' ||
+                item.is_open_price ||
+                getApplicableAddonGroups(menu, item.id, null).length > 0
+              }
               stagedQty={stagedQtyByMenuId[item.id] ?? 0}
-              isFavorite={favoriteIds.has(item.id)}
+              isFavorite={favoriteIds.has(item.id) || item.is_favorite}
               disabled={isLockedForPunch}
               onSelectCard={handleSelectCard}
               onDecrement={(id) => void handleDecrementMenuItem(id)}
@@ -960,21 +1011,28 @@ export function PosOrderWorkspace({
       />
 
       <ItemCustomizeDialog
-        item={customItem as (LocalMenuItem & { modifiers_json?: ExtendedMenuItem['modifiers_json'] }) | null}
+        item={customItem}
+        menu={menu}
+        sectionId={activeSectionId}
+        channelCode={order.channel_code}
         cookingPresets={cookingPresets}
         onClose={() => setCustomItem(null)}
-        onConfirm={(qty, mods, note) => {
-          if (customItem) void addItemToOrder(customItem.id, qty, mods, note);
+        onConfirm={({ variationId, openPriceMinor, qtyThousandths, modifiers, note }) => {
+          if (customItem) {
+            void addItemToOrder(customItem.id, qtyThousandths, modifiers, note, variationId, openPriceMinor);
+          }
           setCustomItem(null);
         }}
       />
 
       <ItemDetailsDialog
         item={detailsItem}
+        menu={menu}
         isOpen={Boolean(detailsItem)}
-        isFavorite={detailsItem ? favoriteIds.has(detailsItem.id) : false}
+        isFavorite={detailsItem ? favoriteIds.has(detailsItem.id) || detailsItem.is_favorite : false}
         onClose={() => setDetailsItem(null)}
         onToggleFavorite={toggleFavorite}
+        onToggleStock={(item, nextAvail, autoTurnOnAt) => void handleToggleStock(item, nextAvail, autoTurnOnAt)}
         onAddToOrder={handleSelectCard}
       />
 

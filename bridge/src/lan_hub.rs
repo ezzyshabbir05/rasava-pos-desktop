@@ -98,6 +98,8 @@ struct LanCreateOrderReq {
 #[derive(Debug, Deserialize)]
 struct LanAddItemReq {
     item_id: String,
+    variation_id: Option<String>,
+    open_price_minor: Option<i64>,
     #[serde(default = "default_qty_th")]
     qty_thousandths: i64,
     #[serde(default = "default_arr")]
@@ -315,6 +317,8 @@ async fn lan_add_order_item(
         .add_order_item(&AddOrderItemInput {
             order_id: &id,
             item_id: &req.item_id,
+            variation_id: req.variation_id.as_deref(),
+            open_price_minor: req.open_price_minor,
             qty_thousandths: req.qty_thousandths,
             modifiers: &req.modifiers,
             note: &req.note,

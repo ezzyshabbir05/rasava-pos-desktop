@@ -80,7 +80,8 @@ interface LanOrderDetail {
 interface LanMenuItem {
   id: string;
   name: string;
-  effective_price_minor: number;
+  base_price_minor: number;
+  has_variations?: boolean;
   is_active: boolean;
   is_available: boolean;
 }
@@ -520,7 +521,7 @@ export function SecondaryTerminalView({
                       label={m.name}
                       description={
                         <Text type="supporting" color="secondary" hasTabularNumbers>
-                          {formatINR(m.effective_price_minor)}
+                          {m.has_variations ? 'Variants · ' : ''}{formatINR(m.base_price_minor)}
                         </Text>
                       }
                       endContent={

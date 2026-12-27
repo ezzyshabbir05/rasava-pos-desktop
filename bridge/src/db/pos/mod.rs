@@ -25,6 +25,8 @@ pub struct CreateOrderInput<'a> {
 pub struct AddOrderItemInput<'a> {
     pub order_id: &'a str,
     pub item_id: &'a str,
+    pub variation_id: Option<&'a str>,
+    pub open_price_minor: Option<i64>,
     pub qty_thousandths: i64,
     pub modifiers: &'a Value,
     pub note: &'a str,
@@ -202,13 +204,32 @@ pub(super) fn total_tax_bps(tax_groups: &[Value], tax_group_id: Option<&str>) ->
 pub(super) fn resolve_item_price(
     conn: &Connection,
     item_id: &str,
+    variation_id: Option<&str>,
     default_price: i64,
     section_id: Option<&str>,
     channel_code: &str,
 ) -> i64 {
+    if let Some(vid) = variation_id {
+        if let Some(sec_id) = section_id
+            && let Ok(p) = conn.query_row(
+                "SELECT price_minor FROM item_price_overrides WHERE item_id = ?1 AND variation_id = ?2 AND section_id = ?3 LIMIT 1",
+                params![item_id, vid, sec_id],
+                |r| r.get::<_, i64>(0),
+            )
+        {
+            return p;
+        }
+        if let Ok(p) = conn.query_row(
+            "SELECT price_minor FROM item_price_overrides WHERE item_id = ?1 AND variation_id = ?2 AND upper(channel_code) = upper(?3) AND section_id IS NULL LIMIT 1",
+            params![item_id, vid, channel_code],
+            |r| r.get::<_, i64>(0),
+        ) {
+            return p;
+        }
+    }
     if let Some(sec_id) = section_id
         && let Ok(p) = conn.query_row(
-            "SELECT price_minor FROM item_price_overrides WHERE item_id = ?1 AND section_id = ?2 LIMIT 1",
+            "SELECT price_minor FROM item_price_overrides WHERE item_id = ?1 AND variation_id IS NULL AND section_id = ?2 LIMIT 1",
             params![item_id, sec_id],
             |r| r.get::<_, i64>(0),
         )
@@ -216,7 +237,7 @@ pub(super) fn resolve_item_price(
         return p;
     }
     if let Ok(p) = conn.query_row(
-        "SELECT price_minor FROM item_price_overrides WHERE item_id = ?1 AND upper(channel_code) = upper(?2) AND section_id IS NULL LIMIT 1",
+        "SELECT price_minor FROM item_price_overrides WHERE item_id = ?1 AND variation_id IS NULL AND upper(channel_code) = upper(?2) AND section_id IS NULL LIMIT 1",
         params![item_id, channel_code],
         |r| r.get::<_, i64>(0),
     ) {
@@ -237,7 +258,11 @@ pub(super) fn modifier_delta_sum(modifiers: &Value) -> i64 {
         return 0;
     };
     arr.iter()
-        .filter_map(|m| m.get("price_delta_minor").and_then(|v| v.as_i64()))
+        .filter_map(|m| {
+            let delta = m.get("price_delta_minor").and_then(|v| v.as_i64())?;
+            let qty = m.get("qty").and_then(|v| v.as_i64()).unwrap_or(1).max(1);
+            Some(delta * qty)
+        })
         .sum()
 }
 
@@ -364,29 +389,36 @@ pub(super) fn load_order_detail_tx(conn: &Connection, order_id: &str) -> Result<
         .map_err(|_| anyhow!("Order not found"))?;
 
     let mut items_stmt = conn.prepare(
-        "SELECT id, item_id, item_name, category_name, dietary_type, kitchen_station, unit_price_minor, qty_thousandths, invoiced_qty_th, tax_group_id, tax_rate_bps, modifiers_json, note, is_complimentary, kot_status, void_reason, approved_by_name FROM order_items WHERE order_id = ?1 ORDER BY created_at ASC",
+        "SELECT id, item_id, variation_id, variation_name, item_name, category_name, dietary_type, kitchen_station, unit_price_minor, packing_charge_minor, container_charge_mode, qty_thousandths, invoiced_qty_th, tax_group_id, tax_rate_bps, tax_inclusive_override, is_discountable, modifiers_json, note, is_complimentary, kot_status, void_reason, approved_by_name FROM order_items WHERE order_id = ?1 ORDER BY created_at ASC",
     )?;
     let items: Vec<Value> = items_stmt
         .query_map(params![order_id], |r| {
-            let mods_raw: String = r.get(11)?;
+            let mods_raw: String = r.get(17)?;
+            let tax_inc: Option<i64> = r.get(15)?;
             Ok(json!({
                 "id": r.get::<_, String>(0)?,
                 "item_id": r.get::<_, Option<String>>(1)?,
-                "item_name": r.get::<_, String>(2)?,
-                "category_name": r.get::<_, String>(3)?,
-                "dietary_type": r.get::<_, String>(4)?,
-                "kitchen_station": r.get::<_, String>(5)?,
-                "unit_price_minor": r.get::<_, i64>(6)?,
-                "qty_thousandths": r.get::<_, i64>(7)?,
-                "invoiced_qty_th": r.get::<_, i64>(8)?,
-                "tax_group_id": r.get::<_, Option<String>>(9)?,
-                "tax_rate_bps": r.get::<_, i64>(10)?,
+                "variation_id": r.get::<_, Option<String>>(2)?,
+                "variation_name": r.get::<_, Option<String>>(3)?,
+                "item_name": r.get::<_, String>(4)?,
+                "category_name": r.get::<_, String>(5)?,
+                "dietary_type": r.get::<_, String>(6)?,
+                "kitchen_station": r.get::<_, String>(7)?,
+                "unit_price_minor": r.get::<_, i64>(8)?,
+                "packing_charge_minor": r.get::<_, i64>(9)?,
+                "container_charge_mode": r.get::<_, String>(10)?,
+                "qty_thousandths": r.get::<_, i64>(11)?,
+                "invoiced_qty_th": r.get::<_, i64>(12)?,
+                "tax_group_id": r.get::<_, Option<String>>(13)?,
+                "tax_rate_bps": r.get::<_, i64>(14)?,
+                "tax_inclusive_override": tax_inc.map(|v| v != 0),
+                "is_discountable": r.get::<_, i64>(16)? != 0,
                 "modifiers_json": serde_json::from_str::<Value>(&mods_raw).unwrap_or_else(|_| json!([])),
-                "note": r.get::<_, String>(12)?,
-                "is_complimentary": r.get::<_, i64>(13)? != 0,
-                "kot_status": r.get::<_, String>(14)?,
-                "void_reason": r.get::<_, Option<String>>(15)?,
-                "approved_by_name": r.get::<_, Option<String>>(16)?,
+                "note": r.get::<_, String>(18)?,
+                "is_complimentary": r.get::<_, i64>(19)? != 0,
+                "kot_status": r.get::<_, String>(20)?,
+                "void_reason": r.get::<_, Option<String>>(21)?,
+                "approved_by_name": r.get::<_, Option<String>>(22)?,
             }))
         })?
         .filter_map(|r| r.ok())
@@ -557,7 +589,7 @@ mod tests {
             "items": [{
                 "id": "i1", "category_id": "c1", "category_name": "Starters", "name": "Paneer Tikka",
                 "short_code": "101", "dietary_type": "VEG", "base_price_minor": 20000,
-                "effective_price_minor": 20000, "kitchen_station": "TANDOOR", "is_available": true, "is_active": true, "version": 1
+                "kitchen_station": "TANDOOR", "is_available": true, "is_active": true, "version": 1
             }],
             "price_overrides": [{ "id": "p1", "outlet_id": "o1", "item_id": "i1", "section_id": "s2", "price_minor": 25000 }]
         })).unwrap();
@@ -576,7 +608,8 @@ mod tests {
         let ord_id = ord["id"].as_str().unwrap();
 
         db.add_order_item(&AddOrderItemInput {
-            order_id: ord_id, item_id: "i1", qty_thousandths: 2000, modifiers: &json!([]), note: "Jain", now_ts: now,
+            order_id: ord_id, item_id: "i1", variation_id: None, open_price_minor: None,
+            qty_thousandths: 2000, modifiers: &json!([]), note: "Jain", now_ts: now,
         }).unwrap();
         let ord = db.fire_kot(ord_id, "Cashier", now).unwrap();
         let order_item_id = ord["items"][0]["id"].as_str().unwrap().to_string();

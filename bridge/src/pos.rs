@@ -34,6 +34,8 @@ pub(crate) struct CreateOrderReq {
 #[derive(Debug, Deserialize)]
 pub(crate) struct AddItemReq {
     pub item_id: String,
+    pub variation_id: Option<String>,
+    pub open_price_minor: Option<i64>,
     #[serde(default = "default_qty_th")]
     pub qty_thousandths: i64,
     #[serde(default = "default_arr")]
@@ -274,6 +276,8 @@ pub(crate) async fn local_add_order_item(
         .add_order_item(&AddOrderItemInput {
             order_id: &id,
             item_id: &req.item_id,
+            variation_id: req.variation_id.as_deref(),
+            open_price_minor: req.open_price_minor,
             qty_thousandths: req.qty_thousandths,
             modifiers: &req.modifiers,
             note: &req.note,

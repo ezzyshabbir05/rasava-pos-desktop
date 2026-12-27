@@ -10,6 +10,15 @@ use crate::{json_err, require_bridge_token, AppState, BridgeError};
 #[derive(Debug, Deserialize)]
 pub(crate) struct AvailabilityRequest {
     pub is_available: bool,
+    pub auto_turn_on_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CatalogAvailabilityRequest {
+    pub target_type: Option<String>,
+    pub target_id: String,
+    pub is_available: bool,
+    pub auto_turn_on_at: Option<String>,
 }
 
 pub(crate) async fn local_menu(
@@ -28,21 +37,28 @@ pub(crate) async fn local_floorplan(
     Ok(Json(state.db.load_floorplan_payload()))
 }
 
-/// Offline-safe 86 (Out-of-Stock) toggle: updates local SQLite immediately,
-/// then best-effort pushes upstream to Rasava Cloud with Ed25519 PoP.
-pub(crate) async fn local_set_item_availability(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(item_id): Path<String>,
-    Json(req): Json<AvailabilityRequest>,
+async fn apply_availability(
+    state: &AppState,
+    target_type: &str,
+    target_id: &str,
+    is_available: bool,
+    auto_turn_on_at: Option<&str>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<BridgeError>)> {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let norm_type = match target_type.to_ascii_uppercase().as_str() {
+        "VARIATION" => "VARIATION",
+        "ADDON_ITEM" => "ADDON_ITEM",
+        _ => "ITEM",
+    };
     let found = state
         .db
-        .set_item_availability(&item_id, req.is_available)
+        .set_target_availability(norm_type, target_id, is_available, auto_turn_on_at)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string()))?;
     if !found {
-        return Err(json_err(StatusCode::NOT_FOUND, "ITEM_NOT_FOUND", "Menu item not found locally"));
+        return Err(json_err(
+            StatusCode::NOT_FOUND,
+            "ITEM_NOT_FOUND",
+            "Menu target not found locally",
+        ));
     }
 
     let now = Utc::now().timestamp();
@@ -61,36 +77,92 @@ pub(crate) async fn local_set_item_availability(
             now,
         )
     {
-        match cloud_req
-            .json(&serde_json::json!({
-                "item_id": item_id,
-                "is_available": req.is_available,
-            }))
-            .send()
-            .await
-        {
+        let body = serde_json::json!({
+            "target_type": norm_type,
+            "target_id": target_id,
+            "item_id": if norm_type == "ITEM" { Some(target_id) } else { None },
+            "is_available": is_available,
+            "auto_turn_on_at": if is_available { None } else { auto_turn_on_at },
+        });
+        match cloud_req.json(&body).send().await {
             Ok(r) if r.status().is_success() => {
                 synced_cloud = true;
-                let _ = state.db.clear_pending_availability(&item_id);
+                let _ = state.db.clear_pending_availability(norm_type, target_id);
             }
             Ok(r) => {
                 tracing::warn!("cloud 86 push returned HTTP {} (queued locally)", r.status());
-                let _ = state.db.queue_pending_availability(&item_id, req.is_available, now);
+                let _ = state.db.queue_pending_availability(
+                    norm_type,
+                    target_id,
+                    is_available,
+                    auto_turn_on_at,
+                    now,
+                );
             }
             Err(e) => {
                 tracing::warn!("cloud 86 push failed (queued locally): {e}");
-                let _ = state.db.queue_pending_availability(&item_id, req.is_available, now);
+                let _ = state.db.queue_pending_availability(
+                    norm_type,
+                    target_id,
+                    is_available,
+                    auto_turn_on_at,
+                    now,
+                );
             }
         }
     } else {
-        let _ = state.db.queue_pending_availability(&item_id, req.is_available, now);
+        let _ = state.db.queue_pending_availability(
+            norm_type,
+            target_id,
+            is_available,
+            auto_turn_on_at,
+            now,
+        );
     }
 
     state.emit_local("CONFIG_UPDATED");
     Ok(Json(serde_json::json!({
         "ok": true,
-        "item_id": item_id,
-        "is_available": req.is_available,
+        "target_type": norm_type,
+        "target_id": target_id,
+        "item_id": target_id,
+        "is_available": is_available,
+        "auto_turn_on_at": if is_available { None } else { auto_turn_on_at },
         "synced_cloud": synced_cloud,
     })))
+}
+
+/// Offline-safe 86 (Out-of-Stock) toggle for menu items (legacy route shape).
+pub(crate) async fn local_set_item_availability(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    Json(req): Json<AvailabilityRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<BridgeError>)> {
+    require_bridge_token(&headers, &state.bridge_token)?;
+    apply_availability(
+        &state,
+        "ITEM",
+        &item_id,
+        req.is_available,
+        req.auto_turn_on_at.as_deref(),
+    )
+    .await
+}
+
+/// Offline-safe 86 toggle for items, variations, or add-on items.
+pub(crate) async fn local_set_catalog_availability(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CatalogAvailabilityRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<BridgeError>)> {
+    require_bridge_token(&headers, &state.bridge_token)?;
+    apply_availability(
+        &state,
+        req.target_type.as_deref().unwrap_or("ITEM"),
+        &req.target_id,
+        req.is_available,
+        req.auto_turn_on_at.as_deref(),
+    )
+    .await
 }

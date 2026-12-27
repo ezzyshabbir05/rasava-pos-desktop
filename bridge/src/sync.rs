@@ -129,7 +129,7 @@ pub(crate) async fn flush_pending_availability(state: &AppState) {
     else {
         return;
     };
-    for (item_id, is_available) in pending {
+    for (target_type, target_id, is_available, auto_turn_on_at) in pending {
         let now = Utc::now().timestamp();
         let Some(req) = build_signed_station_request(
             &state.http,
@@ -142,17 +142,20 @@ pub(crate) async fn flush_pending_availability(state: &AppState) {
         };
         match req
             .json(&serde_json::json!({
-                "item_id": item_id,
+                "target_type": target_type,
+                "target_id": target_id,
+                "item_id": if target_type == "ITEM" { Some(target_id.as_str()) } else { None },
                 "is_available": is_available,
+                "auto_turn_on_at": auto_turn_on_at,
             }))
             .send()
             .await
         {
             Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND => {
-                let _ = state.db.clear_pending_availability(&item_id);
+                let _ = state.db.clear_pending_availability(&target_type, &target_id);
             }
             Ok(r) => {
-                tracing::warn!("pending 86 flush returned HTTP {} for {item_id}", r.status());
+                tracing::warn!("pending 86 flush returned HTTP {} for {target_type}:{target_id}", r.status());
                 break;
             }
             Err(e) => {

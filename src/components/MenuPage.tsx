@@ -15,41 +15,15 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { Token } from '@astryxdesign/core/Token';
 import { useToast } from '@astryxdesign/core/Toast';
 import { BookOpenText, Search } from 'lucide-react';
-import { formatINR } from '../lib/pos-types.ts';
+import {
+  getItemPriceLabel,
+  type LocalMenuItem,
+  type LocalMenuPayload,
+} from '../lib/pos-types.ts';
 import { DietaryIcon } from './DietaryIcon.tsx';
 import { TablePagination } from './ui/TablePagination.tsx';
 
-export interface LocalMenuCategory {
-  id: string;
-  name: string;
-  display_order: number;
-}
-
-export interface LocalMenuItem extends Record<string, unknown> {
-  id: string;
-  category_id: string;
-  category_name: string;
-  name: string;
-  short_code: string | null;
-  dietary_type: string;
-  base_price_minor: number;
-  effective_price_minor: number;
-  kitchen_station: string;
-  is_available: boolean;
-  has_override: boolean;
-}
-
-export interface LocalMenuPayload {
-  categories: LocalMenuCategory[];
-  items: LocalMenuItem[];
-  price_overrides: Array<{
-    id: string;
-    item_id: string;
-    section_id: string | null;
-    channel_code: string | null;
-    price_minor: number;
-  }>;
-}
+export type { LocalMenuCategory, LocalMenuItem, LocalMenuPayload } from '../lib/pos-types.ts';
 
 export function MenuPage({
   menu,
@@ -58,7 +32,7 @@ export function MenuPage({
 }: {
   menu: LocalMenuPayload;
   onSyncNow: () => void;
-  onToggleAvailability: (itemId: string, nextAvail: boolean) => Promise<void>;
+  onToggleAvailability: (itemId: string, nextAvail: boolean, autoTurnOnAt?: string | null) => Promise<void>;
 }) {
   const toast = useToast();
   const [selectedCat, setSelectedCat] = useState('all');
@@ -93,7 +67,7 @@ export function MenuPage({
     return (
       <EmptyState
         title="No Menu Items Synced Yet"
-        description="Build your Master Menu on app.rasava.in — dishes, modifiers, and outlet prices sync here automatically."
+        description="Build this outlet's menu on app.rasava.in — dishes, variations, add-ons, and area prices sync here automatically."
         icon={<Icon icon={BookOpenText} size="lg" />}
         actions={<Button label="Sync Now" variant="secondary" clickAction={onSyncNow} />}
       />
@@ -106,6 +80,7 @@ export function MenuPage({
       header: 'Dish',
       width: proportional(1.5, { minWidth: 240 }),
       renderCell: (i) => {
+        const varCount = menu.item_variations.filter((v) => v.item_id === i.id && v.is_active).length;
         const overrideCount = menu.price_overrides.filter((p) => p.item_id === i.id).length;
         return (
           <HStack gap={2} vAlign="start">
@@ -117,10 +92,12 @@ export function MenuPage({
                   {i.short_code && (
                     <Text type="supporting" color="secondary" size="xsm">#{i.short_code}</Text>
                   )}
-                  {overrideCount > 0 && <Token label={`${overrideCount} area/ch`} color="blue" size="sm" />}
+                  {i.item_type === 'COMBO' && <Token label="Combo" color="purple" size="sm" />}
+                  {varCount > 0 && <Token label={`${varCount} var`} color="gray" size="sm" />}
+                  {overrideCount > 0 && <Token label={`${overrideCount} price`} color="blue" size="sm" />}
                 </HStack>
                 <Text type="supporting" color="secondary" size="xsm">
-                  {i.kitchen_station}
+                  {i.kitchen_station} · {i.order_types.map((t) => t.replace('_', ' ')).join(', ')}
                 </Text>
               </VStack>
             </StackItem>
@@ -135,12 +112,12 @@ export function MenuPage({
       renderCell: (i) => <Text color="secondary" size="sm" maxLines={1}>{i.category_name}</Text>,
     },
     {
-      key: 'effective_price_minor',
+      key: 'base_price_minor',
       header: 'Price',
-      width: pixel(130),
+      width: pixel(160),
       renderCell: (i) => (
         <Text weight="semibold" size="sm" hasTabularNumbers>
-          {formatINR(i.effective_price_minor)}
+          {getItemPriceLabel(menu, i, null, 'DINE_IN')}
         </Text>
       ),
     },
@@ -156,7 +133,7 @@ export function MenuPage({
           onChange={async (checked) => {
             setTogglingId(i.id);
             try {
-              await onToggleAvailability(i.id, checked);
+              await onToggleAvailability(i.id, checked, null);
             } catch (e) {
               toast({ type: 'error', body: e instanceof Error ? e.message : 'Update failed' });
             } finally {
@@ -173,7 +150,7 @@ export function MenuPage({
       <Banner
         status="info"
         title="Managed on app.rasava.in"
-        description="Edit dishes, prices, and modifiers in the Cloud Owner Dashboard. You can toggle 86 (Out of Stock) anytime right here, even offline."
+        description="Edit dishes, variations, add-on groups, and prices in the Cloud Owner Dashboard. You can toggle 86 (Out of Stock) anytime right here, even offline."
       />
 
       <Grid columns={{ minWidth: 200, max: 3, repeat: 'fit' }} gap={3}>

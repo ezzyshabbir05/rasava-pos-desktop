@@ -13,7 +13,7 @@ import { Token } from '@astryxdesign/core/Token';
 import { RefreshCw } from 'lucide-react';
 import { LoginBackground } from './components/LoginBackground.tsx';
 import { LogoLoading } from './components/LogoLoading.tsx';
-import { MenuPage, type LocalMenuPayload } from './components/MenuPage.tsx';
+import { MenuPage } from './components/MenuPage.tsx';
 import { PairingGate } from './components/PairingGate.tsx';
 import {
   isValidSecondarySession,
@@ -41,9 +41,15 @@ import type {
   PairingSessionInfo,
   SyncLogRow,
 } from './lib/bridge-types.ts';
+import {
+  EMPTY_LOCAL_MENU,
+  type CustomerDto,
+  type LocalMenuPayload,
+  type OrderDetail,
+  type PosOverviewState,
+} from './lib/pos-types.ts';
 import { formatUnixIST } from './lib/format.ts';
 import type { StaffSession, WorkspaceRouteId } from './lib/permissions.ts';
-import type { CustomerDto, OrderDetail, PosOverviewState } from './lib/pos-types.ts';
 import type { BridgeLifecycleState, DesktopSettings } from './vite-env.d.ts';
 
 const ROUTE_TITLES: Record<WorkspaceRouteId, string> = {
@@ -73,7 +79,7 @@ export default function App() {
   const [booting, setBooting] = useState(true);
   const [status, setStatus] = useState<LocalStatus | null>(null);
   const [config, setConfig] = useState<LocalConfig | null>(null);
-  const [menu, setMenu] = useState<LocalMenuPayload>({ categories: [], items: [], price_overrides: [] });
+  const [menu, setMenu] = useState<LocalMenuPayload>(EMPTY_LOCAL_MENU);
   const [floorplan, setFloorplan] = useState<LocalFloorplanPayload>({ sections: [], tables: [] });
   const [posState, setPosState] = useState<PosOverviewState>(EMPTY_POS_STATE);
   const [customers, setCustomers] = useState<CustomerDto[]>([]);
@@ -375,7 +381,7 @@ export default function App() {
       }
       setStatus(res.data);
       setConfig(null);
-      setMenu({ categories: [], items: [], price_overrides: [] });
+      setMenu(EMPTY_LOCAL_MENU);
       setFloorplan({ sections: [], tables: [] });
       setPosState(EMPTY_POS_STATE);
       setCustomers([]);
@@ -780,10 +786,10 @@ export default function App() {
               <MenuPage
                 menu={menu}
                 onSyncNow={() => void handleSyncNow(false)}
-                onToggleAvailability={async (itemId, nextAvail) => {
+                onToggleAvailability={async (itemId, nextAvail, autoTurnOnAt) => {
                   const res = await electron.bridge<{ synced_cloud: boolean }>(
                     `/local/menu/${itemId}/availability`,
-                    { method: 'POST', body: { is_available: nextAvail } },
+                    { method: 'POST', body: { is_available: nextAvail, auto_turn_on_at: autoTurnOnAt ?? null } },
                   );
                   if (!res.ok) throw new Error(res.error?.message || 'Failed to update stock');
                   await loadAll();

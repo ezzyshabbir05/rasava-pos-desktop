@@ -654,7 +654,7 @@ mod tests {
         // Make a ₹200 cash sale
         db.save_catalog_bundle(&json!({
             "categories": [{ "id": "c1", "name": "Tea", "display_order": 1, "is_active": true, "version": 1 }],
-            "items": [{ "id": "i1", "category_id": "c1", "category_name": "Tea", "name": "Chai", "dietary_type": "VEG", "base_price_minor": 20_000, "effective_price_minor": 20_000, "kitchen_station": "BAR", "is_available": true, "is_active": true, "version": 1 }],
+            "items": [{ "id": "i1", "category_id": "c1", "category_name": "Tea", "name": "Chai", "dietary_type": "VEG", "base_price_minor": 20_000, "kitchen_station": "BAR", "is_available": true, "is_active": true, "version": 1 }],
             "price_overrides": []
         })).unwrap();
         let ord = db.create_or_get_order(&CreateOrderInput {
@@ -662,7 +662,7 @@ mod tests {
             delivery_address: "", hold: false, actor_name: "Manager", now_ts: now + 20,
         }).unwrap();
         let oid = ord["id"].as_str().unwrap();
-        db.add_order_item(&AddOrderItemInput { order_id: oid, item_id: "i1", qty_thousandths: 1000, modifiers: &json!([]), note: "", now_ts: now + 20 }).unwrap();
+        db.add_order_item(&AddOrderItemInput { order_id: oid, item_id: "i1", variation_id: None, open_price_minor: None, qty_thousandths: 1000, modifiers: &json!([]), note: "", now_ts: now + 20 }).unwrap();
         db.fire_kot(oid, "Manager", now + 20).unwrap();
         let bill = db.generate_bill(oid, None, None, "Manager", now + 20).unwrap();
         let inv_id = bill["invoice_id"].as_str().unwrap();

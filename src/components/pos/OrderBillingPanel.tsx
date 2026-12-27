@@ -278,7 +278,10 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
   const renderStagedList = () => (
     <List density="compact" edge="padded" hasDividers>
       {stagedItems.map((it) => {
-        const modText = it.modifiers_json.map((m) => m.name).join(', ');
+        const modText = it.modifiers_json
+          .map((m) => ((m.qty ?? 1) > 1 ? `${m.qty}× ${m.name}` : m.name))
+          .join(', ');
+        const displayName = it.variation_name ? `${it.item_name} (${it.variation_name})` : it.item_name;
         const lineMinor = Math.round((it.unit_price_minor * it.qty_thousandths) / 1000);
         return (
           <ListItem
@@ -290,7 +293,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                 <StackItem size="fill">
                   <VStack gap={0} width="100%">
                     <Text type="body" weight="medium" size="sm" maxLines={2}>
-                      {it.item_name}
+                      {displayName}
                     </Text>
                     {modText && (
                       <Text type="supporting" color="secondary" size="xsm" wordBreak="break-word">
@@ -699,7 +702,9 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                     {!isCollapsed && (
                       <List density="compact" edge="padded" hasDividers>
                         {group.items.map(({ line, qtyTh }) => {
-                          const modText = line.modifiers_json.map((m) => m.name).join(', ');
+                          const modText = line.modifiers_json
+                            .map((m) => ((m.qty ?? 1) > 1 ? `${m.qty}× ${m.name}` : m.name))
+                            .join(', ');
                           const netMinor = line.is_complimentary
                             ? 0
                             : Math.round((line.unit_price_minor * qtyTh) / 1000);

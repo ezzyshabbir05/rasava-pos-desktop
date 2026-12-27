@@ -9,8 +9,36 @@ use super::{
 };
 use crate::db::{enqueue_outbox_tx, new_uuid, LocalDb};
 
-type UnbilledLineRow = (String, String, i64, i64, i64, Option<String>, bool, String);
-type ChosenBillLine = (String, String, i64, i64, Option<String>, bool, String);
+struct UnbilledLineRow {
+    id: String,
+    item_name: String,
+    variation_name: Option<String>,
+    unit_price_minor: i64,
+    packing_charge_minor: i64,
+    container_charge_mode: String,
+    qty_thousandths: i64,
+    invoiced_qty_th: i64,
+    tax_group_id: Option<String>,
+    tax_inclusive_override: Option<bool>,
+    is_discountable: bool,
+    is_complimentary: bool,
+    modifiers_json: String,
+}
+
+struct ChosenBillLine {
+    id: String,
+    item_name: String,
+    variation_name: Option<String>,
+    unit_price_minor: i64,
+    packing_charge_minor: i64,
+    container_charge_mode: String,
+    qty_thousandths: i64,
+    tax_group_id: Option<String>,
+    tax_inclusive_override: Option<bool>,
+    is_discountable: bool,
+    is_complimentary: bool,
+    modifiers_json: String,
+}
 
 impl LocalDb {
     pub fn generate_bill(
@@ -24,9 +52,9 @@ impl LocalDb {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
 
-        let (discount_total, customer_id, table_id): (i64, Option<String>, Option<String>) = tx
-            .query_row("SELECT discount_minor, customer_id, table_id FROM orders WHERE id = ?1", params![order_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        let (discount_total, customer_id, table_id, channel_code): (i64, Option<String>, Option<String>, String) = tx
+            .query_row("SELECT discount_minor, customer_id, table_id, channel_code FROM orders WHERE id = ?1", params![order_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .map_err(|_| anyhow!("Order not found"))?;
 
@@ -47,11 +75,26 @@ impl LocalDb {
         };
 
         let mut stmt = tx.prepare(
-            "SELECT id, item_name, unit_price_minor, qty_thousandths, invoiced_qty_th, tax_group_id, is_complimentary, modifiers_json FROM order_items WHERE order_id = ?1 AND kot_status != 'VOID' AND qty_thousandths > invoiced_qty_th ORDER BY created_at ASC",
+            "SELECT id, item_name, variation_name, unit_price_minor, packing_charge_minor, container_charge_mode, qty_thousandths, invoiced_qty_th, tax_group_id, tax_inclusive_override, is_discountable, is_complimentary, modifiers_json FROM order_items WHERE order_id = ?1 AND kot_status != 'VOID' AND qty_thousandths > invoiced_qty_th ORDER BY created_at ASC",
         )?;
         let unbilled: Vec<UnbilledLineRow> = stmt
             .query_map(params![order_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get::<_, i64>(6)? != 0, r.get(7)?))
+                let tax_inc: Option<i64> = r.get(9)?;
+                Ok(UnbilledLineRow {
+                    id: r.get(0)?,
+                    item_name: r.get(1)?,
+                    variation_name: r.get(2)?,
+                    unit_price_minor: r.get(3)?,
+                    packing_charge_minor: r.get(4)?,
+                    container_charge_mode: r.get(5)?,
+                    qty_thousandths: r.get(6)?,
+                    invoiced_qty_th: r.get(7)?,
+                    tax_group_id: r.get(8)?,
+                    tax_inclusive_override: tax_inc.map(|v| v != 0),
+                    is_discountable: r.get::<_, i64>(10)? != 0,
+                    is_complimentary: r.get::<_, i64>(11)? != 0,
+                    modifiers_json: r.get(12)?,
+                })
             })?
             .filter_map(|r| r.ok())
             .collect();
@@ -64,16 +107,42 @@ impl LocalDb {
         let mut chosen: Vec<ChosenBillLine> = Vec::new();
         if let Some(specs) = split_items {
             for (oid, req_qty) in specs {
-                if let Some(row) = unbilled.iter().find(|r| &r.0 == oid) {
-                    let take = (*req_qty).clamp(0, row.3 - row.4);
+                if let Some(row) = unbilled.iter().find(|r| &r.id == oid) {
+                    let take = (*req_qty).clamp(0, row.qty_thousandths - row.invoiced_qty_th);
                     if take > 0 {
-                        chosen.push((row.0.clone(), row.1.clone(), row.2, take, row.5.clone(), row.6, row.7.clone()));
+                        chosen.push(ChosenBillLine {
+                            id: row.id.clone(),
+                            item_name: row.item_name.clone(),
+                            variation_name: row.variation_name.clone(),
+                            unit_price_minor: row.unit_price_minor,
+                            packing_charge_minor: row.packing_charge_minor,
+                            container_charge_mode: row.container_charge_mode.clone(),
+                            qty_thousandths: take,
+                            tax_group_id: row.tax_group_id.clone(),
+                            tax_inclusive_override: row.tax_inclusive_override,
+                            is_discountable: row.is_discountable,
+                            is_complimentary: row.is_complimentary,
+                            modifiers_json: row.modifiers_json.clone(),
+                        });
                     }
                 }
             }
         } else {
             for row in &unbilled {
-                chosen.push((row.0.clone(), row.1.clone(), row.2, row.3 - row.4, row.5.clone(), row.6, row.7.clone()));
+                chosen.push(ChosenBillLine {
+                    id: row.id.clone(),
+                    item_name: row.item_name.clone(),
+                    variation_name: row.variation_name.clone(),
+                    unit_price_minor: row.unit_price_minor,
+                    packing_charge_minor: row.packing_charge_minor,
+                    container_charge_mode: row.container_charge_mode.clone(),
+                    qty_thousandths: row.qty_thousandths - row.invoiced_qty_th,
+                    tax_group_id: row.tax_group_id.clone(),
+                    tax_inclusive_override: row.tax_inclusive_override,
+                    is_discountable: row.is_discountable,
+                    is_complimentary: row.is_complimentary,
+                    modifiers_json: row.modifiers_json.clone(),
+                });
             }
         }
         if chosen.is_empty() {
@@ -81,29 +150,53 @@ impl LocalDb {
         }
 
         let mut subtotal = 0i64;
+        let mut discountable_subtotal = 0i64;
+        let mut packing_total = 0i64;
         let mut lines = Vec::new();
         let mut tax_buckets: std::collections::BTreeMap<(String, String, i64), i64> = std::collections::BTreeMap::new();
+        let mut raw_tax_excl_total = 0i64;
         let mut raw_tax_total = 0i64;
+        let charge_packing = !channel_code.eq_ignore_ascii_case("DINE_IN");
 
-        for (oid, name, unit_price, qty_th, tg_id, is_comp, mods_raw) in &chosen {
-            let line_amt = calc_line_minor(*unit_price, *qty_th, *is_comp);
+        for line in &chosen {
+            let line_amt = calc_line_minor(line.unit_price_minor, line.qty_thousandths, line.is_complimentary);
             subtotal += line_amt;
-            let (bps, comps) = total_tax_bps(&tax_groups, tg_id.as_deref());
+            if line.is_discountable && !line.is_complimentary {
+                discountable_subtotal += line_amt;
+            }
+            if charge_packing && !line.is_complimentary && line.packing_charge_minor > 0 {
+                packing_total += if line.container_charge_mode.eq_ignore_ascii_case("FLAT") {
+                    line.packing_charge_minor
+                } else {
+                    calc_line_minor(line.packing_charge_minor, line.qty_thousandths, false)
+                };
+            }
+            let (bps, comps) = total_tax_bps(&tax_groups, line.tax_group_id.as_deref());
+            let display_name = match &line.variation_name {
+                Some(v) if !v.is_empty() => format!("{} ({v})", line.item_name),
+                _ => line.item_name.clone(),
+            };
+            let line_inclusive = line
+                .tax_inclusive_override
+                .unwrap_or_else(|| pricing_mode == "INCLUSIVE");
             lines.push(json!({
-                "order_item_id": oid,
-                "item_name": name,
-                "unit_price_minor": unit_price,
-                "qty_thousandths": qty_th,
+                "order_item_id": line.id,
+                "item_name": display_name,
+                "variation_name": line.variation_name,
+                "unit_price_minor": line.unit_price_minor,
+                "qty_thousandths": line.qty_thousandths,
                 "amount_minor": line_amt,
-                "is_complimentary": is_comp,
+                "is_complimentary": line.is_complimentary,
                 "tax_rate_bps": bps,
-                "modifiers_json": serde_json::from_str::<Value>(mods_raw).unwrap_or_else(|_| json!([])),
+                "modifiers_json": serde_json::from_str::<Value>(&line.modifiers_json).unwrap_or_else(|_| json!([])),
             }));
-            if is_gst && !*is_comp && bps > 0 && line_amt > 0 {
-                let line_tax = if pricing_mode == "INCLUSIVE" {
+            if is_gst && !line.is_complimentary && bps > 0 && line_amt > 0 {
+                let line_tax = if line_inclusive {
                     line_amt - ((line_amt * 10_000) / (10_000 + bps))
                 } else {
-                    (line_amt * bps + 5_000) / 10_000
+                    let t = (line_amt * bps + 5_000) / 10_000;
+                    raw_tax_excl_total += t;
+                    t
                 };
                 raw_tax_total += line_tax;
                 for (code, cname, cbps) in comps {
@@ -113,19 +206,25 @@ impl LocalDb {
             }
         }
 
-        let applied_discount = if split_items.is_some() { 0 } else { discount_total.min(subtotal) };
+        let applied_discount = if split_items.is_some() {
+            0
+        } else {
+            discount_total.min(discountable_subtotal)
+        };
         let after_disc = (subtotal - applied_discount).max(0);
-        let charges_minor = if sc_bps > 0 { (after_disc * sc_bps + 5_000) / 10_000 } else { 0 };
+        let service_charge_minor = if sc_bps > 0 { (after_disc * sc_bps + 5_000) / 10_000 } else { 0 };
+        let charges_minor = service_charge_minor + packing_total;
+        let scaled_excl_tax = if is_gst && subtotal > 0 && applied_discount > 0 {
+            (raw_tax_excl_total * after_disc + subtotal / 2) / subtotal
+        } else {
+            raw_tax_excl_total
+        };
         let tax_minor = if is_gst && pricing_mode != "INCLUSIVE" && subtotal > 0 && applied_discount > 0 {
             (raw_tax_total * after_disc + subtotal / 2) / subtotal
         } else {
             raw_tax_total
         };
-        let pre_round = if pricing_mode == "INCLUSIVE" {
-            after_disc + charges_minor
-        } else {
-            after_disc + charges_minor + tax_minor
-        };
+        let pre_round = after_disc + charges_minor + scaled_excl_tax;
         let grand_total = if round_mode == "NEAREST_1" {
             ((pre_round + 50) / 100) * 100
         } else {
@@ -153,10 +252,10 @@ impl LocalDb {
             ],
         )?;
 
-        for (oid, _, _, qty_th, _, _, _) in &chosen {
+        for line in &chosen {
             tx.execute(
                 "UPDATE order_items SET invoiced_qty_th = invoiced_qty_th + ?2, updated_at = ?3 WHERE id = ?1",
-                params![oid, qty_th, now_ts],
+                params![line.id, line.qty_thousandths, now_ts],
             )?;
         }
         let still_unbilled: i64 = tx.query_row(

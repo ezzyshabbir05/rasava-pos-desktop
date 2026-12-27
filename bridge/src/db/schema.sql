@@ -110,15 +110,58 @@ CREATE TABLE IF NOT EXISTS staff_sessions (
   expires_at INTEGER NOT NULL
 );
 
--- Milestone 2B Mirror Tables (Master Menu, Price Overrides & Floorplan)
+-- Milestone 2B Mirror Tables (Outlet-Owned Petpooja 2-Tier Menu & Floorplan)
 CREATE TABLE IF NOT EXISTS menu_categories (
   id            TEXT PRIMARY KEY,
   parent_id     TEXT,
   name          TEXT NOT NULL,
   description   TEXT NOT NULL DEFAULT '',
+  image_url     TEXT,
+  schedule_json TEXT,
   display_order INTEGER NOT NULL DEFAULT 1,
   is_active     INTEGER NOT NULL DEFAULT 1,
   version       INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS variation_groups (
+  id            TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  display_order INTEGER NOT NULL DEFAULT 1,
+  is_active     INTEGER NOT NULL DEFAULT 1,
+  version       INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS variation_group_options (
+  id            TEXT PRIMARY KEY,
+  group_id      TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  display_order INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS addon_groups (
+  id                        TEXT PRIMARY KEY,
+  name                      TEXT NOT NULL,
+  min_select                INTEGER NOT NULL DEFAULT 0,
+  max_select                INTEGER NOT NULL DEFAULT 0,
+  allow_multiple_per_option INTEGER NOT NULL DEFAULT 0,
+  max_qty_per_option        INTEGER NOT NULL DEFAULT 1,
+  display_order             INTEGER NOT NULL DEFAULT 1,
+  is_active                 INTEGER NOT NULL DEFAULT 1,
+  version                   INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS addon_items (
+  id              TEXT PRIMARY KEY,
+  group_id        TEXT NOT NULL,
+  name            TEXT NOT NULL,
+  dietary_type    TEXT NOT NULL DEFAULT 'VEG',
+  price_minor     INTEGER NOT NULL DEFAULT 0,
+  is_default      INTEGER NOT NULL DEFAULT 0,
+  is_available    INTEGER NOT NULL DEFAULT 1,
+  auto_turn_on_at TEXT,
+  is_active       INTEGER NOT NULL DEFAULT 1,
+  display_order   INTEGER NOT NULL DEFAULT 1,
+  version         INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS menu_items (
@@ -128,31 +171,101 @@ CREATE TABLE IF NOT EXISTS menu_items (
   name                   TEXT NOT NULL,
   short_code             TEXT,
   description            TEXT NOT NULL DEFAULT '',
+  image_url              TEXT,
+  item_type              TEXT NOT NULL DEFAULT 'SINGLE',
+  item_kind              TEXT NOT NULL DEFAULT 'PREPARED',
   dietary_type           TEXT NOT NULL DEFAULT 'VEG',
-  base_price_minor       INTEGER NOT NULL,
-  effective_price_minor  INTEGER NOT NULL,
+  tags_json              TEXT NOT NULL DEFAULT '[]',
+  order_types_json       TEXT NOT NULL DEFAULT '["DINE_IN","TAKEAWAY","DELIVERY"]',
+  prep_time_min          INTEGER,
+  allow_decimals         INTEGER NOT NULL DEFAULT 0,
+  unit_label             TEXT NOT NULL DEFAULT 'pcs',
+  base_price_minor       INTEGER NOT NULL DEFAULT 0,
   container_charge_minor INTEGER NOT NULL DEFAULT 0,
+  container_charge_mode  TEXT NOT NULL DEFAULT 'PER_ITEM',
   tax_group_id           TEXT,
+  tax_inclusive_override INTEGER,
   hsn_sac_code           TEXT,
   kitchen_station        TEXT NOT NULL DEFAULT 'KITCHEN',
-  modifiers_json         TEXT NOT NULL DEFAULT '[]',
   schedule_json          TEXT,
+  external_code          TEXT,
+  has_variations         INTEGER NOT NULL DEFAULT 0,
+  is_favorite            INTEGER NOT NULL DEFAULT 0,
+  is_discountable        INTEGER NOT NULL DEFAULT 1,
+  is_open_price          INTEGER NOT NULL DEFAULT 0,
   is_available           INTEGER NOT NULL DEFAULT 1,
+  auto_turn_on_at        TEXT,
+  display_order          INTEGER NOT NULL DEFAULT 1,
   is_active              INTEGER NOT NULL DEFAULT 1,
-  has_override           INTEGER NOT NULL DEFAULT 0,
   version                INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS item_variations (
+  id                     TEXT PRIMARY KEY,
+  item_id                TEXT NOT NULL,
+  variation_group_id     TEXT,
+  name                   TEXT NOT NULL,
+  short_code             TEXT,
+  sku                    TEXT,
+  price_minor            INTEGER NOT NULL DEFAULT 0,
+  container_charge_minor INTEGER NOT NULL DEFAULT 0,
+  tax_group_id           TEXT,
+  kitchen_station        TEXT,
+  is_default             INTEGER NOT NULL DEFAULT 0,
+  is_available           INTEGER NOT NULL DEFAULT 1,
+  auto_turn_on_at        TEXT,
+  is_active              INTEGER NOT NULL DEFAULT 1,
+  display_order          INTEGER NOT NULL DEFAULT 1,
+  version                INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS item_addon_groups (
+  item_id        TEXT NOT NULL,
+  addon_group_id TEXT NOT NULL,
+  display_order  INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (item_id, addon_group_id)
+);
+
+CREATE TABLE IF NOT EXISTS item_variation_addon_groups (
+  variation_id   TEXT NOT NULL,
+  addon_group_id TEXT NOT NULL,
+  display_order  INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (variation_id, addon_group_id)
+);
+
+CREATE TABLE IF NOT EXISTS combo_groups (
+  id            TEXT PRIMARY KEY,
+  combo_item_id TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  min_select    INTEGER NOT NULL DEFAULT 1,
+  max_select    INTEGER NOT NULL DEFAULT 1,
+  display_order INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS combo_group_items (
+  id                TEXT PRIMARY KEY,
+  combo_group_id    TEXT NOT NULL,
+  item_id           TEXT NOT NULL,
+  variation_id      TEXT,
+  price_delta_minor INTEGER NOT NULL DEFAULT 0,
+  is_default        INTEGER NOT NULL DEFAULT 0,
+  display_order     INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE TABLE IF NOT EXISTS pending_86_queue (
-  item_id      TEXT PRIMARY KEY,
-  is_available INTEGER NOT NULL,
-  updated_at   INTEGER NOT NULL
+  target_type     TEXT NOT NULL,
+  target_id       TEXT NOT NULL,
+  is_available    INTEGER NOT NULL,
+  auto_turn_on_at TEXT,
+  updated_at      INTEGER NOT NULL,
+  PRIMARY KEY (target_type, target_id)
 );
 
 CREATE TABLE IF NOT EXISTS item_price_overrides (
   id           TEXT PRIMARY KEY,
   outlet_id    TEXT NOT NULL,
   item_id      TEXT NOT NULL,
+  variation_id TEXT,
   section_id   TEXT,
   channel_code TEXT,
   price_minor  INTEGER NOT NULL
@@ -258,26 +371,32 @@ CREATE TABLE IF NOT EXISTS orders (
 );
 
 CREATE TABLE IF NOT EXISTS order_items (
-  id               TEXT PRIMARY KEY,
-  order_id         TEXT NOT NULL,
-  item_id          TEXT,
-  item_name        TEXT NOT NULL,
-  category_name    TEXT NOT NULL DEFAULT '',
-  dietary_type     TEXT NOT NULL DEFAULT 'VEG',
-  kitchen_station  TEXT NOT NULL DEFAULT 'KITCHEN',
-  unit_price_minor INTEGER NOT NULL,
-  qty_thousandths  INTEGER NOT NULL,
-  invoiced_qty_th  INTEGER NOT NULL DEFAULT 0,
-  tax_group_id     TEXT,
-  tax_rate_bps     INTEGER NOT NULL DEFAULT 0,
-  modifiers_json   TEXT NOT NULL DEFAULT '[]',
-  note             TEXT NOT NULL DEFAULT '',
-  is_complimentary INTEGER NOT NULL DEFAULT 0,
-  kot_status       TEXT NOT NULL DEFAULT 'STAGED',
-  void_reason      TEXT,
-  approved_by_name TEXT,
-  created_at       INTEGER NOT NULL,
-  updated_at       INTEGER NOT NULL
+  id                     TEXT PRIMARY KEY,
+  order_id               TEXT NOT NULL,
+  item_id                TEXT,
+  variation_id           TEXT,
+  variation_name         TEXT,
+  item_name              TEXT NOT NULL,
+  category_name          TEXT NOT NULL DEFAULT '',
+  dietary_type           TEXT NOT NULL DEFAULT 'VEG',
+  kitchen_station        TEXT NOT NULL DEFAULT 'KITCHEN',
+  unit_price_minor       INTEGER NOT NULL,
+  packing_charge_minor   INTEGER NOT NULL DEFAULT 0,
+  container_charge_mode  TEXT NOT NULL DEFAULT 'PER_ITEM',
+  qty_thousandths        INTEGER NOT NULL,
+  invoiced_qty_th        INTEGER NOT NULL DEFAULT 0,
+  tax_group_id           TEXT,
+  tax_rate_bps           INTEGER NOT NULL DEFAULT 0,
+  tax_inclusive_override INTEGER,
+  is_discountable        INTEGER NOT NULL DEFAULT 1,
+  modifiers_json         TEXT NOT NULL DEFAULT '[]',
+  note                   TEXT NOT NULL DEFAULT '',
+  is_complimentary       INTEGER NOT NULL DEFAULT 0,
+  kot_status             TEXT NOT NULL DEFAULT 'STAGED',
+  void_reason            TEXT,
+  approved_by_name       TEXT,
+  created_at             INTEGER NOT NULL,
+  updated_at             INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS kots (

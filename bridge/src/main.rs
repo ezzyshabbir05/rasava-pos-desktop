@@ -814,6 +814,7 @@ async fn main() -> Result<()> {
         .route("/local/config", get(local_config))
         .route("/local/menu", get(catalog::local_menu))
         .route("/local/menu/{id}/availability", post(catalog::local_set_item_availability))
+        .route("/local/catalog/availability", post(catalog::local_set_catalog_availability))
         .route("/local/floorplan", get(catalog::local_floorplan))
         .route("/local/pos/state", get(pos::local_pos_state))
         .route("/local/orders", post(pos::local_create_order))

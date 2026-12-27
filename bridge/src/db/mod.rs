@@ -195,7 +195,16 @@ impl LocalDb {
             "staff_profiles",
             "staff_sessions",
             "menu_categories",
+            "variation_groups",
+            "variation_group_options",
+            "addon_groups",
+            "addon_items",
             "menu_items",
+            "item_variations",
+            "item_addon_groups",
+            "item_variation_addon_groups",
+            "combo_groups",
+            "combo_group_items",
             "pending_86_queue",
             "item_price_overrides",
             "floor_sections",
@@ -269,13 +278,20 @@ mod tests {
 
         db.save_catalog_bundle(&serde_json::json!({
             "categories": [{ "id": "c1", "name": "Starters", "display_order": 1, "is_active": true, "version": 1 }],
+            "addon_groups": [{ "id": "ag1", "name": "Toppings", "min_select": 0, "max_select": 2, "allow_multiple_per_option": true, "max_qty_per_option": 3, "display_order": 1, "is_active": true, "version": 1 }],
+            "addon_items": [{ "id": "ai1", "group_id": "ag1", "name": "Extra Cheese", "dietary_type": "VEG", "price_minor": 4000, "is_default": false, "is_available": true, "is_active": true, "display_order": 1, "version": 1 }],
             "items": [{
                 "id": "i1", "category_id": "c1", "category_name": "Starters", "name": "Paneer Tikka",
                 "short_code": "101", "dietary_type": "VEG", "base_price_minor": 29900,
-                "effective_price_minor": 32900, "kitchen_station": "TANDOOR", "is_available": true,
-                "is_active": true, "has_override": true, "version": 2
+                "kitchen_station": "TANDOOR", "has_variations": true, "is_available": true,
+                "is_active": true, "version": 2
             }],
-            "price_overrides": [{ "id": "p1", "outlet_id": "o1", "item_id": "i1", "section_id": "s1", "price_minor": 34900 }]
+            "item_variations": [{
+                "id": "v1", "item_id": "i1", "name": "Full", "price_minor": 32900,
+                "is_default": true, "is_available": true, "is_active": true, "display_order": 1, "version": 1
+            }],
+            "item_variation_addon_groups": [{ "variation_id": "v1", "addon_group_id": "ag1", "display_order": 1 }],
+            "price_overrides": [{ "id": "p1", "outlet_id": "o1", "item_id": "i1", "variation_id": "v1", "section_id": "s1", "price_minor": 34900 }]
         }))
         .unwrap();
 
@@ -286,8 +302,11 @@ mod tests {
         .unwrap();
 
         assert!(db.set_item_availability("i1", false).unwrap());
+        assert!(db.set_target_availability("ADDON_ITEM", "ai1", false, None).unwrap());
         let menu = db.load_menu_payload();
         assert_eq!(menu["items"][0]["is_available"], false);
+        assert_eq!(menu["addon_items"][0]["is_available"], false);
+        assert_eq!(menu["item_variations"].as_array().unwrap().len(), 1);
         assert_eq!(menu["price_overrides"].as_array().unwrap().len(), 1);
         assert_eq!(db.load_floorplan_payload()["tables"][0]["table_code"], "T1");
 
@@ -307,7 +326,7 @@ mod tests {
             "categories": [{ "id": "c1", "name": "Starters", "display_order": 1, "is_active": true, "version": 1 }],
             "items": [{
                 "id": "i1", "category_id": "c1", "category_name": "Starters", "name": "Dal Makhani",
-                "dietary_type": "VEG", "base_price_minor": 24900, "effective_price_minor": 24900,
+                "dietary_type": "VEG", "base_price_minor": 24900,
                 "kitchen_station": "KITCHEN", "is_available": true, "is_active": true, "version": 1
             }],
             "price_overrides": []
@@ -315,13 +334,16 @@ mod tests {
 
         db.save_catalog_bundle(&bundle).unwrap();
         assert!(db.set_item_availability("i1", false).unwrap());
-        db.queue_pending_availability("i1", false, 1_800_000_000).unwrap();
+        db.queue_pending_availability("ITEM", "i1", false, None, 1_800_000_000).unwrap();
 
         db.save_catalog_bundle(&bundle).unwrap();
         assert_eq!(db.load_menu_payload()["items"][0]["is_available"], false);
-        assert_eq!(db.list_pending_availability(), vec![("i1".to_string(), false)]);
+        assert_eq!(
+            db.list_pending_availability(),
+            vec![("ITEM".to_string(), "i1".to_string(), false, None)]
+        );
 
-        db.clear_pending_availability("i1").unwrap();
+        db.clear_pending_availability("ITEM", "i1").unwrap();
         assert!(db.list_pending_availability().is_empty());
         db.save_catalog_bundle(&bundle).unwrap();
         assert_eq!(db.load_menu_payload()["items"][0]["is_available"], true);
