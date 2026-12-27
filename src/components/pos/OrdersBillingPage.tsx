@@ -40,7 +40,7 @@ import {
 import { FormDialog } from '../ui/FormDialog.tsx';
 import { SidePane } from '../ui/SidePane.tsx';
 import { TablePagination } from '../ui/TablePagination.tsx';
-import { ManagerPinDialog } from './ManagerPinDialog.tsx';
+import { ManagerApprovalDialog } from './ManagerApprovalDialog.tsx';
 import { ReceiptPreviewDialog } from './ReceiptPreviewDialog.tsx';
 import { SettlePaymentDialog } from './SettlePaymentDialog.tsx';
 
@@ -640,7 +640,7 @@ export function OrdersBillingPage({
         />
       </FormDialog>
 
-      <ManagerPinDialog
+      <ManagerApprovalDialog
         isOpen={Boolean(pinAction)}
         title={pinAction?.title}
         onClose={() => setPinAction(null)}

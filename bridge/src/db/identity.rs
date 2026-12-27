@@ -86,7 +86,8 @@ impl LocalDb {
             ON CONFLICT(id) DO UPDATE SET
               device_id = excluded.device_id, tenant_id = excluded.tenant_id, outlet_id = excluded.outlet_id,
               device_code = excluded.device_code, device_name = excluded.device_name, device_role = excluded.device_role,
-              device_status = excluded.device_status, device_privkey_b64 = excluded.device_privkey_b64,
+              device_status = excluded.device_status,
+              device_privkey_b64 = excluded.device_privkey_b64,
               device_pubkey_b64 = excluded.device_pubkey_b64, device_token = excluded.device_token,
               server_kid = excluded.server_kid, server_pubkey_b64 = excluded.server_pubkey_b64,
               paired_at = excluded.paired_at

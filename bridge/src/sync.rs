@@ -5,14 +5,33 @@ use serde::Deserialize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::db::{LocalLicense, LocalOutlet};
+use crate::db::{LocalIdentity, LocalLicense, LocalOutlet};
 use crate::lease::{
-    default_trusted_keys, sign_device_pop, verify_license_lease, DeviceRole, DEFAULT_API_BASE_URL,
+    default_trusted_keys, sign_device_pop, verify_license_lease, DEFAULT_API_BASE_URL,
 };
 use crate::{
     json_err, AppState, BridgeError, BACKUP_KEEP_COUNT, DAILY_BACKUP_INTERVAL_SECS,
     HEARTBEAT_INTERVAL_FALLBACK_SECS, HEARTBEAT_INTERVAL_LIVE_SECS,
 };
+
+/// Builds a Master Station cloud request with bearer token and Ed25519 Proof-of-Possession headers.
+pub(crate) fn build_signed_station_request(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    path: &str,
+    ident: &LocalIdentity,
+    now: i64,
+) -> Option<reqwest::RequestBuilder> {
+    let pop_sig = sign_device_pop(&ident.device_privkey_b64, &ident.device_id, now)?;
+    let url = format!("{}{}", DEFAULT_API_BASE_URL.trim_end_matches('/'), path);
+    Some(
+        client
+            .request(method, url)
+            .bearer_auth(&ident.device_token)
+            .header("x-station-timestamp", now.to_string())
+            .header("x-station-signature", pop_sig),
+    )
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct CloudSyncCursors {
@@ -28,7 +47,7 @@ pub(crate) struct CloudSyncCursors {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CloudHeartbeatResponse {
-    pub device_status: String,
+    pub station_status: String,
     pub outlet: CloudOutletSnapshot,
     pub license_lease_jwt: String,
     pub server_time_utc: DateTime<Utc>,
@@ -37,7 +56,7 @@ pub(crate) struct CloudHeartbeatResponse {
     #[serde(default)]
     pub sync_cursors: Option<CloudSyncCursors>,
     #[serde(default)]
-    pub new_device_token: Option<String>,
+    pub new_station_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,18 +129,18 @@ pub(crate) async fn flush_pending_availability(state: &AppState) {
     else {
         return;
     };
-    let url = format!("{}/api/v1/devices/menu/availability", DEFAULT_API_BASE_URL.trim_end_matches('/'));
     for (item_id, is_available) in pending {
         let now = Utc::now().timestamp();
-        let Some(pop_sig) = sign_device_pop(&ident.device_privkey_b64, &ident.device_id, now) else {
+        let Some(req) = build_signed_station_request(
+            &state.http,
+            reqwest::Method::POST,
+            "/api/v1/master-station/menu/availability",
+            &ident,
+            now,
+        ) else {
             return;
         };
-        match state
-            .http
-            .post(&url)
-            .bearer_auth(&ident.device_token)
-            .header("x-device-timestamp", now.to_string())
-            .header("x-device-signature", pop_sig)
+        match req
             .json(&serde_json::json!({
                 "item_id": item_id,
                 "is_available": is_available,
@@ -144,7 +163,7 @@ pub(crate) async fn flush_pending_availability(state: &AppState) {
     }
 }
 
-/// Drains queued FIFO `sync_outbox` events upstream to `POST /api/v1/devices/sync/push`.
+/// Drains queued FIFO `sync_outbox` events upstream to `POST /api/v1/master-station/sync/push`.
 /// Quarantined events stay marked for inspection without blocking later orders.
 pub(crate) async fn flush_sync_outbox(state: &AppState) {
     let Some(ident) = state
@@ -156,22 +175,22 @@ pub(crate) async fn flush_sync_outbox(state: &AppState) {
     else {
         return;
     };
-    let url = format!("{}/api/v1/devices/sync/push", DEFAULT_API_BASE_URL.trim_end_matches('/'));
     for _ in 0..5 {
         let batch = state.db.pending_outbox_batch(50);
         if batch.is_empty() {
             return;
         }
         let now = Utc::now().timestamp();
-        let Some(pop_sig) = sign_device_pop(&ident.device_privkey_b64, &ident.device_id, now) else {
+        let Some(req) = build_signed_station_request(
+            &state.http,
+            reqwest::Method::POST,
+            "/api/v1/master-station/sync/push",
+            &ident,
+            now,
+        ) else {
             return;
         };
-        let resp = match state
-            .http
-            .post(&url)
-            .bearer_auth(&ident.device_token)
-            .header("x-device-timestamp", now.to_string())
-            .header("x-device-signature", pop_sig)
+        let resp = match req
             .json(&serde_json::json!({ "events": batch }))
             .send()
             .await
@@ -229,16 +248,15 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
         let ident = state.db.load_identity().ok().flatten()
             .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, "NOT_PAIRED", "Device is not paired"))?;
 
-        let pop_sig = sign_device_pop(&ident.device_privkey_b64, &ident.device_id, now)
-            .ok_or_else(|| json_err(StatusCode::INTERNAL_SERVER_ERROR, "KEY_ERROR", "Local device signing key is invalid"))?;
-
-        let url = format!("{}/api/v1/devices/heartbeat", DEFAULT_API_BASE_URL.trim_end_matches('/'));
-        let resp = match state
-            .http
-            .post(&url)
-            .bearer_auth(&ident.device_token)
-            .header("x-device-timestamp", now.to_string())
-            .header("x-device-signature", pop_sig)
+        let req = build_signed_station_request(
+            &state.http,
+            reqwest::Method::POST,
+            "/api/v1/master-station/heartbeat",
+            &ident,
+            now,
+        )
+        .ok_or_else(|| json_err(StatusCode::INTERNAL_SERVER_ERROR, "KEY_ERROR", "Local device signing key is invalid"))?;
+        let resp = match req
             .json(&serde_json::json!({ "app_version": env!("CARGO_PKG_VERSION") }))
             .send()
             .await
@@ -263,7 +281,7 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
             // The server WAS reachable — never falsely report "Offline Mode" for auth, clock, or 4xx/5xx responses.
             state.cloud_reachable.store(true, Ordering::Relaxed);
             state.set_last_error(Some(msg.clone()));
-            if code == "DEVICE_POP_EXPIRED" {
+            if code == "STATION_POP_EXPIRED" {
                 refresh_clock_skew(state).await;
                 let _ = state.db.add_sync_log("HEARTBEAT", "ERROR", &msg, now);
                 state.emit_local("SYNC_STATE_CHANGED");
@@ -271,13 +289,12 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
             }
             if matches!(
                 code.as_str(),
-                "DEVICE_REVOKED" | "DEVICE_UNLINKED" | "DEVICE_NOT_FOUND" | "INVALID_DEVICE_TOKEN" | "MISSING_DEVICE_TOKEN"
+                "STATION_REVOKED" | "INVALID_STATION_TOKEN" | "MISSING_STATION_TOKEN"
             ) {
-                let next_status = if code == "DEVICE_UNLINKED" { "UNLINKED" } else { "REVOKED" };
-                let _ = state.db.set_device_status(next_status);
+                let _ = state.db.set_device_status("REVOKED");
                 let _ = state.db.add_sync_log("HEARTBEAT", "REVOKED", &msg, now);
                 state.realtime_connected.store(false, Ordering::Relaxed);
-                state.emit_local("DEVICE_REVOKED");
+                state.emit_local("STATION_REVOKED");
                 return Ok((true, msg));
             }
             let _ = state.db.add_sync_log("HEARTBEAT", "ERROR", &msg, now);
@@ -287,20 +304,19 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
 
         let hb = resp.json::<CloudHeartbeatResponse>().await
             .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "BAD_CLOUD_RESPONSE", e.to_string()))?;
-        if let Some(ref rotated_token) = hb.new_device_token
+        if let Some(ref rotated_token) = hb.new_station_token
             && let Err(e) = state.db.update_device_token(rotated_token)
         {
-            tracing::error!("failed to persist rotated device token: {e}");
+            tracing::error!("failed to persist rotated station token: {e}");
         }
         let keys = default_trusted_keys(Some(&ident.server_kid), Some(&ident.server_pubkey_b64));
         let (_, claims) = verify_license_lease(&hb.license_lease_jwt, &keys)
             .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "LEASE_VERIFY_FAILED", e.to_string()))?;
-        if claims.device_id.to_string() != ident.device_id
+        if claims.station_id.to_string() != ident.device_id
             || claims.outlet_id.to_string() != ident.outlet_id
             || claims.tenant_id.to_string() != ident.tenant_id
-            || claims.device_role != DeviceRole::MasterPc
         {
-            let _ = state.db.add_sync_log("HEARTBEAT", "ERROR", "Received lease with mismatched identity claims", now);
+            let _ = state.db.add_sync_log("HEARTBEAT", "ERROR", "Received lease with mismatched station identity claims", now);
             return Err(json_err(
                 StatusCode::BAD_GATEWAY,
                 "LEASE_IDENTITY_MISMATCH",
@@ -342,9 +358,9 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
             grace_until_utc: claims.grace_until_utc, license_version: claims.license_version,
             last_cloud_sync_utc: server_ts, last_seen_wall_utc: server_ts,
         };
-        state.db.update_sync_snapshot(&hb.device_status, &outlet, &lic)
+        state.db.update_sync_snapshot(&hb.station_status, &outlet, &lic)
             .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string()))?;
-        let _ = state.db.add_sync_log("HEARTBEAT", "SUCCESS", &format!("Synced license v{} ({})", lic.license_version, hb.device_status), server_ts);
+        let _ = state.db.add_sync_log("HEARTBEAT", "SUCCESS", &format!("Synced license v{} ({})", lic.license_version, hb.station_status), server_ts);
 
         let (local_s, local_st, local_c, local_t) = state.db.load_cursors();
         match hb.sync_cursors {
@@ -379,28 +395,19 @@ pub(crate) async fn perform_delta_pull(state: &AppState, force_full: bool) -> Re
     if ident.device_status != "ACTIVE" {
         return Ok(false);
     }
-    let Some(pop_sig) = sign_device_pop(&ident.device_privkey_b64, &ident.device_id, now) else {
-        return Ok(false);
-    };
-
     let (local_s, local_st, local_c, local_t) = state.db.load_cursors();
     let (settings_since, staff_since, catalog_since, tables_since) = if force_full {
         (0, 0, 0, 0)
     } else {
         (local_s, local_st, local_c, local_t)
     };
-    let url = format!(
-        "{}/api/v1/devices/sync/pull?settings_since={settings_since}&staff_since={staff_since}&catalog_since={catalog_since}&tables_since={tables_since}",
-        DEFAULT_API_BASE_URL.trim_end_matches('/')
+    let path = format!(
+        "/api/v1/master-station/sync/pull?settings_since={settings_since}&staff_since={staff_since}&catalog_since={catalog_since}&tables_since={tables_since}"
     );
-    let resp = match state
-        .http
-        .get(&url)
-        .bearer_auth(&ident.device_token)
-        .header("x-device-timestamp", now.to_string())
-        .header("x-device-signature", pop_sig)
-        .send()
-        .await
+    let Some(req) = build_signed_station_request(&state.http, reqwest::Method::GET, &path, &ident, now) else {
+        return Ok(false);
+    };
+    let resp = match req.send().await
     {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
@@ -509,18 +516,17 @@ pub(crate) fn spawn_realtime_sse_daemon(state: AppState) {
             }
 
             let now = Utc::now().timestamp();
-            let Some(pop_sig) = sign_device_pop(&ident.device_privkey_b64, &ident.device_id, now) else {
+            let Some(req) = build_signed_station_request(
+                &state.sse_http,
+                reqwest::Method::GET,
+                "/api/v1/master-station/events",
+                &ident,
+                now,
+            ) else {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 continue;
             };
-
-            let url = format!("{}/api/v1/devices/events", DEFAULT_API_BASE_URL.trim_end_matches('/'));
-            let resp = match state
-                .sse_http
-                .get(&url)
-                .bearer_auth(&ident.device_token)
-                .header("x-device-timestamp", now.to_string())
-                .header("x-device-signature", pop_sig)
+            let resp = match req
                 .header("accept", "text/event-stream")
                 .header("accept-encoding", "identity")
                 .header("cache-control", "no-cache")

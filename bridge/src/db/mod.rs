@@ -64,8 +64,6 @@ impl LocalDb {
         }
         let conn = Connection::open(db_path)?;
         conn.execute_batch(include_str!("schema.sql"))?;
-        // Forward-compatible column addition for existing local dev SQLite files.
-        let _ = conn.execute("ALTER TABLE invoices ADD COLUMN original_printed_at INTEGER", []);
         Ok(Self {
             path: db_path.to_string_lossy().to_string(),
             conn: Mutex::new(conn),
@@ -219,7 +217,7 @@ impl LocalDb {
             "cash_shifts",
             "day_end_reports",
             "lan_clients",
-            "lan_pairing_pin",
+            "lan_pairing_code",
         ] {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
         }

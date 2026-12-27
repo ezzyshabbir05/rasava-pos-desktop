@@ -36,25 +36,25 @@ impl LocalDb {
             for s in staff {
                 let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let username = s.get("username").and_then(|v| v.as_str()).unwrap_or("");
-                if id.is_empty() || username.is_empty() {
+                let password_hash = s.get("password_hash").and_then(|v| v.as_str()).unwrap_or("");
+                if id.is_empty() || username.is_empty() || password_hash.is_empty() {
                     continue;
                 }
                 tx.execute(
-                    "INSERT INTO staff_profiles (id, username, full_name, role_id, password_hash, pin_hash, explicit_overrides_json, is_active, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT INTO staff_profiles (id, username, full_name, role_id, password_hash, explicit_overrides_json, is_active, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
                         id,
                         username,
                         s.get("full_name").and_then(|v| v.as_str()).unwrap_or(username),
                         s.get("role_id").and_then(|v| v.as_str()).unwrap_or(""),
-                        s.get("password_hash").and_then(|v| v.as_str()),
-                        s.get("pin_hash").and_then(|v| v.as_str()),
+                        password_hash,
                         s.get("explicit_overrides_json").map(|v| v.to_string()).unwrap_or_else(|| "[]".into()),
                         i64::from(s.get("is_active").and_then(|v| v.as_bool()).unwrap_or(true)),
                         s.get("version").and_then(|v| v.as_i64()).unwrap_or(1),
                     ],
                 )?;
             }
-            // Immediately invalidate local sessions for removed or deactivated staff members.
+            // Immediately invalidate local sessions for removed or deactivated staff accounts.
             tx.execute(
                 "DELETE FROM staff_sessions WHERE staff_id NOT IN (SELECT id FROM staff_profiles WHERE is_active = 1)",
                 [],
@@ -109,7 +109,7 @@ impl LocalDb {
 
     pub fn login_staff_password(&self, username: &str, password: &str, now_ts: i64) -> Option<serde_json::Value> {
         let conn = self.conn();
-        let row: Option<(String, Option<String>)> = conn
+        let row: Option<(String, String)> = conn
             .query_row(
                 "SELECT id, password_hash FROM staff_profiles WHERE lower(username) = lower(?1) AND is_active = 1",
                 params![username.trim()],
@@ -117,7 +117,7 @@ impl LocalDb {
             )
             .optional()
             .ok()?;
-        let (staff_id, Some(pw_hash)) = row? else { return None };
+        let (staff_id, pw_hash) = row?;
         if !Self::verify_argon2(password, &pw_hash) {
             return None;
         }
@@ -130,72 +130,44 @@ impl LocalDb {
         Self::build_staff_session_json(&conn, &staff_id, &token, now_ts).ok()
     }
 
-    pub fn login_staff_pin(&self, pin: &str, now_ts: i64) -> Option<serde_json::Value> {
-        let clean = pin.trim();
+    /// O(1) indexed lookup + Argon2 verification for manager override approvals.
+    pub fn verify_staff_approval(
+        &self,
+        username: &str,
+        password: &str,
+        required_perm: Option<&str>,
+    ) -> Option<serde_json::Value> {
         let conn = self.conn();
-        let mut stmt = conn
-            .prepare("SELECT id, pin_hash FROM staff_profiles WHERE is_active = 1 AND pin_hash IS NOT NULL")
-            .ok()?;
-        let rows: Vec<(String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .ok()?
-            .filter_map(|r| r.ok())
-            .collect();
-        drop(stmt);
-
-        for (staff_id, pin_hash) in rows {
-            if Self::verify_argon2(clean, &pin_hash) {
-                let token = format!("rst_{}", uuid::Uuid::now_v7().simple());
-                let token_hash = sha256_hex(&token);
-                let _ = conn.execute(
-                    "INSERT INTO staff_sessions (token_hash, staff_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
-                    params![token_hash, staff_id, now_ts, now_ts + 12 * 3600],
-                );
-                return Self::build_staff_session_json(&conn, &staff_id, &token, now_ts).ok();
-            }
-        }
-        None
-    }
-
-    pub fn verify_staff_pin_permission(&self, pin: &str, required_perm: Option<&str>) -> Option<serde_json::Value> {
-        let clean = pin.trim();
-        let conn = self.conn();
-        let mut stmt = conn
-            .prepare(
+        let row: Option<(String, String, String, i64, String, String)> = conn
+            .query_row(
                 r#"
-                SELECT s.id, s.full_name, r.name, r.is_super_role, r.permissions_json, s.pin_hash
+                SELECT s.id, s.full_name, r.name, r.is_super_role, r.permissions_json, s.password_hash
                 FROM staff_profiles s
                 JOIN roles r ON r.id = s.role_id
-                WHERE s.is_active = 1 AND s.pin_hash IS NOT NULL
+                WHERE lower(s.username) = lower(?1) AND s.is_active = 1
                 "#,
+                params![username.trim()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
+            .optional()
             .ok()?;
-        let rows: Vec<(String, String, String, i64, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
-            .ok()?
-            .filter_map(|r| r.ok())
-            .collect();
-        drop(stmt);
-
-        for (id, full_name, role_name, is_super, perms_raw, pin_hash) in rows {
-            if !Self::verify_argon2(clean, &pin_hash) {
-                continue;
-            }
-            if let Some(req) = required_perm {
-                let perms: Vec<String> = serde_json::from_str(&perms_raw).unwrap_or_default();
-                let allowed = is_super != 0 || perms.iter().any(|p| p == "*" || p == req);
-                if !allowed {
-                    continue;
-                }
-            }
-            return Some(serde_json::json!({
-                "staff_id": id,
-                "name": full_name,
-                "role_name": role_name,
-                "is_super_role": is_super != 0,
-            }));
+        let (id, full_name, role_name, is_super, perms_raw, pw_hash) = row?;
+        if !Self::verify_argon2(password, &pw_hash) {
+            return None;
         }
-        None
+        if let Some(req) = required_perm {
+            let perms: Vec<String> = serde_json::from_str(&perms_raw).unwrap_or_default();
+            let allowed = is_super != 0 || perms.iter().any(|p| p == "*" || p == req);
+            if !allowed {
+                return None;
+            }
+        }
+        Some(serde_json::json!({
+            "staff_id": id,
+            "name": full_name,
+            "role_name": role_name,
+            "is_super_role": is_super != 0,
+        }))
     }
 
     pub fn active_staff_count(&self) -> i64 {
@@ -208,5 +180,48 @@ impl LocalDb {
         let conn = self.conn();
         let token_hash = sha256_hex(token);
         let _ = conn.execute("DELETE FROM staff_sessions WHERE token_hash = ?1", params![token_hash]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use argon2::password_hash::SaltString;
+    use argon2::PasswordHasher;
+    use rand::rngs::OsRng;
+
+    fn hash_pw(pw: &str) -> String {
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(pw.as_bytes(), &salt)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn verifies_password_login_and_manager_approval_permissions() {
+        let tmp_dir = std::env::temp_dir().join(format!("rasava-staff-test-{}", uuid::Uuid::now_v7()));
+        let db = LocalDb::open(&tmp_dir.join("local.sqlite")).unwrap();
+        let pw_hash = hash_pw("Secret123");
+
+        db.save_staff_bundle(&serde_json::json!({
+            "roles": [
+                { "id": "r-mgr", "name": "Manager", "is_super_role": false, "permissions_json": ["pos.void_item"] },
+                { "id": "r-csh", "name": "Cashier", "is_super_role": false, "permissions_json": ["pos.bill"] }
+            ],
+            "staff": [
+                { "id": "s-mgr", "username": "mgr", "full_name": "Priya", "role_id": "r-mgr", "password_hash": pw_hash, "is_active": true, "version": 1 },
+                { "id": "s-csh", "username": "csh", "full_name": "Amit", "role_id": "r-csh", "password_hash": pw_hash, "is_active": true, "version": 1 }
+            ]
+        }))
+        .unwrap();
+
+        assert!(db.login_staff_password("mgr", "Secret123", 1_800_000_000).is_some());
+        assert!(db.login_staff_password("mgr", "Wrong", 1_800_000_000).is_none());
+        assert!(db.verify_staff_approval("mgr", "Secret123", Some("pos.void_item")).is_some());
+        assert!(db.verify_staff_approval("csh", "Secret123", Some("pos.void_item")).is_none());
+        assert!(db.verify_staff_approval("mgr", "Wrong", Some("pos.void_item")).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

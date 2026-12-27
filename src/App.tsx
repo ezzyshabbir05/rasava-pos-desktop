@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertDialog } from '@astryxdesign/core/AlertDialog';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -14,10 +15,15 @@ import { LoginBackground } from './components/LoginBackground.tsx';
 import { LogoLoading } from './components/LogoLoading.tsx';
 import { MenuPage, type LocalMenuPayload } from './components/MenuPage.tsx';
 import { PairingGate } from './components/PairingGate.tsx';
+import {
+  isValidSecondarySession,
+  SecondaryTerminalView,
+  type SecondarySession,
+} from './components/SecondaryTerminalView.tsx';
 import { PosShell } from './components/PosShell.tsx';
 import { ReportsPage } from './components/ReportsPage.tsx';
 import { SettingsPage } from './components/SettingsPage.tsx';
-import { SetupRequiredScreen } from './components/SetupRequiredScreen.tsx';
+import { SetupLinkedScreen, SetupRequiredScreen } from './components/SetupRequiredScreen.tsx';
 import { StaffLoginPage } from './components/StaffLoginPage.tsx';
 import { TablesPage, type LocalFloorplanPayload } from './components/TablesPage.tsx';
 import { TerminalLockScreen } from './components/TerminalLockScreen.tsx';
@@ -31,7 +37,8 @@ import type {
   BackupInfo,
   LocalConfig,
   LocalStatus,
-  PairPreview,
+  PairingPollResult,
+  PairingSessionInfo,
   SyncLogRow,
 } from './lib/bridge-types.ts';
 import { formatUnixIST } from './lib/format.ts';
@@ -57,6 +64,8 @@ const EMPTY_POS_STATE: PosOverviewState = {
   outbox: { pending: 0, synced: 0, quarantined: 0 },
 };
 
+const SECONDARY_SESSION_KEY = 'rasava_secondary_terminal';
+
 export default function App() {
   const toast = useToast();
   const electron = window.rasavaElectron;
@@ -79,9 +88,25 @@ export default function App() {
   const [backupBusy, setBackupBusy] = useState(false);
   const [unlinkBusy, setUnlinkBusy] = useState(false);
 
-  const [syncCode, setSyncCode] = useState('');
-  const [preview, setPreview] = useState<PairPreview | null>(null);
+  const [pairingSession, setPairingSession] = useState<PairingSessionInfo | null>(null);
+  const [secondarySession, setSecondarySession] = useState<SecondarySession | null>(() => {
+    try {
+      const raw = localStorage.getItem(SECONDARY_SESSION_KEY);
+      if (!raw) return null;
+      const parsed: unknown = JSON.parse(raw);
+      if (isValidSecondarySession(parsed)) return parsed;
+      localStorage.removeItem(SECONDARY_SESSION_KEY);
+      return null;
+    } catch {
+      return null;
+    }
+  });
   const [pairError, setPairError] = useState<string | null>(null);
+  const [pollError, setPollError] = useState<string | null>(null);
+  const [pairingExpired, setPairingExpired] = useState(false);
+  const [justLinked, setJustLinked] = useState(false);
+  const pairReqSeqRef = useRef(0);
+  const autoCheckBusyRef = useRef(false);
   const [appVersion, setAppVersion] = useState('0.1.0');
   const [osInfo, setOsInfo] = useState('');
   const [confirmUnlink, setConfirmUnlink] = useState(false);
@@ -144,7 +169,7 @@ export default function App() {
     });
     const unsubRt = electron.onRealtimeEvent((ev) => {
       void loadAll();
-      if (ev.type === 'DEVICE_REVOKED') {
+      if (ev.type === 'STATION_REVOKED') {
         setStaffSession(null);
         toast({ type: 'error', body: 'This Master Station was revoked or transferred.' });
       }
@@ -160,48 +185,144 @@ export default function App() {
     };
   }, [electron, loadAll, toast]);
 
-  async function handlePreview(e: FormEvent) {
-    e.preventDefault();
-    if (!electron || !syncCode.trim()) return;
+  const handleStartPairing = useCallback(async () => {
+    if (!electron) return;
+    const seq = ++pairReqSeqRef.current;
     setPairError(null);
+    setPollError(null);
+    setPairingExpired(false);
     setPairBusy(true);
     try {
-      const res = await electron.bridge<PairPreview>('/local/pair/preview', {
+      const res = await electron.bridge<PairingSessionInfo>('/local/pairing/start', {
         method: 'POST',
-        body: { sync_code: syncCode },
+        body: { os_info: osInfo, app_version: appVersion },
       });
-      if (!res.ok || !res.data) {
-        setPairError(res.error?.message || 'Could not verify Sync Code.');
+      // Ignore stale response if user navigated back or restarted pairing while in flight.
+      if (seq !== pairReqSeqRef.current) {
+        if (res.ok && res.data) {
+          void electron.bridge('/local/pairing/cancel', { method: 'POST' });
+        }
         return;
       }
-      setPreview(res.data);
+      if (!res.ok || !res.data) {
+        setPairingSession(null);
+        setPairError(res.error?.message || 'Could not reach Rasava Cloud to generate a link code.');
+        return;
+      }
+      setPairingSession(res.data);
+    } catch {
+      if (seq === pairReqSeqRef.current) {
+        setPairingSession(null);
+        setPairError('Could not reach Rasava Cloud. Check your internet connection and try again.');
+      }
     } finally {
-      setPairBusy(false);
+      if (seq === pairReqSeqRef.current) {
+        setPairBusy(false);
+      }
+    }
+  }, [electron, osInfo, appVersion]);
+
+  const handleCancelPairing = useCallback(async () => {
+    pairReqSeqRef.current += 1;
+    setPairingSession(null);
+    setPairError(null);
+    setPollError(null);
+    setPairingExpired(false);
+    setPairBusy(false);
+    if (!electron) return;
+    await electron.bridge('/local/pairing/cancel', { method: 'POST' });
+  }, [electron]);
+
+  const pollPairingOnce = useCallback(async () => {
+    if (!electron || !pairingSession || status?.paired || pairingExpired) return;
+    const seq = pairReqSeqRef.current;
+    try {
+      const res = await electron.bridge<PairingPollResult & Partial<LocalStatus>>('/local/pairing/poll', {
+        method: 'POST',
+      });
+      if (seq !== pairReqSeqRef.current) return;
+      if (!res.ok || !res.data) {
+        setPollError(res.error?.message || 'Unable to reach Rasava Cloud. Retrying automatically…');
+        return;
+      }
+      setPollError(null);
+      if (res.data.status === 'APPROVED') {
+        setPairingSession(null);
+        setPairError(null);
+        setPairingExpired(false);
+        setJustLinked(true);
+        await loadAll();
+        toast({
+          type: 'info',
+          body: `Linked as ${res.data.device?.device_code || 'Master Station'}`,
+        });
+      } else if (res.data.status === 'REJECTED') {
+        setPairingSession(null);
+        setPairError(res.data.reason || 'Link request was declined in Rasava Cloud.');
+      } else if (res.data.status === 'EXPIRED') {
+        setPairingExpired(true);
+        setPollError(null);
+      }
+    } catch {
+      if (seq === pairReqSeqRef.current) {
+        setPollError('Network connection lost. Retrying automatically…');
+      }
+    }
+  }, [electron, pairingSession, status?.paired, pairingExpired, loadAll, toast]);
+
+  function handleSecondaryPaired(sec: SecondarySession) {
+    setSecondarySession(sec);
+    try {
+      localStorage.setItem(SECONDARY_SESSION_KEY, JSON.stringify(sec));
+    } catch {
+      // ignore storage errors
+    }
+    toast({ type: 'info', body: `Connected to Master Station as ${sec.deviceName}.` });
+  }
+
+  const handleSecondaryUpdated = useCallback((sec: SecondarySession) => {
+    setSecondarySession(sec);
+    try {
+      localStorage.setItem(SECONDARY_SESSION_KEY, JSON.stringify(sec));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  function handleSecondaryDisconnect() {
+    setSecondarySession(null);
+    try {
+      localStorage.removeItem(SECONDARY_SESSION_KEY);
+    } catch {
+      // ignore storage errors
     }
   }
 
-  async function handleConfirmPair() {
-    if (!electron) return;
-    setPairError(null);
-    setPairBusy(true);
-    try {
-      const res = await electron.bridge<LocalStatus>('/local/pair', {
-        method: 'POST',
-        body: { sync_code: syncCode, os_info: osInfo, app_version: appVersion },
+  // Poll Cloud every `poll_interval_secs` until approved, rejected, or expired (client or server).
+  useEffect(() => {
+    if (!electron || !pairingSession || status?.paired || pairingExpired) return;
+    const intervalMs = Math.max(2000, (pairingSession.poll_interval_secs || 3) * 1000);
+    const id = window.setInterval(() => {
+      void pollPairingOnce();
+    }, intervalMs);
+    return () => window.clearInterval(id);
+  }, [electron, pairingSession, status?.paired, pairingExpired, pollPairingOnce]);
+
+  const handleAutoCheckSetup = useCallback(() => {
+    if (!electron || autoCheckBusyRef.current) return;
+    autoCheckBusyRef.current = true;
+    void electron
+      .bridge<LocalStatus>('/local/sync', { method: 'POST' })
+      .then((res) => {
+        if (res.ok && res.data?.online !== false) {
+          return loadAll();
+        }
+        return undefined;
+      })
+      .finally(() => {
+        autoCheckBusyRef.current = false;
       });
-      if (!res.ok || !res.data) {
-        setPairError(res.error?.message || 'Pairing failed.');
-        return;
-      }
-      setStatus(res.data);
-      setSyncCode('');
-      setPreview(null);
-      await loadAll();
-      toast({ type: 'info', body: `Connected to ${res.data.outlet?.trade_name}` });
-    } finally {
-      setPairBusy(false);
-    }
-  }
+  }, [electron, loadAll]);
 
   async function handleSyncNow(forceFull = false) {
     if (!electron) return;
@@ -262,9 +383,11 @@ export default function App() {
       setFailedPrintJobs(0);
       setLogs([]);
       setStaffSession(null);
-      setSyncCode('');
-      setPreview(null);
+      setPairingSession(null);
       setPairError(null);
+      setPollError(null);
+      setPairingExpired(false);
+      setJustLinked(false);
       setConfirmUnlink(false);
       setUnlinkNeedsForce(null);
       toast({ type: 'info', body: 'This PC has been unlinked.' });
@@ -332,16 +455,31 @@ export default function App() {
   }
 
   if (!status?.paired) {
+    if (secondarySession) {
+      return (
+        <SecondaryTerminalView
+          session={secondarySession}
+          onSessionUpdated={handleSecondaryUpdated}
+          onDisconnect={handleSecondaryDisconnect}
+        />
+      );
+    }
     return (
       <PairingGate
-        syncCode={syncCode}
-        preview={preview}
+        session={pairingSession}
         pairError={pairError}
+        pollError={pollError}
         pairBusy={pairBusy}
-        onChangeSyncCode={setSyncCode}
-        onPreviewSubmit={handlePreview}
-        onBack={() => setPreview(null)}
-        onConfirmPair={() => void handleConfirmPair()}
+        bridgeState={bridgeState}
+        onStartPairing={() => void handleStartPairing()}
+        onCancelPairing={() => void handleCancelPairing()}
+        onRetryPoll={() => void pollPairingOnce()}
+        onPairingExpired={() => {
+          setPairingExpired(true);
+          setPollError(null);
+        }}
+        onRestartBridge={() => void electron.restartBridge()}
+        onSecondaryPaired={handleSecondaryPaired}
       />
     );
   }
@@ -354,7 +492,7 @@ export default function App() {
     status.license_state,
   );
 
-  const unlinkDialog = (
+  const unlinkDialog = unlinkNeedsForce ? (
     <Dialog
       isOpen={confirmUnlink}
       onOpenChange={(open) => {
@@ -366,36 +504,40 @@ export default function App() {
     >
       <VStack gap={4}>
         <DialogHeader
-          title="Unlink This PC?"
-          subtitle="Clears local device identity, DPAPI keys, staff cache, and license lease."
+          title="Unlink while offline?"
+          subtitle="Rasava Cloud could not be reached to release this computer cleanly."
           onOpenChange={(open) => {
             setConfirmUnlink(open);
             if (!open) setUnlinkNeedsForce(null);
           }}
         />
-        {unlinkNeedsForce && (
-          <Banner status="warning" title="Offline Unlink Warning" description={unlinkNeedsForce} />
-        )}
+        <Banner status="warning" title="Manual release required" description={unlinkNeedsForce} />
         <HStack justify="end" gap={2}>
           <Button label="Cancel" variant="secondary" onClick={() => setConfirmUnlink(false)} />
-          {unlinkNeedsForce ? (
-            <Button
-              label="Force Offline Unlink"
-              variant="destructive"
-              isLoading={unlinkBusy}
-              clickAction={() => handleUnlink(true)}
-            />
-          ) : (
-            <Button
-              label="Unlink PC"
-              variant="destructive"
-              isLoading={unlinkBusy}
-              clickAction={() => handleUnlink(false)}
-            />
-          )}
+          <Button
+            label="Unlink Anyway"
+            variant="destructive"
+            isLoading={unlinkBusy}
+            clickAction={() => handleUnlink(true)}
+          />
         </HStack>
       </VStack>
     </Dialog>
+  ) : (
+    <AlertDialog
+      isOpen={confirmUnlink}
+      onOpenChange={(open) => {
+        setConfirmUnlink(open);
+        if (!open) setUnlinkNeedsForce(null);
+      }}
+      title="Unlink this computer?"
+      description={`This computer will disconnect from ${outlet.trade_name} and return to setup. You can link it again anytime.`}
+      cancelLabel="Cancel"
+      actionLabel="Unlink Computer"
+      actionVariant="destructive"
+      isActionLoading={unlinkBusy}
+      onAction={() => handleUnlink(false)}
+    />
   );
 
   if (isLocked) {
@@ -428,10 +570,23 @@ export default function App() {
           menuCount={menuCount}
           syncBusy={syncBusy}
           onSyncNow={() => void handleSyncNow(false)}
+          onAutoCheck={handleAutoCheckSetup}
           onOpenUnlink={() => setConfirmUnlink(true)}
         />
         {unlinkDialog}
       </>
+    );
+  }
+
+  if (justLinked) {
+    return (
+      <SetupLinkedScreen
+        outletName={outlet.trade_name}
+        deviceCode={device.device_code}
+        staffCount={staffCount}
+        menuCount={menuCount}
+        onContinue={() => setJustLinked(false)}
+      />
     );
   }
 
@@ -500,9 +655,9 @@ export default function App() {
           actorName={actorName}
           outletName={outlet.trade_name}
           gstin={outlet.gstin}
-          requirePinForCancel={Boolean(config?.outlet_settings?.require_manager_pin_for_cancel)}
-          requirePinForReprint={Boolean(config?.outlet_settings?.require_manager_pin_for_reprint)}
-          requirePinForDiscountBps={config?.outlet_settings?.require_manager_pin_for_discount_bps ?? 0}
+          requirePinForCancel={Boolean(config?.outlet_settings?.require_manager_approval_for_cancel)}
+          requirePinForReprint={Boolean(config?.outlet_settings?.require_manager_approval_for_reprint)}
+          requirePinForDiscountBps={config?.outlet_settings?.require_manager_approval_for_discount_bps ?? 0}
           onOrderUpdated={(next) => {
             setActiveOrder(next);
             void loadAll();
@@ -603,8 +758,8 @@ export default function App() {
                 actorName={actorName}
                 outletName={outlet.trade_name}
                 gstin={outlet.gstin}
-                requirePinForReprint={Boolean(config?.outlet_settings?.require_manager_pin_for_reprint)}
-                requirePinForCancel={Boolean(config?.outlet_settings?.require_manager_pin_for_cancel)}
+                requirePinForReprint={Boolean(config?.outlet_settings?.require_manager_approval_for_reprint)}
+                requirePinForCancel={Boolean(config?.outlet_settings?.require_manager_approval_for_cancel)}
                 onOpenOrder={(id) => void handleOpenOrder(id)}
                 onNewChannelOrder={(ch) => void handleStartOrder(ch)}
                 onRefresh={() => void loadAll()}

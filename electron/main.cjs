@@ -283,7 +283,7 @@ async function startLocalBridge() {
     binary,
     [
       '--port', String(bridgePort),
-      '--lan-port', '7000',
+      '--lan-port', '47890',
       '--token', bridgeToken,
       '--data-dir', dataDir,
     ],

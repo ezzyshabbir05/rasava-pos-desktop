@@ -526,40 +526,46 @@ impl LocalDb {
     }
 
     // =====================================================================
-    // LAN Hub Pairing PIN & Scoped Bearer Tokens
+    // LAN Hub Pairing Code & Scoped Bearer Tokens
     // =====================================================================
-    pub fn rotate_lan_pairing_pin(&self, now_ts: i64) -> Result<Value> {
+    pub fn rotate_lan_pairing_code(&self, now_ts: i64) -> Result<Value> {
         let conn = self.conn();
-        let pin = format!("{:06}", rand::thread_rng().gen_range(100_000..1_000_000));
+        let code = format!("{:06}", rand::thread_rng().gen_range(100_000..1_000_000));
         let expires_at = now_ts + 15 * 60;
         conn.execute(
-            "INSERT INTO lan_pairing_pin (id, pin_code, expires_at) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET pin_code = excluded.pin_code, expires_at = excluded.expires_at",
-            params![pin, expires_at],
+            "INSERT INTO lan_pairing_code (id, pairing_code, expires_at) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET pairing_code = excluded.pairing_code, expires_at = excluded.expires_at",
+            params![code, expires_at],
         )?;
-        Ok(json!({ "pin_code": pin, "expires_at": expires_at }))
+        Ok(json!({ "pairing_code": code, "expires_at": expires_at }))
     }
 
-    pub fn get_lan_pairing_pin(&self, now_ts: i64) -> Option<Value> {
+    pub fn get_lan_pairing_code(&self, now_ts: i64) -> Option<Value> {
         let conn = self.conn();
         conn.query_row(
-            "SELECT pin_code, expires_at FROM lan_pairing_pin WHERE id = 1 AND expires_at > ?1",
+            "SELECT pairing_code, expires_at FROM lan_pairing_code WHERE id = 1 AND expires_at > ?1",
             params![now_ts],
-            |r| Ok(json!({ "pin_code": r.get::<_, String>(0)?, "expires_at": r.get::<_, i64>(1)? })),
+            |r| Ok(json!({ "pairing_code": r.get::<_, String>(0)?, "expires_at": r.get::<_, i64>(1)? })),
         )
         .ok()
     }
 
-    pub fn pair_lan_client(&self, pin: &str, device_name: &str, role: &str, now_ts: i64) -> Result<Value> {
+    pub fn clear_lan_pairing_code(&self) {
         let conn = self.conn();
-        let valid: Option<String> = conn
+        let _ = conn.execute("DELETE FROM lan_pairing_code WHERE id = 1", []);
+    }
+
+    pub fn pair_lan_client(&self, code: &str, device_name: &str, role: &str, now_ts: i64) -> Result<Value> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let valid: Option<String> = tx
             .query_row(
-                "SELECT pin_code FROM lan_pairing_pin WHERE id = 1 AND expires_at > ?1",
+                "SELECT pairing_code FROM lan_pairing_code WHERE id = 1 AND expires_at > ?1",
                 params![now_ts],
                 |r| r.get(0),
             )
             .optional()?;
-        if valid.as_deref() != Some(pin.trim()) {
-            return Err(anyhow!("Invalid or expired LAN pairing PIN."));
+        if valid.as_deref() != Some(code.trim()) {
+            return Err(anyhow!("Invalid or expired LAN pairing code."));
         }
         let norm_role = match role.trim().to_ascii_uppercase().as_str() {
             "SECONDARY_PC" | "CAPTAIN" | "KDS" => role.trim().to_ascii_uppercase(),
@@ -568,10 +574,13 @@ impl LocalDb {
         let id = new_uuid();
         let token = format!("rlan_{}", uuid::Uuid::now_v7().simple());
         let token_hash = sha256_hex(&token);
-        conn.execute(
+        tx.execute(
             "INSERT INTO lan_clients (id, device_name, role, token_hash, status, paired_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, 'ACTIVE', ?5, ?5)",
             params![id, device_name.trim(), norm_role, token_hash, now_ts],
         )?;
+        // Single-use code: consume immediately so back-to-back pairing requires a fresh code.
+        tx.execute("DELETE FROM lan_pairing_code WHERE id = 1", [])?;
+        tx.commit()?;
         Ok(json!({
             "client_id": id,
             "device_name": device_name.trim(),
@@ -580,16 +589,23 @@ impl LocalDb {
         }))
     }
 
-    pub fn validate_lan_token(&self, token: &str, now_ts: i64) -> bool {
+    pub fn lan_client_role(&self, token: &str, now_ts: i64) -> Option<String> {
         let conn = self.conn();
         let hash = sha256_hex(token.trim());
-        let updated = conn
-            .execute(
-                "UPDATE lan_clients SET last_seen_at = ?2 WHERE token_hash = ?1 AND status = 'ACTIVE'",
-                params![hash, now_ts],
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT id, role FROM lan_clients WHERE token_hash = ?1 AND status = 'ACTIVE'",
+                params![hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .unwrap_or(0);
-        updated > 0
+            .optional()
+            .ok()?;
+        let (id, role) = row?;
+        let _ = conn.execute(
+            "UPDATE lan_clients SET last_seen_at = ?2 WHERE id = ?1",
+            params![id, now_ts],
+        );
+        Some(role)
     }
 
     pub fn list_lan_clients(&self) -> Vec<Value> {
@@ -666,16 +682,18 @@ mod tests {
         assert_eq!(z["expected_cash_minor"], 110_000);
         assert_eq!(z["variance_minor"], 0);
 
-        // LAN Pairing PIN rejects invalid role, issues scoped token, revokes cleanly
-        let pin = db.rotate_lan_pairing_pin(now).unwrap();
-        let code = pin["pin_code"].as_str().unwrap();
+        // LAN Pairing Code rejects invalid role, is single-use, issues scoped token, revokes cleanly
+        let pairing = db.rotate_lan_pairing_code(now).unwrap();
+        let code = pairing["pairing_code"].as_str().unwrap();
         assert!(db.pair_lan_client(code, "Rogue", "ADMIN", now + 5).is_err());
         let paired = db.pair_lan_client(code, "Captain Phone", "CAPTAIN", now + 5).unwrap();
+        // Consumed code cannot be reused for a second device
+        assert!(db.pair_lan_client(code, "Second Phone", "CAPTAIN", now + 6).is_err());
         let tok = paired["lan_token"].as_str().unwrap();
         let cid = paired["client_id"].as_str().unwrap();
-        assert!(db.validate_lan_token(tok, now + 10));
+        assert!(db.lan_client_role(tok, now + 10).is_some());
         db.revoke_lan_client(cid);
-        assert!(!db.validate_lan_token(tok, now + 15));
+        assert!(db.lan_client_role(tok, now + 15).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { Icon } from '@astryxdesign/core/Icon';
+import { Collapsible } from '@astryxdesign/core/Collapsible';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
+import { Section } from '@astryxdesign/core/Section';
 import { Text } from '@astryxdesign/core/Text';
-import { ChevronDown, ChevronUp } from 'lucide-react';
 import { formatINR } from '../../lib/pos-types.ts';
 
 function BreakdownRow({ label, value }: { label: string; value: string }) {
@@ -40,41 +40,24 @@ export function BillBreakdownSection({
     .join(' · ');
 
   return (
-    <VStack gap={0} width="100%">
-      <HStack
-        justify="between"
-        vAlign="center"
-        width="100%"
-        paddingInline={3}
-        paddingBlock={1.5}
-        style={{
-          backgroundColor: 'var(--color-background-muted)',
-          borderBottom: '1px solid var(--color-border)',
-          cursor: 'pointer',
-        }}
-        onClick={() => setIsOpen((v) => !v)}
-      >
-        <Text type="label" size="xsm" color="secondary" weight="semibold">
-          Charges &amp; Discount
-        </Text>
-        <HStack gap={1.5} vAlign="center">
-          {!isOpen && collapsedSummary && (
-            <Text type="supporting" size="xsm" color="secondary" maxLines={1}>
-              {collapsedSummary}
+    <Section variant="muted" paddingInline={3} paddingBlock={1.5} dividers={['bottom']}>
+      <Collapsible
+        isOpen={isOpen}
+        onOpenChange={setIsOpen}
+        trigger={
+          <HStack justify="between" vAlign="center" width="100%" gap={2}>
+            <Text type="label" size="xsm" color="secondary" weight="semibold">
+              Charges &amp; Discount
             </Text>
-          )}
-          <Icon icon={isOpen ? ChevronDown : ChevronUp} size="xsm" color="secondary" />
-        </HStack>
-      </HStack>
-
-      {isOpen && (
-        <VStack
-          gap={1}
-          width="100%"
-          paddingInline={3}
-          paddingBlock={2}
-          style={{ borderBottom: '1px solid var(--color-border)' }}
-        >
+            {!isOpen && collapsedSummary && (
+              <Text type="supporting" size="xsm" color="secondary" maxLines={1}>
+                {collapsedSummary}
+              </Text>
+            )}
+          </HStack>
+        }
+      >
+        <VStack gap={1} width="100%" paddingBlockStart={2} paddingBlockEnd={1}>
           <BreakdownRow label="Subtotal" value={formatINR(subtotalMinor)} />
           {discountMinor > 0 && (
             <BreakdownRow label="Order Discount" value={`-${formatINR(discountMinor)}`} />
@@ -86,7 +69,7 @@ export function BillBreakdownSection({
             <BreakdownRow label="Taxes (GST)" value={formatINR(taxMinor)} />
           )}
         </VStack>
-      )}
-    </VStack>
+      </Collapsible>
+    </Section>
   );
 }

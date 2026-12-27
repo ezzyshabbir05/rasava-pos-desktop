@@ -21,15 +21,6 @@ pub struct LeaseHeader {
     pub kid: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum DeviceRole {
-    MasterPc,
-    SecondaryPc,
-    Captain,
-    Kds,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum LicenseStatus {
@@ -44,10 +35,10 @@ pub enum LicenseStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LicenseLeaseClaims {
     pub iss: String,
-    pub device_id: Uuid,
+    pub station_id: Uuid,
+    pub station_code: String,
     pub tenant_id: Uuid,
     pub outlet_id: Uuid,
-    pub device_role: DeviceRole,
     pub status: LicenseStatus,
     pub plan_code: Option<String>,
     pub plan_name: Option<String>,
@@ -185,17 +176,6 @@ pub fn default_trusted_keys(extra_kid: Option<&str>, extra_pub: Option<&str>) ->
     keys
 }
 
-/// Normalizes and validates a 12-char unambiguous Base32 Sync Code before calling the cloud.
-pub fn is_valid_sync_code_format(raw: &str) -> bool {
-    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let norm: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    norm.len() == 12 && norm.bytes().all(|b| ALPHABET.contains(&b))
-}
-
 pub fn verify_license_lease(
     token: &str,
     trusted_keys: &HashMap<String, VerifyingKey>,
@@ -244,14 +224,14 @@ pub fn verify_license_lease(
 pub struct LeaseEvalInput<'a> {
     pub lease_jwt: &'a str,
     pub device_status: &'a str,
-    pub expected_device_id: &'a str,
+    pub expected_station_id: &'a str,
     pub expected_tenant_id: &'a str,
     pub expected_outlet_id: &'a str,
     pub last_seen_wall_utc: i64,
     pub now_utc: i64,
 }
 
-/// Evaluates offline license state with tamper, identity-binding, and monotonic clock-rollback detection.
+/// Evaluates offline license state with tamper, identity-binding, and clock-rollback detection.
 pub fn evaluate_offline_state_bound(
     input: &LeaseEvalInput<'_>,
     trusted_keys: &HashMap<String, VerifyingKey>,
@@ -264,10 +244,9 @@ pub fn evaluate_offline_state_bound(
         trusted_keys,
     );
     if let Some(ref c) = claims
-        && (c.device_id.to_string() != input.expected_device_id
+        && (c.station_id.to_string() != input.expected_station_id
             || c.tenant_id.to_string() != input.expected_tenant_id
-            || c.outlet_id.to_string() != input.expected_outlet_id
-            || c.device_role != DeviceRole::MasterPc)
+            || c.outlet_id.to_string() != input.expected_outlet_id)
     {
         return ("TAMPERED_LOCK", hdr, None, 0);
     }
@@ -349,10 +328,10 @@ mod tests {
         let now = 1_800_000_000;
         let claims = LicenseLeaseClaims {
             iss: DEFAULT_API_BASE_URL.into(),
-            device_id: Uuid::now_v7(),
+            station_id: Uuid::now_v7(),
+            station_code: "MS-OUT001".into(),
             tenant_id: Uuid::now_v7(),
             outlet_id: Uuid::now_v7(),
-            device_role: DeviceRole::MasterPc,
             status: LicenseStatus::Active,
             plan_code: Some("YEARLY".into()),
             plan_name: Some("Yearly Plan (1 Month Free)".into()),
@@ -383,7 +362,7 @@ mod tests {
                 &LeaseEvalInput {
                     lease_jwt: &jwt,
                     device_status: "ACTIVE",
-                    expected_device_id: &claims.device_id.to_string(),
+                    expected_station_id: &claims.station_id.to_string(),
                     expected_tenant_id: &claims.tenant_id.to_string(),
                     expected_outlet_id: &claims.outlet_id.to_string(),
                     last_seen_wall_utc: now,
@@ -399,7 +378,7 @@ mod tests {
                 &LeaseEvalInput {
                     lease_jwt: &jwt,
                     device_status: "ACTIVE",
-                    expected_device_id: &Uuid::now_v7().to_string(),
+                    expected_station_id: &Uuid::now_v7().to_string(),
                     expected_tenant_id: &claims.tenant_id.to_string(),
                     expected_outlet_id: &claims.outlet_id.to_string(),
                     last_seen_wall_utc: now,
@@ -419,9 +398,5 @@ mod tests {
             merged.get(PINNED_SERVER_KID).unwrap().to_bytes(),
             verifying_key_from_b64(PINNED_SERVER_PUBKEY_B64).unwrap().to_bytes()
         );
-
-        assert!(is_valid_sync_code_format("ABCD-EFGH-JKLM"));
-        assert!(!is_valid_sync_code_format("0BCD-EFGH-JKLM"));
-        assert!(!is_valid_sync_code_format("ABCD-EFGH"));
     }
 }

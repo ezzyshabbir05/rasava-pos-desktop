@@ -235,34 +235,42 @@ pub(crate) async fn local_dismiss_print_jobs(State(state): State<AppState>, head
 pub(crate) async fn local_lan_status(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
     require_bridge_token(&headers, &state.bridge_token)?;
     let ip = detect_lan_ip();
-    let pin = state.db.get_lan_pairing_pin(Utc::now().timestamp());
-    let qr = pin.as_ref().and_then(|p| {
-        p.get("pin_code")
-            .and_then(|c| c.as_str())
-            .map(|c| format!("rasava-lan://{ip}:{}/pair?pin={c}", state.lan_port))
-    });
+    let actual_port = state.lan_port.load(std::sync::atomic::Ordering::Relaxed);
+    let lan_active = actual_port > 0;
+    let display_port = if lan_active { actual_port } else { state.lan_preferred_port };
+    let pairing = state.db.get_lan_pairing_code(Utc::now().timestamp());
     Ok(Json(json!({
+        "lan_active": lan_active,
         "lan_ip": ip,
-        "lan_port": state.lan_port,
-        "pairing": pin,
-        "qr_payload": qr,
+        "lan_port": display_port,
+        "pairing": pairing,
+        "mdns": state.mdns.status(),
         "clients": state.db.list_lan_clients(),
     })))
 }
 
-pub(crate) async fn local_lan_rotate_pin(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
+pub(crate) async fn local_lan_discover(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
     require_bridge_token(&headers, &state.bridge_token)?;
-    let pin = state.db.rotate_lan_pairing_pin(Utc::now().timestamp()).map_err(bad_req)?;
+    let mdns = state.mdns.clone();
+    let masters = tokio::task::spawn_blocking(move || mdns.discover(1800))
+        .await
+        .unwrap_or_default();
+    Ok(Json(json!({ "masters": masters })))
+}
+
+pub(crate) async fn local_lan_rotate_code(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
+    require_bridge_token(&headers, &state.bridge_token)?;
+    let pairing = state.db.rotate_lan_pairing_code(Utc::now().timestamp()).map_err(bad_req)?;
     let ip = detect_lan_ip();
-    let qr = pin
-        .get("pin_code")
-        .and_then(|c| c.as_str())
-        .map(|c| format!("rasava-lan://{ip}:{}/pair?pin={c}", state.lan_port));
+    let actual_port = state.lan_port.load(std::sync::atomic::Ordering::Relaxed);
+    let lan_active = actual_port > 0;
+    let display_port = if lan_active { actual_port } else { state.lan_preferred_port };
     Ok(Json(json!({
+        "lan_active": lan_active,
         "lan_ip": ip,
-        "lan_port": state.lan_port,
-        "pairing": pin,
-        "qr_payload": qr,
+        "lan_port": display_port,
+        "pairing": pairing,
+        "mdns": state.mdns.status(),
     })))
 }
 

@@ -286,7 +286,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
             itemKey={it.id}
             label={
               <HStack gap={1.5} vAlign="start" width="100%">
-                <DietaryIcon type={it.dietary_type} size={14} />
+                <DietaryIcon type={it.dietary_type} size="xsm" />
                 <StackItem size="fill">
                   <VStack gap={0} width="100%">
                     <Text type="body" weight="medium" size="sm" maxLines={2}>
@@ -712,7 +712,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                               itemKey={`${group.id}:${line.id}`}
                               label={
                                 <HStack gap={1.5} vAlign="start" width="100%">
-                                  <DietaryIcon type={line.dietary_type} size={14} />
+                                  <DietaryIcon type={line.dietary_type} size="xsm" />
                                   <StackItem size="fill">
                                     <VStack gap={0} width="100%">
                                       <HStack gap={1} vAlign="center" wrap="wrap">

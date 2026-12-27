@@ -97,8 +97,7 @@ CREATE TABLE IF NOT EXISTS staff_profiles (
   username                TEXT NOT NULL UNIQUE,
   full_name               TEXT NOT NULL,
   role_id                 TEXT NOT NULL,
-  password_hash           TEXT,
-  pin_hash                TEXT,
+  password_hash           TEXT NOT NULL,
   explicit_overrides_json TEXT NOT NULL DEFAULT '[]',
   is_active               INTEGER NOT NULL DEFAULT 1,
   version                 INTEGER NOT NULL DEFAULT 1
@@ -427,8 +426,8 @@ CREATE TABLE IF NOT EXISTS lan_clients (
   last_seen_at INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS lan_pairing_pin (
-  id         INTEGER PRIMARY KEY CHECK (id = 1),
-  pin_code   TEXT NOT NULL,
-  expires_at INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS lan_pairing_code (
+  id           INTEGER PRIMARY KEY CHECK (id = 1),
+  pairing_code TEXT NOT NULL,
+  expires_at   INTEGER NOT NULL
 );

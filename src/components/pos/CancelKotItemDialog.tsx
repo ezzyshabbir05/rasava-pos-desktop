@@ -27,17 +27,22 @@ const FALLBACK_REASONS = [
 export function CancelKotItemDialog({
   target,
   reasons,
-  requireManagerPin = false,
+  requireManagerApproval = false,
   isLoading = false,
   onClose,
   onConfirm,
 }: {
   target: CancelItemTarget | null;
   reasons?: string[];
-  requireManagerPin?: boolean;
+  requireManagerApproval?: boolean;
   isLoading?: boolean;
   onClose: () => void;
-  onConfirm: (payload: { cancelQty: number; reason: string; managerPin?: string }) => void;
+  onConfirm: (payload: {
+    cancelQty: number;
+    reason: string;
+    managerUsername?: string;
+    managerPassword?: string;
+  }) => void;
 }) {
   const presetList = useMemo(
     () => (reasons && reasons.length > 0 ? reasons : FALLBACK_REASONS),
@@ -46,14 +51,16 @@ export function CancelKotItemDialog({
   const [cancelQty, setCancelQty] = useState(1);
   const [selectedReason, setSelectedReason] = useState(presetList[0] ?? 'Guest changed mind');
   const [notes, setNotes] = useState('');
-  const [managerPin, setManagerPin] = useState('');
+  const [managerUsername, setManagerUsername] = useState('');
+  const [managerPassword, setManagerPassword] = useState('');
 
   useEffect(() => {
     if (!target) return;
     setCancelQty(target.maxQty);
     setSelectedReason(presetList[0] ?? 'Guest changed mind');
     setNotes('');
-    setManagerPin('');
+    setManagerUsername('');
+    setManagerPassword('');
   }, [presetList, target]);
 
   if (!target) return null;
@@ -122,15 +129,26 @@ export function CancelKotItemDialog({
 
             <TextInput label="Remarks" isOptional value={notes} onChange={setNotes} width="100%" />
 
-            {requireManagerPin && (
-              <TextInput
-                label="Manager Quick PIN"
-                type="password"
-                placeholder="4–6 digit PIN"
-                value={managerPin}
-                onChange={(v) => setManagerPin(v.replace(/\D+/g, '').slice(0, 6))}
-                width="100%"
-              />
+            {requireManagerApproval && (
+              <VStack gap={2} width="100%">
+                <TextInput
+                  label="Manager Username"
+                  placeholder="e.g. owner"
+                  value={managerUsername}
+                  onChange={setManagerUsername}
+                  width="100%"
+                  isRequired
+                />
+                <TextInput
+                  label="Manager Password"
+                  type="password"
+                  placeholder="Enter manager password"
+                  value={managerPassword}
+                  onChange={setManagerPassword}
+                  width="100%"
+                  isRequired
+                />
+              </VStack>
             )}
           </VStack>
         </LayoutContent>
@@ -141,12 +159,13 @@ export function CancelKotItemDialog({
               label={cancelQty < target.maxQty ? `Void ${cancelQty} of ${target.maxQty}` : 'Confirm Void'}
               variant="destructive"
               isLoading={isLoading}
-              isDisabled={requireManagerPin && managerPin.trim().length < 4}
+              isDisabled={requireManagerApproval && (!managerUsername.trim() || !managerPassword)}
               onClick={() =>
                 onConfirm({
                   cancelQty,
                   reason: combinedReason,
-                  managerPin: managerPin.trim() || undefined,
+                  managerUsername: managerUsername.trim() || undefined,
+                  managerPassword: managerPassword || undefined,
                 })
               }
             />

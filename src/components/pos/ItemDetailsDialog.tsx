@@ -46,7 +46,7 @@ export function ItemDetailsDialog({
         header={
           <HStack justify="between" vAlign="center" paddingInline={4} paddingBlockStart={4} paddingBlockEnd={1}>
             <HStack gap={1.5} vAlign="center">
-              <DietaryIcon type={item.dietary_type} size={16} />
+              <DietaryIcon type={item.dietary_type} size="sm" />
               {item.short_code && <Badge label={item.short_code.toUpperCase()} variant="neutral" />}
             </HStack>
             <HStack gap={1} vAlign="center">

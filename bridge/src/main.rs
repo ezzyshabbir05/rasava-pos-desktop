@@ -3,6 +3,7 @@ mod db;
 mod dpapi;
 mod lan_hub;
 mod lease;
+mod mdns;
 mod ops;
 mod pos;
 mod printer;
@@ -22,7 +23,7 @@ use std::convert::Infallible;
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -31,19 +32,29 @@ use tracing_subscriber::EnvFilter;
 use crate::db::{LocalDb, LocalIdentity, LocalLicense, LocalOutlet};
 use crate::lease::{
     default_trusted_keys, evaluate_offline_state_bound, generate_device_keypair_b64,
-    hardware_fingerprint_hash, is_pinned_server_key_valid, is_valid_sync_code_format,
-    sign_device_pop, verify_license_lease, DeviceRole, LeaseEvalInput, DEFAULT_API_BASE_URL,
+    hardware_fingerprint_hash, is_pinned_server_key_valid, verify_license_lease,
+    LeaseEvalInput, DEFAULT_API_BASE_URL,
 };
-use crate::staff::{local_staff_login, local_staff_logout, local_staff_pin_verify};
+use crate::lan_hub::LanPairRateLimiter;
+use crate::mdns::MdnsManager;
+use crate::staff::{local_staff_login, local_staff_logout, local_staff_verify_approval};
 use crate::sync::{
-    perform_delta_pull, perform_heartbeat, spawn_background_daemon, spawn_realtime_sse_daemon,
-    CloudErrorEnvelope, CloudOutletSnapshot,
+    build_signed_station_request, perform_delta_pull, perform_heartbeat, spawn_background_daemon,
+    spawn_realtime_sse_daemon, CloudErrorEnvelope, CloudOutletSnapshot,
 };
 
+pub(crate) const DEFAULT_LAN_PORT: u16 = 47890;
 pub(crate) const HEARTBEAT_INTERVAL_LIVE_SECS: u64 = 15 * 60;
 pub(crate) const HEARTBEAT_INTERVAL_FALLBACK_SECS: u64 = 5 * 60;
 pub(crate) const DAILY_BACKUP_INTERVAL_SECS: i64 = 24 * 3600;
 pub(crate) const BACKUP_KEEP_COUNT: usize = 7;
+
+#[derive(Clone)]
+pub(crate) struct PendingPairingSession {
+    pub privkey_b64: String,
+    pub pubkey_b64: String,
+    pub poll_secret: String,
+}
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -51,7 +62,11 @@ pub(crate) struct AppState {
     pub http: reqwest::Client,
     pub sse_http: reqwest::Client,
     pub bridge_token: String,
-    pub lan_port: u16,
+    pub lan_preferred_port: u16,
+    pub lan_port: Arc<AtomicU16>,
+    pub lan_hub_handle: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    pub lan_pair_limiter: Arc<LanPairRateLimiter>,
+    pub mdns: Arc<MdnsManager>,
     pub backup_dir: PathBuf,
     pub db_integrity: String,
     pub clock_skew_secs: Arc<AtomicI64>,
@@ -59,6 +74,7 @@ pub(crate) struct AppState {
     pub cloud_reachable: Arc<AtomicBool>,
     pub last_sync_error: Arc<RwLock<Option<String>>>,
     pub app_update: Arc<RwLock<serde_json::Value>>,
+    pub pending_pairing: Arc<RwLock<Option<PendingPairingSession>>>,
     pub local_events: broadcast::Sender<serde_json::Value>,
     pub heartbeat_lock: Arc<tokio::sync::Mutex<()>>,
     pub delta_pull_lock: Arc<tokio::sync::Mutex<()>>,
@@ -97,17 +113,37 @@ impl AppState {
 }
 
 #[derive(Debug, Deserialize)]
-struct CloudPairResponse {
-    device_id: String,
-    device_code: String,
-    device_name: String,
-    device_role: String,
-    device_token: String,
-    server_ed25519_kid: String,
-    server_ed25519_pubkey_b64: String,
-    outlet: CloudOutletSnapshot,
-    license_lease_jwt: String,
-    server_time_utc: DateTime<Utc>,
+struct CloudPairingInitResponse {
+    user_code: String,
+    poll_secret: String,
+    verify_url: String,
+    expires_at: DateTime<Utc>,
+    poll_interval_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudPairingPollResponse {
+    status: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    station_id: Option<String>,
+    #[serde(default)]
+    station_code: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    station_token: Option<String>,
+    #[serde(default)]
+    server_ed25519_kid: Option<String>,
+    #[serde(default)]
+    server_ed25519_pubkey_b64: Option<String>,
+    #[serde(default)]
+    outlet: Option<CloudOutletSnapshot>,
+    #[serde(default)]
+    license_lease_jwt: Option<String>,
+    #[serde(default)]
+    server_time_utc: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,14 +152,8 @@ struct LocalUnlinkRequest {
     force_offline: bool,
 }
 
-#[derive(Debug, Deserialize)]
-struct LocalPreviewRequest {
-    sync_code: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct LocalPairRequest {
-    sync_code: String,
+#[derive(Debug, Deserialize, Default)]
+struct LocalPairingStartRequest {
     os_info: Option<String>,
     app_version: Option<String>,
 }
@@ -177,7 +207,7 @@ fn build_status_payload(state: &AppState) -> serde_json::Value {
         &LeaseEvalInput {
             lease_jwt: &lic.license_lease_jwt,
             device_status: &ident.device_status,
-            expected_device_id: &ident.device_id,
+            expected_station_id: &ident.device_id,
             expected_tenant_id: &ident.tenant_id,
             expected_outlet_id: &ident.outlet_id,
             last_seen_wall_utc: lic.last_seen_wall_utc,
@@ -227,7 +257,8 @@ fn build_status_payload(state: &AppState) -> serde_json::Value {
         "device": {
             "device_id": ident.device_id, "device_code": ident.device_code,
             "device_name": ident.device_name, "device_role": ident.device_role,
-            "device_status": ident.device_status, "paired_at": ident.paired_at,
+            "device_status": ident.device_status,
+            "paired_at": ident.paired_at,
         },
         "outlet": outlet,
         "license": {
@@ -259,29 +290,51 @@ async fn local_config(
     Ok(Json(state.db.load_config_payload()))
 }
 
-async fn local_pair_preview(
+async fn local_pairing_start(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<LocalPreviewRequest>,
+    body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<BridgeError>)> {
     require_bridge_token(&headers, &state.bridge_token)?;
-    let sync_code = req.sync_code.trim();
-    if !is_valid_sync_code_format(sync_code) {
+    let req: LocalPairingStartRequest = if body.is_empty() {
+        LocalPairingStartRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    if state
+        .db
+        .load_identity()
+        .ok()
+        .flatten()
+        .is_some_and(|existing| existing.device_status == "ACTIVE")
+    {
         return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            "SYNC_CODE_INVALID_FORMAT",
-            "Sync Code must be 12 characters (XXXX-XXXX-XXXX) without 0, O, 1, or I.",
+            StatusCode::CONFLICT,
+            "ALREADY_PAIRED",
+            "This PC is already linked to a Master Station. Unlink it before starting a new link.",
         ));
     }
-    let url = format!("{}/api/v1/devices/pair/preview", DEFAULT_API_BASE_URL.trim_end_matches('/'));
+    let (priv_b64, pub_b64) = generate_device_keypair_b64();
+    let hw_hash = hardware_fingerprint_hash();
+    let hostname = env::var("COMPUTERNAME")
+        .or_else(|_| env::var("HOSTNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let url = format!("{}/api/v1/master-station/pairing/init", DEFAULT_API_BASE_URL.trim_end_matches('/'));
     let resp = state
         .http
         .post(&url)
-        .json(&serde_json::json!({ "sync_code": sync_code }))
+        .json(&serde_json::json!({
+            "device_pubkey_b64": pub_b64,
+            "hardware_id_hash": hw_hash,
+            "hostname": hostname,
+            "os_info": req.os_info,
+            "app_version": req.app_version,
+        }))
         .send()
         .await
         .map_err(|e| {
-            tracing::warn!("cloud pair preview failed: {e}");
+            tracing::warn!("cloud pairing init failed: {e}");
             json_err(
                 StatusCode::BAD_GATEWAY,
                 "CLOUD_UNREACHABLE",
@@ -293,81 +346,143 @@ async fn local_pair_preview(
         let text = resp.text().await.unwrap_or_default();
         let (code, msg) = serde_json::from_str::<CloudErrorEnvelope>(&text)
             .map(|e| (e.error.code, e.error.message))
-            .unwrap_or_else(|_| ("PREVIEW_FAILED".into(), format!("Preview rejected ({status})")));
+            .unwrap_or_else(|_| ("PAIR_INIT_FAILED".into(), format!("Pairing init rejected ({status})")));
         return Err(json_err(status, &code, msg));
     }
-    let data = resp
-        .json::<serde_json::Value>()
+    let init = resp
+        .json::<CloudPairingInitResponse>()
         .await
         .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "BAD_CLOUD_RESPONSE", e.to_string()))?;
-    Ok(Json(data))
+
+    let session = PendingPairingSession {
+        privkey_b64: priv_b64,
+        pubkey_b64: pub_b64,
+        poll_secret: init.poll_secret,
+    };
+    let prev_secret = state
+        .pending_pairing
+        .write()
+        .ok()
+        .and_then(|mut w| w.replace(session))
+        .map(|s| s.poll_secret);
+    if let Some(old_secret) = prev_secret {
+        let cancel_url = format!("{}/api/v1/master-station/pairing/cancel", DEFAULT_API_BASE_URL.trim_end_matches('/'));
+        let http = state.http.clone();
+        tokio::spawn(async move {
+            let _ = http
+                .post(&cancel_url)
+                .json(&serde_json::json!({ "poll_secret": old_secret }))
+                .send()
+                .await;
+        });
+    }
+    Ok(Json(serde_json::json!({
+        "user_code": init.user_code,
+        "verify_url": init.verify_url,
+        "expires_at": init.expires_at,
+        "poll_interval_secs": init.poll_interval_secs,
+        "hostname": hostname,
+    })))
 }
 
-async fn local_pair(
+async fn local_pairing_cancel(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<LocalPairRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<BridgeError>)> {
     require_bridge_token(&headers, &state.bridge_token)?;
-    let sync_code = req.sync_code.trim();
-    if sync_code.is_empty() {
-        return Err(json_err(StatusCode::BAD_REQUEST, "MISSING_FIELDS", "Sync Code is required"));
-    }
-    if !is_valid_sync_code_format(sync_code) {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            "SYNC_CODE_INVALID_FORMAT",
-            "Sync Code must be 12 characters (XXXX-XXXX-XXXX) without 0, O, 1, or I.",
-        ));
-    }
-    if state
-        .db
-        .load_identity()
+    let prev_secret = state
+        .pending_pairing
+        .write()
         .ok()
-        .flatten()
-        .is_some_and(|existing| existing.device_status == "ACTIVE")
-    {
-        return Err(json_err(
-            StatusCode::CONFLICT,
-            "ALREADY_PAIRED",
-            "This PC is already linked to a Master Station. Unlink it before pairing a new Sync Code.",
-        ));
+        .and_then(|mut w| w.take())
+        .map(|s| s.poll_secret);
+    if let Some(poll_secret) = prev_secret {
+        let url = format!("{}/api/v1/master-station/pairing/cancel", DEFAULT_API_BASE_URL.trim_end_matches('/'));
+        let _ = state
+            .http
+            .post(&url)
+            .json(&serde_json::json!({ "poll_secret": poll_secret }))
+            .send()
+            .await;
     }
-    let (priv_b64, pub_b64) = generate_device_keypair_b64();
-    let hw_hash = hardware_fingerprint_hash();
-    let url = format!("{}/api/v1/devices/pair", DEFAULT_API_BASE_URL.trim_end_matches('/'));
-    let now = Utc::now().timestamp();
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
 
-    let resp = state.http.post(&url).json(&serde_json::json!({
-        "sync_code": sync_code,
-        "device_pubkey_b64": pub_b64,
-        "hardware_id_hash": hw_hash,
-        "os_info": req.os_info,
-        "app_version": req.app_version,
-    })).send().await.map_err(|e| {
-        let _ = state.db.add_sync_log("PAIR", "OFFLINE", "Cloud unreachable", now);
-        tracing::warn!("cloud pair request failed: {e}");
-        json_err(
-            StatusCode::BAD_GATEWAY,
-            "CLOUD_UNREACHABLE",
-            "Could not reach Rasava Cloud. Please check your internet connection.",
-        )
-    })?;
+async fn local_pairing_poll(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<BridgeError>)> {
+    require_bridge_token(&headers, &state.bridge_token)?;
+    let session = state
+        .pending_pairing
+        .read()
+        .ok()
+        .and_then(|r| r.clone())
+        .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, "NO_ACTIVE_PAIRING", "Start pairing first."))?;
+
+    let now = Utc::now().timestamp();
+    let url = format!("{}/api/v1/master-station/pairing/poll", DEFAULT_API_BASE_URL.trim_end_matches('/'));
+    let resp = state
+        .http
+        .post(&url)
+        .json(&serde_json::json!({ "poll_secret": session.poll_secret }))
+        .send()
+        .await
+        .map_err(|_| json_err(StatusCode::BAD_GATEWAY, "CLOUD_UNREACHABLE", "Checking connection..."))?;
 
     if !resp.status().is_success() {
         let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_REQUEST);
         let text = resp.text().await.unwrap_or_default();
         let (code, msg) = serde_json::from_str::<CloudErrorEnvelope>(&text)
             .map(|e| (e.error.code, e.error.message))
-            .unwrap_or_else(|_| ("PAIR_FAILED".into(), format!("Pairing rejected ({status})")));
-        let _ = state.db.add_sync_log("PAIR", "ERROR", &msg, now);
+            .unwrap_or_else(|_| ("PAIR_POLL_FAILED".into(), format!("Poll rejected ({status})")));
         return Err(json_err(status, &code, msg));
     }
-
-    let data = resp.json::<CloudPairResponse>().await
+    let data = resp
+        .json::<CloudPairingPollResponse>()
+        .await
         .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "BAD_CLOUD_RESPONSE", e.to_string()))?;
 
-    if !is_pinned_server_key_valid(&data.server_ed25519_kid, &data.server_ed25519_pubkey_b64) {
+    if data.status == "PENDING" {
+        return Ok(Json(serde_json::json!({ "status": "PENDING" })));
+    }
+    if data.status == "REJECTED" || data.status == "EXPIRED" {
+        if let Ok(mut w) = state.pending_pairing.write() {
+            *w = None;
+        }
+        return Ok(Json(serde_json::json!({
+            "status": data.status,
+            "reason": data.reason,
+        })));
+    }
+
+    // APPROVED -> verify pinned server key & Ed25519 lease before saving permanently
+    let (
+        Some(station_id),
+        Some(station_code),
+        Some(display_name),
+        Some(station_token),
+        Some(server_kid),
+        Some(server_pub),
+        Some(outlet_snap),
+        Some(lease_jwt),
+        Some(server_time_utc),
+    ) = (
+        data.station_id,
+        data.station_code,
+        data.display_name,
+        data.station_token,
+        data.server_ed25519_kid,
+        data.server_ed25519_pubkey_b64,
+        data.outlet,
+        data.license_lease_jwt,
+        data.server_time_utc,
+    )
+    else {
+        return Err(json_err(StatusCode::BAD_GATEWAY, "BAD_CLOUD_RESPONSE", "Incomplete pairing response."));
+    };
+
+    if !is_pinned_server_key_valid(&server_kid, &server_pub) {
         let _ = state.db.add_sync_log("PAIR", "ERROR", "Server returned mismatched pinned Ed25519 key", now);
         return Err(json_err(
             StatusCode::BAD_GATEWAY,
@@ -376,57 +491,91 @@ async fn local_pair(
         ));
     }
 
-    let keys = default_trusted_keys(Some(&data.server_ed25519_kid), Some(&data.server_ed25519_pubkey_b64));
-    let (_, claims) = verify_license_lease(&data.license_lease_jwt, &keys).map_err(|e| {
+    let keys = default_trusted_keys(Some(&server_kid), Some(&server_pub));
+    let (_, claims) = verify_license_lease(&lease_jwt, &keys).map_err(|e| {
         let _ = state.db.add_sync_log("PAIR", "ERROR", &e.to_string(), now);
         json_err(StatusCode::BAD_GATEWAY, "LEASE_VERIFY_FAILED", e.to_string())
     })?;
-    if claims.device_id.to_string() != data.device_id
-        || claims.outlet_id.to_string() != data.outlet.outlet_id
-        || claims.tenant_id.to_string() != data.outlet.tenant_id
-        || claims.device_role != DeviceRole::MasterPc
+    if claims.station_id.to_string() != station_id
+        || claims.outlet_id.to_string() != outlet_snap.outlet_id
+        || claims.tenant_id.to_string() != outlet_snap.tenant_id
     {
-        let _ = state.db.add_sync_log("PAIR", "ERROR", "License lease claims did not match paired Master Station identity", now);
         return Err(json_err(
             StatusCode::BAD_GATEWAY,
             "LEASE_IDENTITY_MISMATCH",
-            "Signed lease claims did not match the paired Master Station.",
+            "Signed lease claims did not match the approved Master Station.",
         ));
     }
 
-    let server_ts = data.server_time_utc.timestamp();
+    let server_ts = server_time_utc.timestamp();
     state.clock_skew_secs.store((server_ts - now).abs(), Ordering::Relaxed);
     let ident = LocalIdentity {
-        device_id: data.device_id, tenant_id: data.outlet.tenant_id.clone(), outlet_id: data.outlet.outlet_id.clone(),
-        device_code: data.device_code.clone(), device_name: data.device_name.clone(), device_role: data.device_role,
-        device_status: "ACTIVE".into(), device_privkey_b64: priv_b64, device_pubkey_b64: pub_b64,
-        device_token: data.device_token, server_kid: data.server_ed25519_kid,
-        server_pubkey_b64: data.server_ed25519_pubkey_b64, paired_at: server_ts,
+        device_id: station_id,
+        tenant_id: outlet_snap.tenant_id.clone(),
+        outlet_id: outlet_snap.outlet_id.clone(),
+        device_code: station_code.clone(),
+        device_name: display_name.clone(),
+        device_role: "MASTER_PC".into(),
+        device_status: "ACTIVE".into(),
+        device_privkey_b64: session.privkey_b64,
+        device_pubkey_b64: session.pubkey_b64,
+        device_token: station_token,
+        server_kid,
+        server_pubkey_b64: server_pub,
+        paired_at: server_ts,
     };
     let outlet = LocalOutlet {
-        outlet_id: data.outlet.outlet_id, tenant_id: data.outlet.tenant_id, outlet_code: data.outlet.outlet_code,
-        trade_name: data.outlet.trade_name, legal_name: data.outlet.legal_name, gstin: data.outlet.gstin,
-        gst_state_code: data.outlet.gst_state_code, fssai_number: data.outlet.fssai_number,
-        address_line1: data.outlet.address_line1, city: data.outlet.city, state_name: data.outlet.state_name,
-        pincode: data.outlet.pincode, phone: data.outlet.phone, timezone: data.outlet.timezone,
-        financial_year_start: data.outlet.financial_year_start, day_cutoff_hour: data.outlet.day_cutoff_hour,
+        outlet_id: outlet_snap.outlet_id,
+        tenant_id: outlet_snap.tenant_id,
+        outlet_code: outlet_snap.outlet_code,
+        trade_name: outlet_snap.trade_name,
+        legal_name: outlet_snap.legal_name,
+        gstin: outlet_snap.gstin,
+        gst_state_code: outlet_snap.gst_state_code,
+        fssai_number: outlet_snap.fssai_number,
+        address_line1: outlet_snap.address_line1,
+        city: outlet_snap.city,
+        state_name: outlet_snap.state_name,
+        pincode: outlet_snap.pincode,
+        phone: outlet_snap.phone,
+        timezone: outlet_snap.timezone,
+        financial_year_start: outlet_snap.financial_year_start,
+        day_cutoff_hour: outlet_snap.day_cutoff_hour,
         synced_at: server_ts,
     };
     let lic = LocalLicense {
-        license_lease_jwt: data.license_lease_jwt, plan_code: claims.plan_code, plan_name: claims.plan_name,
-        status: format!("{:?}", claims.status).to_uppercase(), valid_until_utc: claims.valid_until_utc,
-        grace_until_utc: claims.grace_until_utc, license_version: claims.license_version,
-        last_cloud_sync_utc: server_ts, last_seen_wall_utc: server_ts.max(now),
+        license_lease_jwt: lease_jwt,
+        plan_code: claims.plan_code,
+        plan_name: claims.plan_name,
+        status: format!("{:?}", claims.status).to_uppercase(),
+        valid_until_utc: claims.valid_until_utc,
+        grace_until_utc: claims.grace_until_utc,
+        license_version: claims.license_version,
+        last_cloud_sync_utc: server_ts,
+        last_seen_wall_utc: server_ts.max(now),
     };
 
-    state.db.save_pair_state(&ident, &outlet, &lic)
+    state
+        .db
+        .save_pair_state(&ident, &outlet, &lic)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string()))?;
-    let _ = state.db.add_sync_log("PAIR", "SUCCESS", &format!("Paired {} ({}) to {}", data.device_name, data.device_code, outlet.trade_name), server_ts);
+    if let Ok(mut w) = state.pending_pairing.write() {
+        *w = None;
+    }
+    let _ = state.db.add_sync_log(
+        "PAIR",
+        "SUCCESS",
+        &format!("Linked {display_name} ({station_code}) to {}", outlet.trade_name),
+        server_ts,
+    );
+    lan_hub::start_lan_hub(state.clone()).await;
     state.cloud_reachable.store(true, Ordering::Relaxed);
     state.set_last_error(None);
     let _ = perform_delta_pull(&state, true).await;
     state.emit_local("PAIRED");
-    Ok(Json(build_status_payload(&state)))
+    let mut out = build_status_payload(&state);
+    out["status"] = serde_json::json!("APPROVED");
+    Ok(Json(out))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -524,6 +673,8 @@ async fn local_shutdown(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<BridgeError>)> {
     require_bridge_token(&headers, &state.bridge_token)?;
+    lan_hub::stop_lan_hub(&state).await;
+    state.mdns.shutdown();
     state.db.checkpoint_wal();
     tracing::info!("local bridge WAL checkpointed cleanly for shutdown");
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -545,24 +696,23 @@ async fn local_unlink(
         // If already marked REVOKED or UNLINKED, cloud has already invalidated the token;
         // wipe local state immediately even while offline.
         if ident.device_status == "ACTIVE" {
-            let url = format!("{}/api/v1/devices/unlink", DEFAULT_API_BASE_URL.trim_end_matches('/'));
-            let pop_sig = sign_device_pop(&ident.device_privkey_b64, &ident.device_id, now);
-            let mut req_builder = state
-                .http
-                .post(&url)
-                .bearer_auth(&ident.device_token)
-                .header("x-device-timestamp", now.to_string());
-            if let Some(sig) = pop_sig {
-                req_builder = req_builder.header("x-device-signature", sig);
-            }
-            let cloud_ok = match req_builder.send().await {
-                Ok(r) => {
-                    r.status().is_success()
-                        || r.status() == reqwest::StatusCode::FORBIDDEN
-                        || r.status() == reqwest::StatusCode::UNAUTHORIZED
-                        || r.status() == reqwest::StatusCode::NOT_FOUND
-                }
-                Err(_) => false,
+            let cloud_ok = match build_signed_station_request(
+                &state.http,
+                reqwest::Method::POST,
+                "/api/v1/master-station/unlink",
+                &ident,
+                now,
+            ) {
+                Some(req_builder) => match req_builder.send().await {
+                    Ok(r) => {
+                        r.status().is_success()
+                            || r.status() == reqwest::StatusCode::FORBIDDEN
+                            || r.status() == reqwest::StatusCode::UNAUTHORIZED
+                            || r.status() == reqwest::StatusCode::NOT_FOUND
+                    }
+                    Err(_) => false,
+                },
+                None => false,
             };
             if !cloud_ok && !req.force_offline {
                 return Err(json_err(
@@ -575,6 +725,7 @@ async fn local_unlink(
     }
     state.db.wipe_pairing()
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string()))?;
+    lan_hub::stop_lan_hub(&state).await;
     state.realtime_connected.store(false, Ordering::Relaxed);
     let _ = state.db.add_sync_log("UNLINK", "SUCCESS", "Device unlinked locally", now);
     state.emit_local("UNLINKED");
@@ -614,7 +765,7 @@ async fn main() -> Result<()> {
 
     let args: Vec<String> = env::args().collect();
     let port: u16 = parse_arg(&args, "--port").and_then(|s| s.parse().ok()).unwrap_or(17890);
-    let lan_port: u16 = parse_arg(&args, "--lan-port").and_then(|s| s.parse().ok()).unwrap_or(7000);
+    let lan_preferred_port: u16 = parse_arg(&args, "--lan-port").and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_LAN_PORT);
     let bridge_token = parse_arg(&args, "--token").unwrap_or_else(|| "dev-local-token".into());
     let data_dir = parse_arg(&args, "--data-dir").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("./rasava-local-data"));
 
@@ -625,13 +776,18 @@ async fn main() -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(12)).build()?;
     let sse_http = reqwest::Client::builder().connect_timeout(Duration::from_secs(12)).build()?;
     let (local_events_tx, _) = broadcast::channel(64);
+    let mdns = Arc::new(MdnsManager::new());
 
     let state = AppState {
         db: db.clone(),
         http,
         sse_http,
         bridge_token,
-        lan_port,
+        lan_preferred_port,
+        lan_port: Arc::new(AtomicU16::new(0)),
+        lan_hub_handle: Arc::new(tokio::sync::Mutex::new(None)),
+        lan_pair_limiter: Arc::new(LanPairRateLimiter::default()),
+        mdns: mdns.clone(),
         backup_dir,
         db_integrity,
         clock_skew_secs: Arc::new(AtomicI64::new(0)),
@@ -639,6 +795,7 @@ async fn main() -> Result<()> {
         cloud_reachable: Arc::new(AtomicBool::new(false)),
         last_sync_error: Arc::new(RwLock::new(None)),
         app_update: Arc::new(RwLock::new(serde_json::json!({ "status": "OK" }))),
+        pending_pairing: Arc::new(RwLock::new(None)),
         local_events: local_events_tx,
         heartbeat_lock: Arc::new(tokio::sync::Mutex::new(())),
         delta_pull_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -647,7 +804,9 @@ async fn main() -> Result<()> {
     spawn_realtime_sse_daemon(state.clone());
     sync::spawn_outbox_flusher(state.clone());
     printer::spawn_print_worker(state.clone());
-    lan_hub::spawn_lan_hub(state.clone(), lan_port);
+    if db.load_identity().ok().flatten().is_some_and(|i| i.device_status == "ACTIVE") {
+        lan_hub::start_lan_hub(state.clone()).await;
+    }
 
     let app = Router::new()
         .route("/local/health", get(local_health))
@@ -696,15 +855,17 @@ async fn main() -> Result<()> {
         .route("/local/print-jobs/retry", post(ops::local_retry_print_jobs))
         .route("/local/print-jobs/dismiss", post(ops::local_dismiss_print_jobs))
         .route("/local/lan/status", get(ops::local_lan_status))
-        .route("/local/lan/pin", post(ops::local_lan_rotate_pin))
+        .route("/local/lan/discover", get(ops::local_lan_discover))
+        .route("/local/lan/code", post(ops::local_lan_rotate_code))
         .route("/local/lan/clients/{id}/revoke", post(ops::local_lan_revoke_client))
         .route("/local/staff/login", post(local_staff_login))
-        .route("/local/staff/pin-switch", post(local_staff_login))
-        .route("/local/staff/pin-verify", post(local_staff_pin_verify))
+        .route("/local/staff/switch", post(local_staff_login))
+        .route("/local/staff/verify-approval", post(local_staff_verify_approval))
         .route("/local/staff/logout", post(local_staff_logout))
         .route("/local/events", get(local_events))
-        .route("/local/pair/preview", post(local_pair_preview))
-        .route("/local/pair", post(local_pair))
+        .route("/local/pairing/start", post(local_pairing_start))
+        .route("/local/pairing/poll", post(local_pairing_poll))
+        .route("/local/pairing/cancel", post(local_pairing_cancel))
         .route("/local/sync", post(local_sync))
         .route("/local/sync-logs", get(local_sync_logs))
         .route("/local/backup", post(local_backup))

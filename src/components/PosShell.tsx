@@ -11,7 +11,7 @@ import {
   DropdownMenuItem,
 } from '@astryxdesign/core/DropdownMenu';
 import { Icon } from '@astryxdesign/core/Icon';
-import { HStack, Layout, LayoutContent, LayoutFooter, VStack } from '@astryxdesign/core/Layout';
+import { HStack, Layout, LayoutContent, LayoutFooter, StackItem, VStack } from '@astryxdesign/core/Layout';
 import {
   SideNav,
   SideNavItem,
@@ -161,10 +161,11 @@ function UserFooterMenu({
   const { mode, toggleMode } = useThemeMode();
   const renderMode = useSideNavRenderMode();
   const { isCollapsed } = useSideNavCollapse();
-  const [pinOpen, setPinOpen] = useState(false);
-  const [pin, setPin] = useState('');
-  const [pinErr, setPinErr] = useState<string | null>(null);
-  const [pinBusy, setPinBusy] = useState(false);
+  const [switchOpen, setSwitchOpen] = useState(false);
+  const [switchUser, setSwitchUser] = useState('');
+  const [switchPass, setSwitchPass] = useState('');
+  const [switchErr, setSwitchErr] = useState<string | null>(null);
+  const [switchBusy, setSwitchBusy] = useState(false);
 
   const placement =
     renderMode === 'topbar' ? 'below' : renderMode === 'default' && isCollapsed ? 'end' : 'above';
@@ -173,26 +174,27 @@ function UserFooterMenu({
 
   const displayName = session?.name || deviceName || outletName;
 
-  async function handleSwitchPin(e: FormEvent) {
+  async function handleSwitchOperator(e: FormEvent) {
     e.preventDefault();
-    if (!electron || pin.trim().length < 4) return;
-    setPinBusy(true);
-    setPinErr(null);
+    if (!electron || !switchUser.trim() || !switchPass) return;
+    setSwitchBusy(true);
+    setSwitchErr(null);
     try {
-      const res = await electron.bridge<StaffSession>('/local/staff/pin-switch', {
+      const res = await electron.bridge<StaffSession>('/local/staff/switch', {
         method: 'POST',
-        body: { pin: pin.trim() },
+        body: { username: switchUser.trim(), password: switchPass },
       });
       if (!res.ok || !res.data) {
-        setPinErr(res.error?.message || 'Invalid staff PIN.');
+        setSwitchErr(res.error?.message || 'Invalid staff credentials.');
         return;
       }
       onSessionChanged(res.data);
-      setPin('');
-      setPinOpen(false);
+      setSwitchUser('');
+      setSwitchPass('');
+      setSwitchOpen(false);
       toast({ type: 'info', body: `Switched operator to ${res.data.name} (${res.data.role_name})` });
     } finally {
-      setPinBusy(false);
+      setSwitchBusy(false);
     }
   }
 
@@ -208,28 +210,31 @@ function UserFooterMenu({
         header={
           <HStack gap={3} vAlign="center" paddingInline={2} paddingBlock={1.5}>
             <Avatar name={displayName} size={40} shape="circle" />
-            <VStack gap={0.5} style={{ minWidth: 0, flex: 1 }}>
-              <HStack gap={1.5} vAlign="center">
-                <Text type="body" weight="semibold" maxLines={1}>
-                  {displayName}
+            <StackItem size="fill">
+              <VStack gap={0.5}>
+                <HStack gap={1.5} vAlign="center">
+                  <Text type="body" weight="semibold" maxLines={1}>
+                    {displayName}
+                  </Text>
+                  {session && <Badge label={session.role_name} variant="info" />}
+                </HStack>
+                <Text type="label" color="secondary" maxLines={1}>
+                  {outletName} · {deviceCode}
                 </Text>
-                {session && <Badge label={session.role_name} variant="info" />}
-              </HStack>
-              <Text type="label" color="secondary" maxLines={1}>
-                {outletName} · {deviceCode}
-              </Text>
-            </VStack>
+              </VStack>
+            </StackItem>
           </HStack>
         }
       >
         <DropdownMenuDivider />
         <DropdownMenuItem
           icon={KeyRound}
-          label="Switch Staff (PIN)"
+          label="Switch Operator"
           onClick={() => {
-            setPin('');
-            setPinErr(null);
-            setPinOpen(true);
+            setSwitchUser('');
+            setSwitchPass('');
+            setSwitchErr(null);
+            setSwitchOpen(true);
           }}
         />
         <DropdownMenuItem icon={RefreshCw} label="Sync Cloud Now" onClick={onSyncNow} />
@@ -246,39 +251,53 @@ function UserFooterMenu({
         )}
       </DropdownMenu>
 
-      <Dialog isOpen={pinOpen} onOpenChange={(o) => !o && setPinOpen(false)} purpose="form" width={380}>
-        <form onSubmit={handleSwitchPin}>
+      <Dialog isOpen={switchOpen} onOpenChange={(o) => !o && setSwitchOpen(false)} purpose="form" width={400}>
+        <form onSubmit={handleSwitchOperator}>
           <Layout height="auto">
             <DialogHeader
-              title="Switch Active Staff (PIN)"
+              title="Switch Active Operator"
               subtitle="Attribute orders, bills, and permissions to your staff account."
-              onOpenChange={(o) => !o && setPinOpen(false)}
+              onOpenChange={(o) => !o && setSwitchOpen(false)}
               hasDivider
             />
             <LayoutContent padding={4}>
-              <TextInput
-                label="Staff PIN (4–6 digits)"
-                type="password"
-                placeholder="Enter staff PIN"
-                value={pin}
-                onChange={(v) => {
-                  setPin(v.replace(/\D+/g, '').slice(0, 6));
-                  setPinErr(null);
-                }}
-                status={pinErr ? { type: 'error', message: pinErr } : undefined}
-                width="100%"
-              />
+              <VStack gap={3} width="100%">
+                <TextInput
+                  label="Username"
+                  placeholder="e.g. rahul"
+                  value={switchUser}
+                  onChange={(v) => {
+                    setSwitchUser(v);
+                    setSwitchErr(null);
+                  }}
+                  width="100%"
+                  isRequired
+                />
+                <TextInput
+                  label="Password"
+                  type="password"
+                  placeholder="Enter password"
+                  value={switchPass}
+                  onChange={(v) => {
+                    setSwitchPass(v);
+                    setSwitchErr(null);
+                  }}
+                  status={switchErr ? { type: 'error', message: switchErr } : undefined}
+                  width="100%"
+                  isRequired
+                />
+              </VStack>
             </LayoutContent>
             <LayoutFooter padding={4} hasDivider>
               <HStack justify="end" gap={2} width="100%">
-                <Button label="Cancel" variant="ghost" size="sm" onClick={() => setPinOpen(false)} />
+                <Button label="Cancel" variant="ghost" size="sm" onClick={() => setSwitchOpen(false)} />
                 <Button
                   label="Switch Operator"
                   variant="primary"
                   size="sm"
                   type="submit"
-                  isLoading={pinBusy}
-                  isDisabled={pin.trim().length < 4}
+                  isLoading={switchBusy}
+                  isDisabled={!switchUser.trim() || !switchPass}
                 />
               </HStack>
             </LayoutFooter>

@@ -67,17 +67,35 @@ export interface LocalStatus {
   };
 }
 
-export interface PairPreview {
-  outlet_id: string;
+export interface PairingSessionInfo {
+  user_code: string;
+  verify_url: string;
+  expires_at: string;
+  poll_interval_secs: number;
+  hostname?: string | null;
+}
+
+export interface DiscoveredMaster {
+  instance_name: string;
+  outlet_name: string;
   outlet_code: string;
-  trade_name: string;
-  city: string;
-  state_name: string;
-  device_code: string;
-  device_name: string;
-  role: string;
-  is_transfer: boolean;
-  replaces_device_code?: string | null;
+  station_code: string;
+  ip: string;
+  port: number;
+  base_url: string;
+  version: string;
+}
+
+export interface MdnsStatus {
+  active: boolean;
+  available: boolean;
+  service_type: string;
+  instance_name: string | null;
+}
+
+export interface PairingPollResult {
+  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED';
+  reason?: string | null;
 }
 
 export interface LocalConfig {
@@ -90,9 +108,9 @@ export interface LocalConfig {
     kot_prefix: string;
     kds_warning_min: number;
     kds_overdue_min: number;
-    require_manager_pin_for_cancel: boolean;
-    require_manager_pin_for_reprint: boolean;
-    require_manager_pin_for_discount_bps?: number;
+    require_manager_approval_for_cancel: boolean;
+    require_manager_approval_for_reprint: boolean;
+    require_manager_approval_for_discount_bps?: number;
   } | null;
   tax_groups: Array<{ id: string; name: string; tax_regime: string }>;
   kitchen_stations: Array<{ id: string; code: string; name: string }>;

@@ -58,7 +58,7 @@ import { getChannelLabel } from '../../lib/presenters.ts';
 import { CancelKotItemDialog, type CancelItemTarget } from './CancelKotItemDialog.tsx';
 import { ItemCustomizeDialog } from './ItemCustomizeDialog.tsx';
 import { ItemDetailsDialog, type ExtendedMenuItem } from './ItemDetailsDialog.tsx';
-import { ManagerPinDialog } from './ManagerPinDialog.tsx';
+import { ManagerApprovalDialog } from './ManagerApprovalDialog.tsx';
 import { OrderBillingPanel } from './OrderBillingPanel.tsx';
 import { ReceiptPreviewDialog } from './ReceiptPreviewDialog.tsx';
 import { SettlePaymentDialog } from './SettlePaymentDialog.tsx';
@@ -144,7 +144,7 @@ const PosMenuItemCard = memo(function PosMenuItemCard({
         <VStack gap={0.5} width="100%">
           <HStack justify="between" vAlign="center" width="100%" gap={1}>
             <HStack gap={1.5} vAlign="center">
-              <DietaryIcon type={item.dietary_type} size={14} />
+              <DietaryIcon type={item.dietary_type} size="xsm" />
               {item.short_code && (
                 <Text type="supporting" size="xsm" color="secondary" weight="semibold" hasTabularNumbers>
                   {item.short_code.toUpperCase()}
@@ -980,19 +980,26 @@ export function PosOrderWorkspace({
 
       <CancelKotItemDialog
         target={cancelTarget}
-        requireManagerPin={requirePinForCancel}
+        requireManagerApproval={requirePinForCancel}
         isLoading={busy}
         onClose={() => setCancelTarget(null)}
-        onConfirm={async ({ cancelQty, reason, managerPin }) => {
+        onConfirm={async ({ cancelQty, reason, managerUsername, managerPassword }) => {
           if (!electron || !cancelTarget) return;
           let approver: string | undefined;
           if (requirePinForCancel) {
-            const verify = await electron.bridge<{ name: string; role_name: string }>('/local/staff/pin-verify', {
-              method: 'POST',
-              body: { pin: managerPin, required_permission: 'pos.void_item' },
-            });
+            const verify = await electron.bridge<{ name: string; role_name: string }>(
+              '/local/staff/verify-approval',
+              {
+                method: 'POST',
+                body: {
+                  username: managerUsername,
+                  password: managerPassword,
+                  required_permission: 'pos.void_item',
+                },
+              },
+            );
             if (!verify.ok || !verify.data) {
-              toast({ type: 'error', body: verify.error?.message || 'Manager PIN rejected' });
+              toast({ type: 'error', body: verify.error?.message || 'Manager approval denied' });
               return;
             }
             approver = `${verify.data.name} (${verify.data.role_name})`;
@@ -1137,7 +1144,7 @@ export function PosOrderWorkspace({
         />
       </FormDialog>
 
-      <ManagerPinDialog
+      <ManagerApprovalDialog
         isOpen={Boolean(pinAction)}
         title={pinAction?.title}
         onClose={() => setPinAction(null)}

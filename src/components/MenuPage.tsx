@@ -109,7 +109,7 @@ export function MenuPage({
         const overrideCount = menu.price_overrides.filter((p) => p.item_id === i.id).length;
         return (
           <HStack gap={2} vAlign="start">
-            <DietaryIcon type={i.dietary_type} size={14} />
+            <DietaryIcon type={i.dietary_type} size="xsm" />
             <StackItem size="fill">
               <VStack gap={0.5} width="100%">
                 <HStack gap={1.5} vAlign="center" wrap="wrap">

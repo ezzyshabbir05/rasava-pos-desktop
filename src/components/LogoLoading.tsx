@@ -18,7 +18,6 @@ export function LogoLoading({ label = 'Starting Rasava Orbit...' }: { label?: st
           role="img"
           width={size}
           height={size * 2}
-          style={{ display: 'block', flexShrink: 0, pointerEvents: 'none' }}
         >
           <defs>
             <linearGradient id={`rasava-shimmer-${gradientId}`} x1="-150%" y1="0%" x2="50%" y2="35%">

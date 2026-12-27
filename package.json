@@ -48,13 +48,6 @@
           "rasava-pos-bridge.exe",
           "rasava-pos-bridge"
         ]
-      },
-      {
-        "from": "scripts",
-        "to": "scripts",
-        "filter": [
-          "allow-lan-firewall.ps1"
-        ]
       }
     ],
     "win": {
@@ -62,7 +55,7 @@
     },
     "nsis": {
       "oneClick": false,
-      "perMachine": false,
+      "perMachine": true,
       "allowToChangeInstallationDirectory": true,
       "include": "build/installer.nsh"
     }
