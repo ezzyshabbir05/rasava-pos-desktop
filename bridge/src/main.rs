@@ -138,8 +138,6 @@ struct CloudPairingPollResponse {
     #[serde(default)]
     station_code: Option<String>,
     #[serde(default)]
-    display_name: Option<String>,
-    #[serde(default)]
     station_token: Option<String>,
     #[serde(default)]
     server_ed25519_kid: Option<String>,
@@ -465,7 +463,6 @@ async fn local_pairing_poll(
     let (
         Some(station_id),
         Some(station_code),
-        Some(display_name),
         Some(station_token),
         Some(server_kid),
         Some(server_pub),
@@ -475,7 +472,6 @@ async fn local_pairing_poll(
     ) = (
         data.station_id,
         data.station_code,
-        data.display_name,
         data.station_token,
         data.server_ed25519_kid,
         data.server_ed25519_pubkey_b64,
@@ -514,12 +510,20 @@ async fn local_pairing_poll(
 
     let server_ts = server_time_utc.timestamp();
     state.clock_skew_secs.store((server_ts - now).abs(), Ordering::Relaxed);
+    let device_name = state
+        .db
+        .load_identity()
+        .ok()
+        .flatten()
+        .map(|i| i.device_name)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Billing PC".into());
     let ident = LocalIdentity {
         device_id: station_id,
         tenant_id: outlet_snap.tenant_id.clone(),
         outlet_id: outlet_snap.outlet_id.clone(),
         device_code: station_code.clone(),
-        device_name: display_name.clone(),
+        device_name: device_name.clone(),
         device_role: "MASTER_PC".into(),
         device_status: "ACTIVE".into(),
         device_privkey_b64: session.privkey_b64,
@@ -570,7 +574,7 @@ async fn local_pairing_poll(
     let _ = state.db.add_sync_log(
         "PAIR",
         "SUCCESS",
-        &format!("Linked {display_name} ({station_code}) to {}", outlet.trade_name),
+        &format!("Linked {device_name} ({station_code}) to {}", outlet.trade_name),
         server_ts,
     );
     lan_hub::start_lan_hub(state.clone()).await;
