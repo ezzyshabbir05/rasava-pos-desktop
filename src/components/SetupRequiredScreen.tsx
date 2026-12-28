@@ -72,7 +72,7 @@ export function SetupRequiredScreen({
         { label: 'Outlet setup', status: hasStaff ? 'success' : 'warning' },
       ]}
       activeStep={2}
-      footnote="Checking automatically every few seconds once you add a staff account."
+      footnote="Checking automatically once a staff account is added."
       footerStart={
         <Button
           label="Unlink This PC"
@@ -232,7 +232,7 @@ export function SetupLinkedScreen({
         <MetadataListItem label="Menu items synced">
           <Text hasTabularNumbers>{menuCount}</Text>
         </MetadataListItem>
-        <MetadataListItem label="Offline billing">Local database ready</MetadataListItem>
+        <MetadataListItem label="Status">Ready for billing</MetadataListItem>
       </MetadataList>
     </SetupShell>
   );

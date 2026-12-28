@@ -14,7 +14,8 @@ use crate::{
     HEARTBEAT_INTERVAL_FALLBACK_SECS, HEARTBEAT_INTERVAL_LIVE_SECS,
 };
 
-/// Builds a Master Station cloud request with bearer token and Ed25519 Proof-of-Possession headers.
+/// Builds a Master Station cloud request with bearer token, Ed25519 Proof-of-Possession,
+/// protocol version, app version, and correlation request ID headers.
 pub(crate) fn build_signed_station_request(
     client: &reqwest::Client,
     method: reqwest::Method,
@@ -29,7 +30,10 @@ pub(crate) fn build_signed_station_request(
             .request(method, url)
             .bearer_auth(&ident.device_token)
             .header("x-station-timestamp", now.to_string())
-            .header("x-station-signature", pop_sig),
+            .header("x-station-signature", pop_sig)
+            .header(crate::protocol::PROTOCOL_HEADER, crate::protocol::PROTOCOL_VERSION.to_string())
+            .header(crate::protocol::APP_VERSION_HEADER, env!("CARGO_PKG_VERSION"))
+            .header(crate::protocol::REQUEST_ID_HEADER, uuid::Uuid::now_v7().to_string()),
     )
 }
 
@@ -80,7 +84,7 @@ pub(crate) struct CloudOutletSnapshot {
     pub pincode: String,
     pub phone: String,
     pub timezone: String,
-    pub financial_year_start: i64,
+    pub fiscal_year_start_month: i64,
     pub day_cutoff_hour: i64,
 }
 
@@ -154,8 +158,15 @@ pub(crate) async fn flush_pending_availability(state: &AppState) {
             Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND => {
                 let _ = state.db.clear_pending_availability(&target_type, &target_id);
             }
+            Ok(r) if r.status() == reqwest::StatusCode::UPGRADE_REQUIRED => {
+                if let Ok(mut w) = state.app_update.write() {
+                    *w = serde_json::json!({ "status": "REQUIRED" });
+                }
+                state.emit_local("UPDATE_REQUIRED");
+                break;
+            }
             Ok(r) => {
-                tracing::warn!("pending 86 flush returned HTTP {} for {target_type}:{target_id}", r.status());
+                tracing::warn!("pending availability flush returned HTTP {} for {target_type}:{target_id}", r.status());
                 break;
             }
             Err(e) => {
@@ -166,9 +177,16 @@ pub(crate) async fn flush_pending_availability(state: &AppState) {
     }
 }
 
+pub(crate) enum FlushOutcome {
+    Idle,
+    Synced,
+    UpgradeRequired,
+    RetryableError,
+}
+
 /// Drains queued FIFO `sync_outbox` events upstream to `POST /api/v1/master-station/sync/push`.
 /// Quarantined events stay marked for inspection without blocking later orders.
-pub(crate) async fn flush_sync_outbox(state: &AppState) {
+pub(crate) async fn flush_sync_outbox(state: &AppState) -> FlushOutcome {
     let Some(ident) = state
         .db
         .load_identity()
@@ -176,12 +194,13 @@ pub(crate) async fn flush_sync_outbox(state: &AppState) {
         .flatten()
         .filter(|i| i.device_status == "ACTIVE")
     else {
-        return;
+        return FlushOutcome::Idle;
     };
+    let mut any_progressed = false;
     for _ in 0..5 {
         let batch = state.db.pending_outbox_batch(50);
         if batch.is_empty() {
-            return;
+            return if any_progressed { FlushOutcome::Synced } else { FlushOutcome::Idle };
         }
         let now = Utc::now().timestamp();
         let Some(req) = build_signed_station_request(
@@ -191,25 +210,36 @@ pub(crate) async fn flush_sync_outbox(state: &AppState) {
             &ident,
             now,
         ) else {
-            return;
+            return FlushOutcome::RetryableError;
         };
         let resp = match req
-            .json(&serde_json::json!({ "events": batch }))
+            .json(&serde_json::json!({
+                "protocol_version": crate::protocol::PROTOCOL_VERSION,
+                "app_version": env!("CARGO_PKG_VERSION"),
+                "events": batch,
+            }))
             .send()
             .await
         {
             Ok(r) if r.status().is_success() => r,
+            Ok(r) if r.status() == reqwest::StatusCode::UPGRADE_REQUIRED => {
+                if let Ok(mut w) = state.app_update.write() {
+                    *w = serde_json::json!({ "status": "REQUIRED" });
+                }
+                state.emit_local("UPDATE_REQUIRED");
+                return FlushOutcome::UpgradeRequired;
+            }
             Ok(r) => {
                 tracing::warn!("sync outbox push returned HTTP {}", r.status());
-                return;
+                return FlushOutcome::RetryableError;
             }
             Err(e) => {
                 tracing::warn!("sync outbox push paused (offline): {e}");
-                return;
+                return FlushOutcome::RetryableError;
             }
         };
         let Ok(body) = resp.json::<serde_json::Value>().await else {
-            return;
+            return FlushOutcome::RetryableError;
         };
         if let Some(results) = body.get("results").and_then(|v| v.as_array()) {
             let mut progressed = false;
@@ -231,14 +261,16 @@ pub(crate) async fn flush_sync_outbox(state: &AppState) {
                 }
             }
             if progressed {
+                any_progressed = true;
                 state.emit_local("OUTBOX_UPDATED");
             } else {
-                return;
+                return FlushOutcome::RetryableError;
             }
         } else {
-            return;
+            return FlushOutcome::RetryableError;
         }
     }
+    if any_progressed { FlushOutcome::Synced } else { FlushOutcome::Idle }
 }
 
 /// Executes one cloud heartbeat with Ed25519 Proof-of-Possession signature.
@@ -284,6 +316,13 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
             // The server WAS reachable — never falsely report "Offline Mode" for auth, clock, or 4xx/5xx responses.
             state.cloud_reachable.store(true, Ordering::Relaxed);
             state.set_last_error(Some(msg.clone()));
+            if code == "PROTOCOL_UPGRADE_REQUIRED" || status == reqwest::StatusCode::UPGRADE_REQUIRED {
+                if let Ok(mut w) = state.app_update.write() {
+                    *w = serde_json::json!({ "status": "REQUIRED" });
+                }
+                state.emit_local("UPDATE_REQUIRED");
+                return Err(json_err(StatusCode::UPGRADE_REQUIRED, "PROTOCOL_UPGRADE_REQUIRED", msg));
+            }
             if code == "STATION_POP_EXPIRED" {
                 refresh_clock_skew(state).await;
                 let _ = state.db.add_sync_log("HEARTBEAT", "ERROR", &msg, now);
@@ -306,7 +345,7 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
         }
 
         let hb = resp.json::<CloudHeartbeatResponse>().await
-            .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "BAD_CLOUD_RESPONSE", e.to_string()))?;
+            .map_err(|e| crate::error::bad_cloud_response("heartbeat", e))?;
         if let Some(ref rotated_token) = hb.new_station_token
             && let Err(e) = state.db.update_device_token(rotated_token)
         {
@@ -314,7 +353,7 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
         }
         let keys = default_trusted_keys(Some(&ident.server_kid), Some(&ident.server_pubkey_b64));
         let (_, claims) = verify_license_lease(&hb.license_lease_jwt, &keys)
-            .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "LEASE_VERIFY_FAILED", e.to_string()))?;
+            .map_err(crate::error::license_verify_err)?;
         if claims.station_id.to_string() != ident.device_id
             || claims.outlet_id.to_string() != ident.outlet_id
             || claims.tenant_id.to_string() != ident.tenant_id
@@ -352,7 +391,7 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
             gst_state_code: hb.outlet.gst_state_code, fssai_number: hb.outlet.fssai_number,
             address_line1: hb.outlet.address_line1, city: hb.outlet.city, state_name: hb.outlet.state_name,
             pincode: hb.outlet.pincode, phone: hb.outlet.phone, timezone: hb.outlet.timezone,
-            financial_year_start: hb.outlet.financial_year_start, day_cutoff_hour: hb.outlet.day_cutoff_hour,
+            fiscal_year_start_month: hb.outlet.fiscal_year_start_month, day_cutoff_hour: hb.outlet.day_cutoff_hour,
             synced_at: server_ts,
         };
         let lic = LocalLicense {
@@ -362,7 +401,7 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
             last_cloud_sync_utc: server_ts, last_seen_wall_utc: server_ts,
         };
         state.db.update_sync_snapshot(&hb.station_status, &outlet, &lic)
-            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string()))?;
+            .map_err(|e| crate::error::db_err("update_sync_snapshot", e))?;
         let _ = state.db.add_sync_log("HEARTBEAT", "SUCCESS", &format!("Synced license v{} ({})", lic.license_version, hb.station_status), server_ts);
 
         let (local_s, local_st, local_c, local_t) = state.db.load_cursors();
@@ -399,13 +438,14 @@ pub(crate) async fn perform_delta_pull(state: &AppState, force_full: bool) -> Re
         return Ok(false);
     }
     let (local_s, local_st, local_c, local_t) = state.db.load_cursors();
-    let (settings_since, staff_since, catalog_since, tables_since) = if force_full {
-        (0, 0, 0, 0)
+    let local_inv = state.db.get_inventory_cursor();
+    let (settings_since, staff_since, catalog_since, tables_since, inventory_since) = if force_full {
+        (0, 0, 0, 0, 0)
     } else {
-        (local_s, local_st, local_c, local_t)
+        (local_s, local_st, local_c, local_t, local_inv)
     };
     let path = format!(
-        "/api/v1/master-station/sync/pull?settings_since={settings_since}&staff_since={staff_since}&catalog_since={catalog_since}&tables_since={tables_since}"
+        "/api/v1/master-station/sync/pull?settings_since={settings_since}&staff_since={staff_since}&catalog_since={catalog_since}&tables_since={tables_since}&inventory_since={inventory_since}"
     );
     let Some(req) = build_signed_station_request(&state.http, reqwest::Method::GET, &path, &ident, now) else {
         return Ok(false);
@@ -486,6 +526,20 @@ pub(crate) async fn perform_delta_pull(state: &AppState, force_full: bool) -> Re
             Err(e) => {
                 tracing::error!("failed to save tables_bundle locally: {e}");
                 let _ = state.db.add_sync_log("TABLES_SYNC", "ERROR", &format!("Floorplan save failed: {e}"), now);
+            }
+        }
+    }
+    if let Some(ib) = payload.get("inventory_bundle") {
+        match state.db.save_inventory_bundle(ib) {
+            Ok(()) => {
+                if let Some(v) = cursors.and_then(|c| c.get("inventory_version")).and_then(|v| v.as_i64()) {
+                    state.db.save_inventory_cursor(v);
+                }
+                updated = true;
+            }
+            Err(e) => {
+                tracing::error!("failed to save inventory_bundle locally: {e}");
+                let _ = state.db.add_sync_log("INVENTORY_SYNC", "ERROR", &format!("Inventory save failed: {e}"), now);
             }
         }
     }
@@ -630,10 +684,22 @@ pub(crate) fn spawn_background_daemon(state: AppState) {
                     .map(|b| b.created_at)
                     .unwrap_or(0);
                 let now = Utc::now().timestamp();
-                if now - last_backup_ts >= DAILY_BACKUP_INTERVAL_SECS
-                    && let Ok(info) = state.db.create_backup(&state.backup_dir, BACKUP_KEEP_COUNT)
-                {
-                    let _ = state.db.add_sync_log("BACKUP", "SUCCESS", &format!("Auto-backup {}", info.file_name), info.created_at);
+                if now - last_backup_ts >= DAILY_BACKUP_INTERVAL_SECS {
+                    let (pruned_outbox, pruned_prints, pruned_sessions) = state.db.prune_stale_records(now);
+                    if pruned_outbox + pruned_prints + pruned_sessions > 0 {
+                        let _ = state.db.add_sync_log(
+                            "HYGIENE",
+                            "SUCCESS",
+                            &format!("Pruned {pruned_outbox} outbox, {pruned_prints} print jobs, {pruned_sessions} expired sessions"),
+                            now,
+                        );
+                        if state.db.maybe_vacuum() {
+                            tracing::info!("local database vacuumed after pruning");
+                        }
+                    }
+                    if let Ok(info) = state.db.create_backup(&state.backup_dir, BACKUP_KEEP_COUNT) {
+                        let _ = state.db.add_sync_log("BACKUP", "SUCCESS", &format!("Auto-backup {}", info.file_name), info.created_at);
+                    }
                 }
 
                 match perform_heartbeat(&state).await {
@@ -658,15 +724,29 @@ pub(crate) fn spawn_background_daemon(state: AppState) {
     });
 }
 
-/// Flushes queued FIFO outbox events every 30 s while online so closed bills appear on Cloud promptly
-/// instead of waiting up to 15 min for the next SSE heartbeat.
+/// Flushes queued FIFO outbox events every 30 s while online, with exponential backoff + jitter
+/// on transient errors and immediate pause on HTTP 426 (upgrade required).
 pub(crate) fn spawn_outbox_flusher(state: AppState) {
     tokio::spawn(async move {
+        let mut backoff_secs = 30u64;
         loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            tokio::time::sleep(Duration::from_secs(jitter_secs(backoff_secs))).await;
             if state.cloud_reachable.load(Ordering::Relaxed) && state.db.outbox_pending_count() > 0 {
                 flush_pending_availability(&state).await;
-                flush_sync_outbox(&state).await;
+                match flush_sync_outbox(&state).await {
+                    FlushOutcome::Idle | FlushOutcome::Synced => {
+                        backoff_secs = 30;
+                    }
+                    FlushOutcome::RetryableError => {
+                        backoff_secs = (backoff_secs * 2).min(300);
+                    }
+                    FlushOutcome::UpgradeRequired => {
+                        tracing::warn!("outbox flusher paused: application update required");
+                        backoff_secs = 300;
+                    }
+                }
+            } else {
+                backoff_secs = 30;
             }
         }
     });

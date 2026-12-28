@@ -12,7 +12,16 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { useToast } from '@astryxdesign/core/Toast';
 import type { DiscoveredMaster } from '../lib/bridge-types.ts';
-import { formatINR } from '../lib/pos-types.ts';
+import {
+  EMPTY_LOCAL_MENU,
+  getApplicableAddonGroups,
+  getItemPriceLabel,
+  isScheduleActiveNow,
+  type LocalMenuItem,
+  type LocalMenuPayload,
+  type SelectedModifier,
+} from '../lib/pos-types.ts';
+import { ItemCustomizeDialog } from './pos/ItemCustomizeDialog.tsx';
 import { WindowTitleBar } from './WindowTitleBar.tsx';
 
 export interface SecondarySession {
@@ -26,6 +35,28 @@ export interface SecondarySession {
 }
 
 export const DEFAULT_LAN_PORT = 47890;
+export const LAN_PROTOCOL_VERSION = 1;
+
+function newIdempotencyKey(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+async function computeLanSignatureHeaders(
+  token: string,
+  method: string,
+  path: string,
+): Promise<Record<string, string>> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) return {};
+  const ts = Math.floor(Date.now() / 1000).toString();
+  const data = new TextEncoder().encode(`${token}.${ts}.${method.toUpperCase()}.${path}`);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  const sig = Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return { 'X-Rasava-Lan-Ts': ts, 'X-Rasava-Lan-Sig': sig };
+}
 
 export function normalizeLanBaseUrl(raw: string): string {
   let trimmed = raw.trim().replace(/\/+$/, '');
@@ -58,8 +89,9 @@ export function isValidSecondarySession(value: unknown): value is SecondarySessi
 
 interface LanTable {
   id: string;
+  section_id?: string;
   table_code: string;
-  capacity: number;
+  seat_capacity: number;
 }
 
 interface LanOrderSummary {
@@ -73,26 +105,18 @@ interface LanOrderSummary {
 interface LanOrderDetail {
   id: string;
   order_number: string;
+  table_id?: string | null;
   table_code: string | null;
-  items: Array<{ id: string; item_name: string; qty_thousandths: number; kot_status: string }>;
-}
-
-interface LanMenuItem {
-  id: string;
-  name: string;
-  base_price_minor: number;
-  has_variations?: boolean;
-  is_active: boolean;
-  is_available: boolean;
+  items: Array<{ id: string; item_name: string; variation_name?: string | null; quantity_thousandths: number; kitchen_status: string }>;
 }
 
 interface LanKot {
   id: string;
   kot_number: string;
-  kds_status: string;
+  kitchen_status: string;
   table_code?: string | null;
-  channel_code?: string | null;
-  items_json: Array<{ item_name: string; qty_delta_th?: number }>;
+  order_channel_code?: string | null;
+  items: Array<{ item_name: string; qty_delta_th?: number }>;
 }
 
 const ROLE_LABELS: Record<SecondarySession['role'], string> = {
@@ -115,37 +139,73 @@ export function SecondaryTerminalView({
   const [tab, setTab] = useState<'tables' | 'kots'>(isKdsOnly ? 'kots' : 'tables');
   const [online, setOnline] = useState(true);
   const [recovering, setRecovering] = useState(false);
+  const [upgradeRequired, setUpgradeRequired] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [itemNote, setItemNote] = useState('');
 
   const [tables, setTables] = useState<LanTable[]>([]);
   const [orders, setOrders] = useState<LanOrderSummary[]>([]);
-  const [menuItems, setMenuItems] = useState<LanMenuItem[]>([]);
+  const [menuPayload, setMenuPayload] = useState<LocalMenuPayload>(EMPTY_LOCAL_MENU);
+  const [customItem, setCustomItem] = useState<LocalMenuItem | null>(null);
   const [kots, setKots] = useState<LanKot[]>([]);
   const [activeOrder, setActiveOrder] = useState<LanOrderDetail | null>(null);
 
   const activeOrderIdRef = useRef<string | null>(null);
   activeOrderIdRef.current = activeOrder?.id ?? null;
+  const lastEventSeqRef = useRef<number>(0);
+  // Persists Idempotency-Keys across retries for each logical action until it succeeds.
+  const pendingKeysRef = useRef<Map<string, string>>(new Map());
+
+  const getPendingKey = useCallback((actionSignature: string): string => {
+    let key = pendingKeysRef.current.get(actionSignature);
+    if (!key) {
+      key = newIdempotencyKey();
+      pendingKeysRef.current.set(actionSignature, key);
+    }
+    return key;
+  }, []);
+
+  const clearPendingKey = useCallback((actionSignature: string) => {
+    pendingKeysRef.current.delete(actionSignature);
+  }, []);
 
   const lanFetch = useCallback(
-    async <T,>(path: string, init?: RequestInit): Promise<T> => {
+    async <T,>(path: string, init?: RequestInit & { idempotencyKey?: string }): Promise<T> => {
+      const { idempotencyKey, ...rest } = init ?? {};
+      const method = (rest.method ?? 'GET').toUpperCase();
+      const sigHeaders = await computeLanSignatureHeaders(session.lanToken, method, path);
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.lanToken}`,
+        'X-Rasava-Protocol': String(LAN_PROTOCOL_VERSION),
+        ...sigHeaders,
+      };
+      if (idempotencyKey) {
+        headers['Idempotency-Key'] = idempotencyKey;
+      }
       const res = await fetch(`${session.baseUrl}${path}`, {
-        ...init,
+        ...rest,
         headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${session.lanToken}`,
-          ...(init?.headers ?? {}),
+          ...headers,
+          ...((rest.headers as Record<string, string> | undefined) ?? {}),
         },
+        signal: rest.signal ?? AbortSignal.timeout(8000),
       });
       if (res.status === 401) {
-        toast({ type: 'error', body: 'This terminal was revoked from the Master Station.' });
+        toast({ type: 'error', body: 'This terminal was disconnected from the main terminal.' });
         onDisconnect();
         throw new Error('Unauthorized');
       }
       const data = await res.json().catch(() => ({}));
+      if (res.status === 426) {
+        setUpgradeRequired(true);
+        const msg = data?.error?.message || 'Please update both terminals to continue.';
+        setErr(msg);
+        throw new Error(msg);
+      }
       if (!res.ok) {
-        throw new Error(data?.error?.message || `LAN request failed (${res.status})`);
+        throw new Error(data?.error?.message || 'Unable to complete request on the main terminal.');
       }
       return data as T;
     },
@@ -155,11 +215,11 @@ export function SecondaryTerminalView({
   const loadData = useCallback(async () => {
     try {
       const [kotRes, stateRes, floorRes] = await Promise.all([
-        lanFetch<{ kots: LanKot[] }>('/lan/kots'),
+        lanFetch<{ kitchen_order_tickets: LanKot[] }>('/lan/kitchen_order_tickets'),
         lanFetch<{ orders: LanOrderSummary[] }>('/lan/state'),
         isKdsOnly ? Promise.resolve({ tables: [] }) : lanFetch<{ tables: LanTable[] }>('/lan/floorplan'),
       ]);
-      setKots((kotRes.kots ?? []).filter((k) => ['PENDING', 'PREPARING', 'READY'].includes(k.kds_status)));
+      setKots((kotRes.kitchen_order_tickets ?? []).filter((k) => ['PENDING', 'PREPARING', 'READY'].includes(k.kitchen_status)));
       setOrders(stateRes.orders ?? []);
       if (!isKdsOnly) setTables(floorRes.tables ?? []);
       if (activeOrderIdRef.current) {
@@ -201,9 +261,16 @@ export function SecondaryTerminalView({
             (session.outletCode && m.outlet_code === session.outletCode),
         );
         if (!match || match.base_url === session.baseUrl) return false;
-        const health = await fetch(`${match.base_url}/lan/health`);
+        const health = await fetch(`${match.base_url}/lan/health`, {
+          signal: AbortSignal.timeout(4000),
+        });
         const hJson = await health.json().catch(() => null);
-        if (health.ok && hJson?.service === 'rasava-lan-hub') {
+        const stationMatches =
+          !session.stationCode || hJson?.station_code === session.stationCode;
+        const protoOk =
+          typeof hJson?.protocol_version !== 'number' ||
+          hJson.protocol_version >= LAN_PROTOCOL_VERSION;
+        if (health.ok && hJson?.service === 'rasava-lan-hub' && stationMatches && protoOk) {
           const updated: SecondarySession = {
             ...session,
             baseUrl: match.base_url,
@@ -229,12 +296,18 @@ export function SecondaryTerminalView({
           headers: {
             Authorization: `Bearer ${session.lanToken}`,
             Accept: 'text/event-stream',
+            'X-Rasava-Protocol': String(LAN_PROTOCOL_VERSION),
           },
           signal: controller.signal,
         });
         if (res.status === 401) {
-          toast({ type: 'error', body: 'This terminal was revoked from the Master Station.' });
+          toast({ type: 'error', body: 'This terminal was disconnected from the main terminal.' });
           onDisconnect();
+          return;
+        }
+        if (res.status === 426) {
+          setUpgradeRequired(true);
+          setErr('Please update both terminals to continue.');
           return;
         }
         if (!res.ok || !res.body) {
@@ -257,7 +330,26 @@ export function SecondaryTerminalView({
             const line = buf.slice(0, idx).replace(/\r$/, '');
             buf = buf.slice(idx + 1);
             if (line.startsWith('data:')) {
-              void loadData();
+              const raw = line.slice(5).trim();
+              if (!raw) continue;
+              try {
+                const ev = JSON.parse(raw) as { type?: string; seq?: number };
+                if (ev.type === 'CONNECTED') {
+                  // Gap detection: if the main terminal advanced while disconnected, resync state immediately.
+                  const serverSeq = typeof ev.seq === 'number' ? ev.seq : 0;
+                  if (serverSeq > lastEventSeqRef.current) {
+                    lastEventSeqRef.current = serverSeq;
+                    void loadData();
+                  }
+                } else {
+                  if (typeof ev.seq === 'number' && ev.seq > lastEventSeqRef.current) {
+                    lastEventSeqRef.current = ev.seq;
+                  }
+                  void loadData();
+                }
+              } catch {
+                void loadData();
+              }
             }
           }
         }
@@ -280,8 +372,25 @@ export function SecondaryTerminalView({
     void loadData();
     void connect();
 
+    // Wake & reconnect immediately when tablet wakes from sleep or Wi-Fi returns.
+    const handleWake = () => {
+      if (cancelled || document.visibilityState === 'hidden') return;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      backoffMs = 1000;
+      controller?.abort();
+      void loadData();
+      void connect();
+    };
+    window.addEventListener('online', handleWake);
+    document.addEventListener('visibilitychange', handleWake);
+
     return () => {
       cancelled = true;
+      window.removeEventListener('online', handleWake);
+      document.removeEventListener('visibilitychange', handleWake);
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       controller?.abort();
     };
@@ -289,16 +398,22 @@ export function SecondaryTerminalView({
 
   async function openTable(tableId: string) {
     setBusy(true);
+    const sig = `openTable:${tableId}`;
     try {
       const [ord, menu] = await Promise.all([
         lanFetch<LanOrderDetail>('/lan/orders', {
           method: 'POST',
-          body: JSON.stringify({ channel_code: 'DINE_IN', table_id: tableId, actor_name: session.deviceName }),
+          idempotencyKey: getPendingKey(sig),
+          body: JSON.stringify({ order_channel_code: 'DINE_IN', table_id: tableId, actor_name: session.deviceName }),
         }),
-        lanFetch<{ items: LanMenuItem[] }>('/lan/menu'),
+        lanFetch<LocalMenuPayload>('/lan/menu'),
       ]);
+      clearPendingKey(sig);
       setActiveOrder(ord);
-      setMenuItems((menu.items ?? []).filter((i) => i.is_active && i.is_available));
+      setMenuPayload({
+        ...EMPTY_LOCAL_MENU,
+        ...menu,
+      });
     } catch (e) {
       toast({ type: 'error', body: e instanceof Error ? e.message : 'Could not open table' });
     } finally {
@@ -306,18 +421,33 @@ export function SecondaryTerminalView({
     }
   }
 
-  async function addItem(itemId: string) {
+  async function addItem(
+    itemId: string,
+    payload?: {
+      variationId: string | null;
+      openPriceMinor: number | null;
+      qtyThousandths: number;
+      modifiers: SelectedModifier[];
+      note: string;
+    },
+  ) {
     if (!activeOrder) return;
+    const note = (payload?.note ?? itemNote).trim();
+    const sig = `addItem:${activeOrder.id}:${itemId}:${payload?.variationId ?? ''}:${payload?.qtyThousandths ?? 1000}:${payload?.openPriceMinor ?? ''}:${note}:${JSON.stringify(payload?.modifiers ?? [])}`;
     try {
       await lanFetch(`/lan/orders/${activeOrder.id}/items`, {
         method: 'POST',
+        idempotencyKey: getPendingKey(sig),
         body: JSON.stringify({
           item_id: itemId,
-          qty_thousandths: 1000,
-          modifiers: [],
-          note: itemNote.trim(),
+          variation_id: payload?.variationId ?? null,
+          open_price_minor: payload?.openPriceMinor ?? null,
+          quantity_thousandths: payload?.qtyThousandths ?? 1000,
+          modifiers: payload?.modifiers ?? [],
+          note,
         }),
       });
+      clearPendingKey(sig);
       setItemNote('');
       const updated = await lanFetch<LanOrderDetail>(`/lan/orders/${activeOrder.id}`);
       setActiveOrder(updated);
@@ -326,17 +456,34 @@ export function SecondaryTerminalView({
     }
   }
 
+  function handleTapMenuItem(item: LocalMenuItem) {
+    const needsCustomize =
+      item.has_variations ||
+      item.item_type === 'COMBO' ||
+      item.is_open_price ||
+      item.allow_decimals ||
+      getApplicableAddonGroups(menuPayload, item.id, null).length > 0;
+    if (needsCustomize) {
+      setCustomItem(item);
+      return;
+    }
+    void addItem(item.id);
+  }
+
   async function fireKot() {
     if (!activeOrder) return;
     setBusy(true);
+    const sig = `fireKot:${activeOrder.id}`;
     try {
       await lanFetch(`/lan/orders/${activeOrder.id}/fire-kot`, {
         method: 'POST',
+        idempotencyKey: getPendingKey(sig),
         body: JSON.stringify({ actor_name: session.deviceName }),
       });
+      clearPendingKey(sig);
       const updated = await lanFetch<LanOrderDetail>(`/lan/orders/${activeOrder.id}`);
       setActiveOrder(updated);
-      toast({ type: 'info', body: 'KOT sent to Master Station & Kitchen.' });
+      toast({ type: 'info', body: 'KOT sent to main terminal.' });
       await loadData();
     } catch (e) {
       toast({ type: 'error', body: e instanceof Error ? e.message : 'Could not fire KOT' });
@@ -346,9 +493,9 @@ export function SecondaryTerminalView({
   }
 
   async function bumpKot(kot: LanKot) {
-    const next = kot.kds_status === 'PENDING' ? 'PREPARING' : kot.kds_status === 'PREPARING' ? 'READY' : 'SERVED';
+    const next = kot.kitchen_status === 'PENDING' ? 'PREPARING' : kot.kitchen_status === 'PREPARING' ? 'READY' : 'SERVED';
     try {
-      await lanFetch(`/lan/kots/${kot.id}/status`, {
+      await lanFetch(`/lan/kitchen_order_tickets/${kot.id}/status`, {
         method: 'POST',
         body: JSON.stringify({ status: next }),
       });
@@ -358,11 +505,29 @@ export function SecondaryTerminalView({
     }
   }
 
+  const activeSectionId =
+    activeOrder?.table_id
+      ? tables.find((t) => t.id === activeOrder.table_id)?.section_id ?? null
+      : null;
+
+  const activeCatIds = new Set(
+    menuPayload.categories.filter((c) => isScheduleActiveNow(c.availability_schedule)).map((c) => c.id),
+  );
+  const visibleMenuItems = menuPayload.items.filter(
+    (i) =>
+      i.is_active &&
+      i.is_available &&
+      activeCatIds.has(i.category_id) &&
+      isScheduleActiveNow(i.availability_schedule) &&
+      (i.order_types.length === 0 || i.order_types.includes('DINE_IN')),
+  );
+
   const occupiedTables = new Set(
     orders.filter((o) => o.table_id && !['CLOSED', 'CANCELLED'].includes(o.status)).map((o) => o.table_id!),
   );
 
   return (
+    <>
     <Layout
       height="fill"
       header={
@@ -401,15 +566,22 @@ export function SecondaryTerminalView({
       content={
         <LayoutContent padding={5}>
           <VStack gap={4} width="100%">
-            {(!online || err) && (
+            {upgradeRequired ? (
+              <Banner
+                status="error"
+                container="card"
+                title="Update required"
+                description={err || 'This terminal version is incompatible with the main terminal. Update both apps.'}
+              />
+            ) : (!online || err) ? (
               <Banner
                 status="warning"
                 container="card"
-                title={recovering ? 'Searching for Master Station on Wi-Fi…' : 'Reconnecting to Master Station'}
-                description={err || `Connection to ${session.baseUrl} was interrupted. Retrying automatically…`}
+                title={recovering ? 'Finding main terminal on Wi-Fi…' : 'Reconnecting to main terminal'}
+                description={err || 'Connection was interrupted. Retrying automatically…'}
                 endContent={<Button label="Retry" size="sm" variant="secondary" clickAction={loadData} />}
               />
-            )}
+            ) : null}
 
             {tab === 'kots' || isKdsOnly ? (
               kots.length === 0 ? (
@@ -421,19 +593,19 @@ export function SecondaryTerminalView({
                 <Grid columns={{ minWidth: 260, max: 4, repeat: 'fit' }} gap={3}>
                   {kots.map((k) => {
                     const next =
-                      k.kds_status === 'PENDING' ? 'PREPARING' : k.kds_status === 'PREPARING' ? 'READY' : 'SERVED';
+                      k.kitchen_status === 'PENDING' ? 'PREPARING' : k.kitchen_status === 'PREPARING' ? 'READY' : 'SERVED';
                     return (
                       <Card key={k.id} padding={4}>
                         <VStack gap={3} width="100%">
                           <HStack justify="between" vAlign="center" width="100%">
                             <Heading level={5}>KOT #{k.kot_number}</Heading>
-                            <Text type="supporting" color="secondary">{k.kds_status}</Text>
+                            <Text type="supporting" color="secondary">{k.kitchen_status}</Text>
                           </HStack>
                           <Text color="secondary">
-                            {k.table_code ? `Table ${k.table_code}` : k.channel_code || 'Order'}
+                            {k.table_code ? `Table ${k.table_code}` : k.order_channel_code || 'Order'}
                           </Text>
                           <List hasDividers density="compact" edge="flush">
-                            {(k.items_json ?? []).map((item, idx) => (
+                            {(k.items ?? []).map((item, idx) => (
                               <ListItem
                                 key={idx}
                                 label={item.item_name}
@@ -480,22 +652,22 @@ export function SecondaryTerminalView({
                 <Section variant="muted" padding={4}>
                   <VStack gap={2} width="100%">
                     <Heading level={5}>Order Items</Heading>
-                    {activeOrder.items.filter((i) => i.kot_status !== 'VOID').length === 0 ? (
+                    {activeOrder.items.filter((i) => i.kitchen_status !== 'VOID').length === 0 ? (
                       <Text color="secondary">Select any menu item below to add it to this order.</Text>
                     ) : (
                       <List hasDividers density="compact" edge="flush">
                         {activeOrder.items
-                          .filter((i) => i.kot_status !== 'VOID')
+                          .filter((i) => i.kitchen_status !== 'VOID')
                           .map((i) => (
                             <ListItem
                               key={i.id}
                               label={i.item_name}
                               description={
-                                <Text type="supporting" color="secondary">{i.kot_status}</Text>
+                                <Text type="supporting" color="secondary">{i.kitchen_status}</Text>
                               }
                               endContent={
                                 <Text weight="semibold" hasTabularNumbers>
-                                  {i.qty_thousandths / 1000}x
+                                  {i.quantity_thousandths / 1000}x
                                 </Text>
                               }
                             />
@@ -515,25 +687,33 @@ export function SecondaryTerminalView({
                 />
 
                 <List hasDividers density="balanced" edge="flush">
-                  {menuItems.map((m) => (
-                    <ListItem
-                      key={m.id}
-                      label={m.name}
-                      description={
-                        <Text type="supporting" color="secondary" hasTabularNumbers>
-                          {m.has_variations ? 'Variants · ' : ''}{formatINR(m.base_price_minor)}
-                        </Text>
-                      }
-                      endContent={
-                        <Button
-                          label="Add"
-                          size="sm"
-                          variant="secondary"
-                          clickAction={() => addItem(m.id)}
-                        />
-                      }
-                    />
-                  ))}
+                  {visibleMenuItems.map((m) => {
+                    const needsCustomize =
+                      m.has_variations ||
+                      m.item_type === 'COMBO' ||
+                      m.is_open_price ||
+                      m.allow_decimals ||
+                      getApplicableAddonGroups(menuPayload, m.id, null).length > 0;
+                    return (
+                      <ListItem
+                        key={m.id}
+                        label={m.name}
+                        description={
+                          <Text type="supporting" color="secondary" hasTabularNumbers>
+                            {getItemPriceLabel(menuPayload, m, activeSectionId, 'DINE_IN')}
+                          </Text>
+                        }
+                        endContent={
+                          <Button
+                            label={needsCustomize ? 'Customise' : 'Add'}
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => handleTapMenuItem(m)}
+                          />
+                        }
+                      />
+                    );
+                  })}
                 </List>
               </VStack>
             ) : tables.length === 0 ? (
@@ -552,7 +732,7 @@ export function SecondaryTerminalView({
                           <Heading level={5}>{t.table_code}</Heading>
                           <Text type="supporting" color="secondary">{occupied ? 'Active' : 'Free'}</Text>
                         </HStack>
-                        <Text type="supporting" color="secondary">{t.capacity} seats</Text>
+                        <Text type="supporting" color="secondary">{t.seat_capacity} seats</Text>
                         <Button
                           label={occupied ? 'Open Order' : 'Start Order'}
                           size="sm"
@@ -571,5 +751,18 @@ export function SecondaryTerminalView({
         </LayoutContent>
       }
     />
+      <ItemCustomizeDialog
+        item={customItem}
+        menu={menuPayload}
+        sectionId={activeSectionId}
+        channelCode="DINE_IN"
+        cookingPresets={[]}
+        onClose={() => setCustomItem(null)}
+        onConfirm={(payload) => {
+          if (customItem) void addItem(customItem.id, payload);
+          setCustomItem(null);
+        }}
+      />
+    </>
   );
 }

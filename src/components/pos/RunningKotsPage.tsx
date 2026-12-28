@@ -23,8 +23,8 @@ export function RunningKotsPage({ onChanged }: { onChanged: () => void }) {
 
   const load = useCallback(async () => {
     if (!electron) return;
-    const res = await electron.bridge<{ kots: KotRecord[] }>('/local/kots');
-    if (res.ok && res.data) setKots(res.data.kots);
+    const res = await electron.bridge<{ kitchen_order_tickets: KotRecord[] }>('/local/kitchen_order_tickets');
+    if (res.ok && res.data) setKots(res.data.kitchen_order_tickets);
   }, [electron]);
 
   useEffect(() => {
@@ -38,7 +38,7 @@ export function RunningKotsPage({ onChanged }: { onChanged: () => void }) {
 
   async function advance(kotId: string, nextStatus: string) {
     if (!electron) return;
-    const res = await electron.bridge(`/local/kots/${kotId}/status`, {
+    const res = await electron.bridge(`/local/kitchen_order_tickets/${kotId}/status`, {
       method: 'POST',
       body: { status: nextStatus },
     });
@@ -50,14 +50,14 @@ export function RunningKotsPage({ onChanged }: { onChanged: () => void }) {
 
   const nonVoid = useMemo(() => kots.filter((k) => k.kot_type !== 'VOID'), [kots]);
   const filtered = useMemo(() => {
-    if (filter === 'active') return nonVoid.filter((k) => k.kds_status !== 'SERVED');
-    return nonVoid.filter((k) => k.kds_status === filter);
+    if (filter === 'active') return nonVoid.filter((k) => k.kitchen_status !== 'SERVED');
+    return nonVoid.filter((k) => k.kitchen_status === filter);
   }, [filter, nonVoid]);
 
-  const activeCount = nonVoid.filter((k) => k.kds_status !== 'SERVED').length;
-  const pendingCount = nonVoid.filter((k) => k.kds_status === 'PENDING').length;
-  const prepCount = nonVoid.filter((k) => k.kds_status === 'PREPARING').length;
-  const readyCount = nonVoid.filter((k) => k.kds_status === 'READY').length;
+  const activeCount = nonVoid.filter((k) => k.kitchen_status !== 'SERVED').length;
+  const pendingCount = nonVoid.filter((k) => k.kitchen_status === 'PENDING').length;
+  const prepCount = nonVoid.filter((k) => k.kitchen_status === 'PREPARING').length;
+  const readyCount = nonVoid.filter((k) => k.kitchen_status === 'READY').length;
 
   return (
     <VStack gap={4}>
@@ -78,7 +78,7 @@ export function RunningKotsPage({ onChanged }: { onChanged: () => void }) {
       ) : (
         <Grid columns={{ minWidth: 270, max: 4, repeat: 'fill' }} gap={3}>
           {filtered.map((k) => {
-            const st = getKotStatusDisplay(k.kds_status);
+            const st = getKotStatusDisplay(k.kitchen_status);
             const elapsed = formatElapsedFromUnix(k.created_at, nowMs);
             return (
               <Card key={k.id} padding={4}>
@@ -88,7 +88,7 @@ export function RunningKotsPage({ onChanged }: { onChanged: () => void }) {
                       <VStack gap={0.5}>
                         <Heading level={5}>{k.kot_number}</Heading>
                         <Text type="supporting" size="xsm" color="secondary">
-                          {k.table_code ? `Table ${k.table_code}` : getChannelLabel(k.channel_code ?? 'TAKEAWAY')}
+                          {k.table_code ? `Table ${k.table_code}` : getChannelLabel(k.order_channel_code ?? 'TAKEAWAY')}
                           {elapsed ? ` · ${elapsed} ago` : ''}
                         </Text>
                       </VStack>
@@ -98,7 +98,7 @@ export function RunningKotsPage({ onChanged }: { onChanged: () => void }) {
                     <Divider />
 
                     <VStack gap={1.5}>
-                      {k.items_json.map((it, idx) => (
+                      {k.items.map((it, idx) => (
                         <HStack key={idx} justify="between" vAlign="start" gap={2}>
                           <VStack gap={0}>
                             <Text size="sm" weight="medium">
@@ -116,9 +116,9 @@ export function RunningKotsPage({ onChanged }: { onChanged: () => void }) {
                     </VStack>
                   </VStack>
 
-                  {k.kds_status !== 'SERVED' && (
+                  {k.kitchen_status !== 'SERVED' && (
                     <HStack justify="end" gap={1.5}>
-                      {k.kds_status === 'PENDING' && (
+                      {k.kitchen_status === 'PENDING' && (
                         <Button
                           label="Start Preparing"
                           size="sm"
@@ -126,7 +126,7 @@ export function RunningKotsPage({ onChanged }: { onChanged: () => void }) {
                           onClick={() => void advance(k.id, 'PREPARING')}
                         />
                       )}
-                      {(k.kds_status === 'PENDING' || k.kds_status === 'PREPARING') && (
+                      {(k.kitchen_status === 'PENDING' || k.kitchen_status === 'PREPARING') && (
                         <Button
                           label="Mark Ready"
                           size="sm"
@@ -134,7 +134,7 @@ export function RunningKotsPage({ onChanged }: { onChanged: () => void }) {
                           onClick={() => void advance(k.id, 'READY')}
                         />
                       )}
-                      {k.kds_status === 'READY' && (
+                      {k.kitchen_status === 'READY' && (
                         <Button
                           label="Mark Served"
                           size="sm"

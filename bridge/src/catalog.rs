@@ -52,7 +52,7 @@ async fn apply_availability(
     let found = state
         .db
         .set_target_availability(norm_type, target_id, is_available, auto_turn_on_at)
-        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string()))?;
+        .map_err(|e| crate::error::db_err("set_target_availability", e))?;
     if !found {
         return Err(json_err(
             StatusCode::NOT_FOUND,

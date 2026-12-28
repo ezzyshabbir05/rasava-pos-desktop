@@ -1,4 +1,4 @@
-import { useState, type ComponentType, type FormEvent, type ReactNode } from 'react';
+import { useId, useState, type ComponentType, type FormEvent, type ReactNode } from 'react';
 import { AppShell } from '@astryxdesign/core/AppShell';
 import { Avatar } from '@astryxdesign/core/Avatar';
 import { Badge } from '@astryxdesign/core/Badge';
@@ -33,7 +33,6 @@ import {
   LogOut,
   Moon,
   Plus,
-  RefreshCw,
   Settings,
   ShoppingBag,
   Sun,
@@ -141,7 +140,6 @@ function UserFooterMenu({
   deviceName,
   session,
   onSelectRoute,
-  onSyncNow,
   onOpenUnlink,
   onSessionChanged,
   onLoggedOut,
@@ -151,7 +149,6 @@ function UserFooterMenu({
   deviceName: string;
   session: StaffSession | null;
   onSelectRoute: (r: WorkspaceRouteId) => void;
-  onSyncNow: () => void;
   onOpenUnlink: () => void;
   onSessionChanged: (next: StaffSession) => void;
   onLoggedOut: () => void;
@@ -166,6 +163,7 @@ function UserFooterMenu({
   const [switchPass, setSwitchPass] = useState('');
   const [switchErr, setSwitchErr] = useState<string | null>(null);
   const [switchBusy, setSwitchBusy] = useState(false);
+  const switchFormId = useId();
 
   const placement =
     renderMode === 'topbar' ? 'below' : renderMode === 'default' && isCollapsed ? 'end' : 'above';
@@ -237,72 +235,75 @@ function UserFooterMenu({
             setSwitchOpen(true);
           }}
         />
-        <DropdownMenuItem icon={RefreshCw} label="Sync Cloud Now" onClick={onSyncNow} />
         <DropdownMenuItem
           icon={mode === 'dark' ? Sun : Moon}
           label={mode === 'dark' ? 'Light Mode' : 'Dark Mode'}
           onClick={toggleMode}
         />
-        <DropdownMenuItem icon={Settings} label="Settings & Device" onClick={() => onSelectRoute('settings')} />
+        <DropdownMenuItem icon={Settings} label="Settings" onClick={() => onSelectRoute('settings')} />
         <DropdownMenuDivider />
-        <DropdownMenuItem icon={Unlink} label="Unlink This PC" variant="destructive" onClick={onOpenUnlink} />
+        <DropdownMenuItem icon={Unlink} label="Unlink terminal" variant="destructive" onClick={onOpenUnlink} />
         {session && (
-          <DropdownMenuItem icon={LogOut} label="Lock / Sign Out Staff" onClick={onLoggedOut} />
+          <DropdownMenuItem icon={LogOut} label="Sign out" onClick={onLoggedOut} />
         )}
       </DropdownMenu>
 
       <Dialog isOpen={switchOpen} onOpenChange={(o) => !o && setSwitchOpen(false)} purpose="form" width={400}>
-        <form onSubmit={handleSwitchOperator}>
-          <Layout height="auto">
+        <Layout
+          header={
             <DialogHeader
-              title="Switch Active Operator"
-              subtitle="Attribute orders, bills, and permissions to your staff account."
+              title="Switch operator"
               onOpenChange={(o) => !o && setSwitchOpen(false)}
-              hasDivider
             />
-            <LayoutContent padding={4}>
-              <VStack gap={3} width="100%">
-                <TextInput
-                  label="Username"
-                  placeholder="e.g. rahul"
-                  value={switchUser}
-                  onChange={(v) => {
-                    setSwitchUser(v);
-                    setSwitchErr(null);
-                  }}
-                  width="100%"
-                  isRequired
-                />
-                <TextInput
-                  label="Password"
-                  type="password"
-                  placeholder="Enter password"
-                  value={switchPass}
-                  onChange={(v) => {
-                    setSwitchPass(v);
-                    setSwitchErr(null);
-                  }}
-                  status={switchErr ? { type: 'error', message: switchErr } : undefined}
-                  width="100%"
-                  isRequired
-                />
-              </VStack>
+          }
+          content={
+            <LayoutContent>
+              <form id={switchFormId} onSubmit={handleSwitchOperator}>
+                <VStack gap={3} width="100%">
+                  <TextInput
+                    label="Username"
+                    placeholder="e.g. rahul"
+                    value={switchUser}
+                    onChange={(v) => {
+                      setSwitchUser(v);
+                      setSwitchErr(null);
+                    }}
+                    width="100%"
+                    isRequired
+                  />
+                  <TextInput
+                    label="Password"
+                    type="password"
+                    placeholder="Enter password"
+                    value={switchPass}
+                    onChange={(v) => {
+                      setSwitchPass(v);
+                      setSwitchErr(null);
+                    }}
+                    status={switchErr ? { type: 'error', message: switchErr } : undefined}
+                    width="100%"
+                    isRequired
+                  />
+                </VStack>
+              </form>
             </LayoutContent>
-            <LayoutFooter padding={4} hasDivider>
-              <HStack justify="end" gap={2} width="100%">
-                <Button label="Cancel" variant="ghost" size="sm" onClick={() => setSwitchOpen(false)} />
+          }
+          footer={
+            <LayoutFooter>
+              <HStack gap={2} hAlign="end">
+                <Button label="Cancel" variant="secondary" onClick={() => setSwitchOpen(false)} />
                 <Button
                   label="Switch Operator"
                   variant="primary"
-                  size="sm"
                   type="submit"
+                  form={switchFormId}
                   isLoading={switchBusy}
                   isDisabled={!switchUser.trim() || !switchPass}
                 />
               </HStack>
             </LayoutFooter>
-          </Layout>
-        </form>
+          }
+        />
       </Dialog>
     </>
   );
@@ -360,8 +361,8 @@ export function PosShell({
               <Banner
                 status={bridgeState === 'failed' ? 'error' : 'warning'}
                 container="section"
-                title={bridgeState === 'failed' ? 'Local Bridge Stopped' : 'Local Bridge Restarting...'}
-                description="Reconnecting local SQLite WAL service."
+                title={bridgeState === 'failed' ? 'Service stopped' : 'Service reconnecting'}
+                description="Restoring connection. Please wait."
                 endContent={
                   bridgeState === 'failed' ? (
                     <Button label="Restart" size="sm" variant="secondary" clickAction={onRestartBridge} />
@@ -373,16 +374,16 @@ export function PosShell({
               <Banner
                 status="warning"
                 container="section"
-                title="System Clock Out of Sync"
-                description={`Clock differs from Rasava Cloud by ~${Math.round(clockSkewSecs / 60)} min. Enable Automatic Date & Time.`}
+                title="Clock out of sync"
+                description={`System time differs by ~${Math.round(clockSkewSecs / 60)} min. Enable Automatic Date & Time.`}
               />
             )}
             {licenseState === 'GRACE_PERIOD' && (
               <Banner
                 status="warning"
                 container="section"
-                title="License in Grace Period"
-                description={graceDesc || 'Please renew soon to avoid interruption.'}
+                title="License expiring soon"
+                description={graceDesc || 'Renew your plan to avoid interruption.'}
                 endContent={
                   <Button label="Check License" size="sm" variant="secondary" isLoading={syncBusy} clickAction={onSyncNow} />
                 }
@@ -392,10 +393,10 @@ export function PosShell({
               <Banner
                 status="error"
                 container="section"
-                title="Cloud Sync Error"
-                description={lastSyncError || 'Rasava Cloud returned an error during sync. Check Settings → Local Sync Activity for details.'}
+                title="Sync issue"
+                description={lastSyncError || 'Unable to sync with Rasava Cloud right now.'}
                 endContent={
-                  <Button label="Retry Sync" size="sm" variant="secondary" isLoading={syncBusy} clickAction={onSyncNow} />
+                  <Button label="Retry" size="sm" variant="secondary" isLoading={syncBusy} clickAction={onSyncNow} />
                 }
               />
             )}
@@ -403,10 +404,10 @@ export function PosShell({
               <Banner
                 status="info"
                 container="section"
-                title="Offline Mode — Local SQLite Active"
-                description={lastSyncError || 'Billing continues locally. Live sync will resume automatically when Rasava Cloud is reachable.'}
+                title="Working offline"
+                description="Orders and bills continue normally and sync automatically when online."
                 endContent={
-                  <Button label="Retry Sync" size="sm" variant="secondary" isLoading={syncBusy} clickAction={onSyncNow} />
+                  <Button label="Retry" size="sm" variant="secondary" isLoading={syncBusy} clickAction={onSyncNow} />
                 }
               />
             )}
@@ -414,8 +415,8 @@ export function PosShell({
               <Banner
                 status="error"
                 container="section"
-                title={`${failedPrintJobsCount} Failed Print Job(s)`}
-                description="Check thermal printer power/network or fallback routing in Settings."
+                title={`${failedPrintJobsCount} failed print job(s)`}
+                description="Check printer power or connection in Settings."
                 endContent={
                   <HStack gap={1.5}>
                     {onRetryPrintJobs && (
@@ -432,8 +433,8 @@ export function PosShell({
               <Banner
                 status={appUpdateStatus === 'REQUIRED' ? 'error' : 'info'}
                 container="section"
-                title={appUpdateStatus === 'REQUIRED' ? 'App Update Required' : 'New Rasava Orbit Update Available'}
-                description="Install the latest Windows release to stay compatible with Rasava Cloud."
+                title={appUpdateStatus === 'REQUIRED' ? 'Update required' : 'Update available'}
+                description="Install the latest version to stay up to date."
               />
             )}
           </VStack>
@@ -450,7 +451,6 @@ export function PosShell({
               deviceName={deviceName}
               session={session}
               onSelectRoute={onSelectRoute}
-              onSyncNow={onSyncNow}
               onOpenUnlink={onOpenUnlink}
               onSessionChanged={onSessionChanged}
               onLoggedOut={onLoggedOut}

@@ -33,6 +33,7 @@ import {
   CreditCard,
   Flame,
   Gift,
+  GitMerge,
   Minus,
   PauseCircle,
   Percent,
@@ -48,6 +49,7 @@ import {
 } from 'lucide-react';
 import { DietaryIcon } from '../DietaryIcon.tsx';
 import {
+  estimateUnbilledPackingMinor,
   formatINR,
   formatQty,
   type CustomerDto,
@@ -82,6 +84,7 @@ export interface OrderBillingPanelProps {
   onApplyDiscount: (discountMinor: number) => void;
   onHoldToggle: () => void;
   onOpenMoveTable: () => void;
+  onOpenMergeTransfer?: () => void;
   onReopenOrder: () => void;
   onUpdateStagedQty: (item: OrderItem, nextQtyTh: number) => void;
   onFireKot: () => void;
@@ -105,6 +108,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
   onApplyDiscount,
   onHoldToggle,
   onOpenMoveTable,
+  onOpenMergeTransfer,
   onReopenOrder,
   onUpdateStagedQty,
   onFireKot,
@@ -148,23 +152,23 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
     });
   }, []);
 
-  const stagedItems = useMemo(() => order.items.filter((i) => i.kot_status === 'STAGED'), [order.items]);
+  const stagedItems = useMemo(() => order.items.filter((i) => i.kitchen_status === 'STAGED'), [order.items]);
   const firedItems = useMemo(
-    () => order.items.filter((i) => i.kot_status !== 'STAGED' && i.kot_status !== 'VOID' && i.qty_thousandths > 0),
+    () => order.items.filter((i) => i.kitchen_status !== 'STAGED' && i.kitchen_status !== 'VOID' && i.quantity_thousandths > 0),
     [order.items],
   );
   const firedById = useMemo(() => new Map(firedItems.map((i) => [i.id, i])), [firedItems]);
 
   const kotGroups = useMemo(() => {
-    const kots = order.kots.filter((k) => k.kot_type !== 'VOID');
+    const kots = order.kitchen_order_tickets.filter((k) => k.kot_type !== 'VOID');
     if (kots.length === 0 && firedItems.length > 0) {
-      return [{ id: 'fired-all', label: 'FIRED TO KITCHEN', items: firedItems.map((line) => ({ line, qtyTh: line.qty_thousandths })) }];
+      return [{ id: 'fired-all', label: 'FIRED TO KITCHEN', items: firedItems.map((line) => ({ line, qtyTh: line.quantity_thousandths })) }];
     }
-    const remByItem = new Map<string, number>(firedItems.map((i) => [i.id, i.qty_thousandths]));
+    const remByItem = new Map<string, number>(firedItems.map((i) => [i.id, i.quantity_thousandths]));
     const groups: Array<{ id: string; label: string; items: Array<{ line: OrderItem; qtyTh: number }> }> = [];
     for (const k of kots) {
       const mapped: Array<{ line: OrderItem; qtyTh: number }> = [];
-      for (const ki of k.items_json) {
+      for (const ki of k.items) {
         const line = firedById.get(ki.order_item_id);
         if (!line) continue;
         const rem = remByItem.get(line.id) ?? 0;
@@ -183,11 +187,11 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
       groups.push({
         id: 'fired-rest',
         label: 'FIRED',
-        items: leftover.map((line) => ({ line, qtyTh: remByItem.get(line.id) ?? line.qty_thousandths })),
+        items: leftover.map((line) => ({ line, qtyTh: remByItem.get(line.id) ?? line.quantity_thousandths })),
       });
     }
     return groups;
-  }, [firedById, firedItems, order.kots]);
+  }, [firedById, firedItems, order.kitchen_order_tickets]);
 
   const activeInvoices = useMemo(
     () => order.invoices.filter((inv) => inv.status !== 'CANCELLED'),
@@ -201,11 +205,12 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
   const subtotalMinor = useMemo(
     () =>
       order.items
-        .filter((i) => i.kot_status !== 'VOID' && !i.is_complimentary)
-        .reduce((sum, i) => sum + Math.round((i.unit_price_minor * i.qty_thousandths) / 1000), 0),
+        .filter((i) => i.kitchen_status !== 'VOID' && !i.is_complimentary)
+        .reduce((sum, i) => sum + Math.round((i.unit_price_minor * i.quantity_thousandths) / 1000), 0),
     [order.items],
   );
-  const grandTotalMinor = Math.max(0, subtotalMinor - order.discount_minor + order.charges_minor);
+  const estimatedPackingMinor = useMemo(() => estimateUnbilledPackingMinor(order), [order]);
+  const grandTotalMinor = Math.max(0, subtotalMinor - order.discount_minor + order.charges_minor + estimatedPackingMinor);
   const totalPaidMinor = useMemo(
     () => activeInvoices.reduce((sum, inv) => sum + inv.paid_minor, 0),
     [activeInvoices],
@@ -214,11 +219,11 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
 
   const isClosed = order.status === 'CLOSED' || order.status === 'CANCELLED';
   const isBilledLocked = order.status === 'BILLED';
-  const isDelivery = order.channel_code === 'DELIVERY';
-  const hasUnbilled = firedItems.some((i) => i.qty_thousandths > i.invoiced_qty_th);
+  const isDelivery = order.order_channel_code === 'DELIVERY';
+  const hasUnbilled = firedItems.some((i) => i.quantity_thousandths > i.invoiced_quantity_thousandths);
   const hasAnyItems = stagedItems.length > 0 || firedItems.length > 0;
   const hasGuestInfo = Boolean(order.guest_name || order.guest_phone || order.delivery_address);
-  const stagedQty = stagedItems.reduce((sum, l) => sum + l.qty_thousandths / 1000, 0);
+  const stagedQty = stagedItems.reduce((sum, l) => sum + l.quantity_thousandths / 1000, 0);
 
   const customerMatches = useMemo(() => {
     const q = customerLookupQuery.trim().toLowerCase();
@@ -230,7 +235,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
 
   const headerTitle = order.table_code
     ? `Table ${order.table_code} · ${order.order_number}`
-    : `${getChannelLabel(order.channel_code)} · ${order.order_number}`;
+    : `${getChannelLabel(order.order_channel_code)} · ${order.order_number}`;
   const headerSubtitle = [order.guest_name, order.guest_phone].filter(Boolean).join(' · ');
 
   const renderSectionHeader = (
@@ -278,11 +283,11 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
   const renderStagedList = () => (
     <List density="compact" edge="padded" hasDividers>
       {stagedItems.map((it) => {
-        const modText = it.modifiers_json
+        const modText = it.selected_modifiers
           .map((m) => ((m.qty ?? 1) > 1 ? `${m.qty}× ${m.name}` : m.name))
           .join(', ');
         const displayName = it.variation_name ? `${it.item_name} (${it.variation_name})` : it.item_name;
-        const lineMinor = Math.round((it.unit_price_minor * it.qty_thousandths) / 1000);
+        const lineMinor = Math.round((it.unit_price_minor * it.quantity_thousandths) / 1000);
         return (
           <ListItem
             key={it.id}
@@ -325,11 +330,11 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                     label={`Decrease ${it.item_name}`}
                     variant="ghost"
                     size="sm"
-                    onClick={() => onUpdateStagedQty(it, it.qty_thousandths - 1000)}
+                    onClick={() => onUpdateStagedQty(it, it.quantity_thousandths - 1000)}
                   />
                   <HStack width={18} justify="center" vAlign="center">
                     <Text type="body" size="xsm" weight="semibold" hasTabularNumbers>
-                      {formatQty(it.qty_thousandths)}
+                      {formatQty(it.quantity_thousandths)}
                     </Text>
                   </HStack>
                   <IconButton
@@ -337,7 +342,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                     label={`Increase ${it.item_name}`}
                     variant="ghost"
                     size="sm"
-                    onClick={() => onUpdateStagedQty(it, it.qty_thousandths + 1000)}
+                    onClick={() => onUpdateStagedQty(it, it.quantity_thousandths + 1000)}
                   />
                 </HStack>
                 <HStack justify="end" vAlign="center" style={{ minWidth: 64, whiteSpace: 'nowrap', flexShrink: 0 }}>
@@ -400,6 +405,15 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                       variant="ghost"
                       size="sm"
                       onClick={onOpenMoveTable}
+                    />
+                  )}
+                  {onOpenMergeTransfer && (
+                    <IconButton
+                      icon={<Icon icon={GitMerge} size="sm" />}
+                      label="Merge or transfer items"
+                      variant="ghost"
+                      size="sm"
+                      onClick={onOpenMergeTransfer}
                     />
                   )}
                 </>
@@ -702,14 +716,14 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                     {!isCollapsed && (
                       <List density="compact" edge="padded" hasDividers>
                         {group.items.map(({ line, qtyTh }) => {
-                          const modText = line.modifiers_json
+                          const modText = line.selected_modifiers
                             .map((m) => ((m.qty ?? 1) > 1 ? `${m.qty}× ${m.name}` : m.name))
                             .join(', ');
                           const netMinor = line.is_complimentary
                             ? 0
                             : Math.round((line.unit_price_minor * qtyTh) / 1000);
                           const canMutateLine =
-                            !isClosed && !isBilledLocked && line.qty_thousandths > line.invoiced_qty_th;
+                            !isClosed && !isBilledLocked && line.quantity_thousandths > line.invoiced_quantity_thousandths;
 
                           return (
                             <ListItem
@@ -737,8 +751,8 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                                         </Text>
                                       )}
                                       <Text type="supporting" color="secondary" size="xsm">
-                                        {formatLineKitchenStatus(line.kot_status)}
-                                        {line.invoiced_qty_th > 0 ? ` · Billed ${formatQty(line.invoiced_qty_th)}` : ''}
+                                        {formatLineKitchenStatus(line.kitchen_status)}
+                                        {line.invoiced_quantity_thousandths > 0 ? ` · Billed ${formatQty(line.invoiced_quantity_thousandths)}` : ''}
                                       </Text>
                                     </VStack>
                                   </StackItem>
@@ -867,6 +881,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                 subtotalMinor={subtotalMinor}
                 discountMinor={order.discount_minor}
                 chargesMinor={order.charges_minor}
+                estimatedPackingMinor={estimatedPackingMinor}
               />
             )}
 

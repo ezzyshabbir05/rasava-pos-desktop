@@ -9,8 +9,14 @@ impl LocalDb {
     pub fn save_staff_bundle(&self, bundle: &serde_json::Value) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+        if bundle.get("staff").and_then(|v| v.as_array()).is_some() {
+            tx.execute("DELETE FROM staff_members", [])?;
+        }
+        if bundle.get("roles").and_then(|v| v.as_array()).is_some() {
+            tx.execute("DELETE FROM staff_roles", [])?;
+        }
         if let Some(roles) = bundle.get("roles").and_then(|v| v.as_array()) {
-            tx.execute("DELETE FROM roles", [])?;
             for r in roles {
                 let id = r.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -18,21 +24,20 @@ impl LocalDb {
                     continue;
                 }
                 tx.execute(
-                    "INSERT INTO roles (id, name, description, is_super_role, permissions_json, max_discount_pct, max_void_minor) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO staff_roles (id, name, description, is_super_role, permissions, max_discount_bps, max_void_minor) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
                         id,
                         name,
                         r.get("description").and_then(|v| v.as_str()).unwrap_or(""),
                         i64::from(r.get("is_super_role").and_then(|v| v.as_bool()).unwrap_or(false)),
-                        r.get("permissions_json").map(|v| v.to_string()).unwrap_or_else(|| "[]".into()),
-                        r.get("max_discount_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        r.get("permissions").map(|v| v.to_string()).unwrap_or_else(|| "[]".into()),
+                        r.get("max_discount_bps").and_then(|v| v.as_i64()).unwrap_or(0),
                         r.get("max_void_minor").and_then(|v| v.as_i64()).unwrap_or(0),
                     ],
                 )?;
             }
         }
         if let Some(staff) = bundle.get("staff").and_then(|v| v.as_array()) {
-            tx.execute("DELETE FROM staff_profiles", [])?;
             for s in staff {
                 let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let username = s.get("username").and_then(|v| v.as_str()).unwrap_or("");
@@ -41,14 +46,14 @@ impl LocalDb {
                     continue;
                 }
                 tx.execute(
-                    "INSERT INTO staff_profiles (id, username, full_name, role_id, password_hash, explicit_overrides_json, is_active, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    "INSERT INTO staff_members (id, username, full_name, role_id, password_hash, permission_overrides, is_active, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
                         id,
                         username,
                         s.get("full_name").and_then(|v| v.as_str()).unwrap_or(username),
                         s.get("role_id").and_then(|v| v.as_str()).unwrap_or(""),
                         password_hash,
-                        s.get("explicit_overrides_json").map(|v| v.to_string()).unwrap_or_else(|| "[]".into()),
+                        s.get("permission_overrides").map(|v| v.to_string()).unwrap_or_else(|| "[]".into()),
                         i64::from(s.get("is_active").and_then(|v| v.as_bool()).unwrap_or(true)),
                         s.get("version").and_then(|v| v.as_i64()).unwrap_or(1),
                     ],
@@ -56,7 +61,7 @@ impl LocalDb {
             }
             // Immediately invalidate local sessions for removed or deactivated staff accounts.
             tx.execute(
-                "DELETE FROM staff_sessions WHERE staff_id NOT IN (SELECT id FROM staff_profiles WHERE is_active = 1)",
+                "DELETE FROM staff_sessions WHERE staff_member_id NOT IN (SELECT id FROM staff_members WHERE is_active = 1)",
                 [],
             )?;
         }
@@ -79,12 +84,12 @@ impl LocalDb {
         token: &str,
         now_ts: i64,
     ) -> Result<serde_json::Value> {
-        let row: (String, String, String, String, i64, String, f64, i64) = conn.query_row(
+        let row: (String, String, String, String, i64, String, i64, i64) = conn.query_row(
             r#"
             SELECT s.username, s.full_name, s.role_id, r.name, r.is_super_role,
-                   r.permissions_json, r.max_discount_pct, r.max_void_minor
-            FROM staff_profiles s
-            JOIN roles r ON r.id = s.role_id
+                   r.permissions, r.max_discount_bps, r.max_void_minor
+            FROM staff_members s
+            JOIN staff_roles r ON r.id = s.role_id
             WHERE s.id = ?1
             "#,
             params![staff_id],
@@ -94,14 +99,14 @@ impl LocalDb {
             serde_json::from_str(&row.5).unwrap_or_else(|_| serde_json::json!([]));
         Ok(serde_json::json!({
             "token": token,
-            "staff_id": staff_id,
+            "staff_member_id": staff_id,
             "username": row.0,
             "name": row.1,
             "role_id": row.2,
             "role_name": row.3,
             "is_super_role": row.4 != 0,
             "permissions": permissions,
-            "max_discount_pct": row.6,
+            "max_discount_bps": row.6,
             "max_void_minor": row.7,
             "logged_in_at": now_ts,
         }))
@@ -111,7 +116,7 @@ impl LocalDb {
         let conn = self.conn();
         let row: Option<(String, String)> = conn
             .query_row(
-                "SELECT id, password_hash FROM staff_profiles WHERE lower(username) = lower(?1) AND is_active = 1",
+                "SELECT id, password_hash FROM staff_members WHERE lower(username) = lower(?1) AND is_active = 1",
                 params![username.trim()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -124,7 +129,7 @@ impl LocalDb {
         let token = format!("rst_{}", uuid::Uuid::now_v7().simple());
         let token_hash = sha256_hex(&token);
         let _ = conn.execute(
-            "INSERT INTO staff_sessions (token_hash, staff_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO staff_sessions (token_hash, staff_member_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
             params![token_hash, staff_id, now_ts, now_ts + 12 * 3600],
         );
         Self::build_staff_session_json(&conn, &staff_id, &token, now_ts).ok()
@@ -141,9 +146,9 @@ impl LocalDb {
         let row: Option<(String, String, String, i64, String, String)> = conn
             .query_row(
                 r#"
-                SELECT s.id, s.full_name, r.name, r.is_super_role, r.permissions_json, s.password_hash
-                FROM staff_profiles s
-                JOIN roles r ON r.id = s.role_id
+                SELECT s.id, s.full_name, r.name, r.is_super_role, r.permissions, s.password_hash
+                FROM staff_members s
+                JOIN staff_roles r ON r.id = s.role_id
                 WHERE lower(s.username) = lower(?1) AND s.is_active = 1
                 "#,
                 params![username.trim()],
@@ -163,7 +168,7 @@ impl LocalDb {
             }
         }
         Some(serde_json::json!({
-            "staff_id": id,
+            "staff_member_id": id,
             "name": full_name,
             "role_name": role_name,
             "is_super_role": is_super != 0,
@@ -172,7 +177,7 @@ impl LocalDb {
 
     pub fn active_staff_count(&self) -> i64 {
         let conn = self.conn();
-        conn.query_row("SELECT COUNT(*) FROM staff_profiles WHERE is_active = 1", [], |r| r.get(0))
+        conn.query_row("SELECT COUNT(*) FROM staff_members WHERE is_active = 1", [], |r| r.get(0))
             .unwrap_or(0)
     }
 
@@ -180,6 +185,27 @@ impl LocalDb {
         let conn = self.conn();
         let token_hash = sha256_hex(token);
         let _ = conn.execute("DELETE FROM staff_sessions WHERE token_hash = ?1", params![token_hash]);
+    }
+
+    /// Re-validates an opaque session token against `staff_sessions` (expiry + active account)
+    /// and returns a fresh session payload with up-to-date role and permissions.
+    pub fn restore_staff_session(&self, token: &str, now_ts: i64) -> Option<serde_json::Value> {
+        let conn = self.conn();
+        let token_hash = sha256_hex(token.trim());
+        let staff_id: String = conn
+            .query_row(
+                r#"
+                SELECT ss.staff_member_id
+                FROM staff_sessions ss
+                JOIN staff_members sm ON sm.id = ss.staff_member_id
+                WHERE ss.token_hash = ?1 AND ss.expires_at > ?2 AND sm.is_active = 1
+                "#,
+                params![token_hash, now_ts],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()??;
+        Self::build_staff_session_json(&conn, &staff_id, token.trim(), now_ts).ok()
     }
 }
 
@@ -206,8 +232,8 @@ mod tests {
 
         db.save_staff_bundle(&serde_json::json!({
             "roles": [
-                { "id": "r-mgr", "name": "Manager", "is_super_role": false, "permissions_json": ["pos.void_item"] },
-                { "id": "r-csh", "name": "Cashier", "is_super_role": false, "permissions_json": ["pos.bill"] }
+                { "id": "r-mgr", "name": "Manager", "is_super_role": false, "permissions": ["pos.void_item"] },
+                { "id": "r-csh", "name": "Cashier", "is_super_role": false, "permissions": ["pos.bill"] }
             ],
             "staff": [
                 { "id": "s-mgr", "username": "mgr", "full_name": "Priya", "role_id": "r-mgr", "password_hash": pw_hash, "is_active": true, "version": 1 },

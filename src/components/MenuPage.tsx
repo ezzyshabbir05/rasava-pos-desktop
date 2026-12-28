@@ -1,6 +1,4 @@
 import { useMemo, useState } from 'react';
-import { Banner } from '@astryxdesign/core/Banner';
-import { Button } from '@astryxdesign/core/Button';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Grid } from '@astryxdesign/core/Grid';
 import { Icon } from '@astryxdesign/core/Icon';
@@ -21,17 +19,16 @@ import {
   type LocalMenuPayload,
 } from '../lib/pos-types.ts';
 import { DietaryIcon } from './DietaryIcon.tsx';
+import { LocalWastageBar } from './LocalWastageBar.tsx';
 import { TablePagination } from './ui/TablePagination.tsx';
 
 export type { LocalMenuCategory, LocalMenuItem, LocalMenuPayload } from '../lib/pos-types.ts';
 
 export function MenuPage({
   menu,
-  onSyncNow,
   onToggleAvailability,
 }: {
   menu: LocalMenuPayload;
-  onSyncNow: () => void;
   onToggleAvailability: (itemId: string, nextAvail: boolean, autoTurnOnAt?: string | null) => Promise<void>;
 }) {
   const toast = useToast();
@@ -66,10 +63,9 @@ export function MenuPage({
   if (menu.items.length === 0) {
     return (
       <EmptyState
-        title="No Menu Items Synced Yet"
-        description="Build this outlet's menu on app.rasava.in — dishes, variations, add-ons, and area prices sync here automatically."
+        title="No menu items yet"
+        description="Add items in Rasava Cloud and they will appear here automatically."
         icon={<Icon icon={BookOpenText} size="lg" />}
-        actions={<Button label="Sync Now" variant="secondary" clickAction={onSyncNow} />}
       />
     );
   }
@@ -80,8 +76,8 @@ export function MenuPage({
       header: 'Dish',
       width: proportional(1.5, { minWidth: 240 }),
       renderCell: (i) => {
-        const varCount = menu.item_variations.filter((v) => v.item_id === i.id && v.is_active).length;
-        const overrideCount = menu.price_overrides.filter((p) => p.item_id === i.id).length;
+        const varCount = menu.menu_item_variations.filter((v) => v.menu_item_id === i.id && v.is_active).length;
+        const overrideCount = menu.price_overrides.filter((p) => p.menu_item_id === i.id).length;
         return (
           <HStack gap={2} vAlign="start">
             <DietaryIcon type={i.dietary_type} size="xsm" />
@@ -123,11 +119,11 @@ export function MenuPage({
     },
     {
       key: 'is_available',
-      header: 'Stock (86 Toggle)',
+      header: 'Availability',
       width: pixel(170),
       renderCell: (i) => (
         <Switch
-          label={i.is_available ? 'In Stock' : '86 / Out'}
+          label={i.is_available ? 'Available' : 'Unavailable'}
           value={i.is_available}
           isDisabled={togglingId === i.id}
           onChange={async (checked) => {
@@ -147,12 +143,7 @@ export function MenuPage({
 
   return (
     <VStack gap={4}>
-      <Banner
-        status="info"
-        title="Managed on app.rasava.in"
-        description="Edit dishes, variations, add-on groups, and prices in the Cloud Owner Dashboard. You can toggle 86 (Out of Stock) anytime right here, even offline."
-      />
-
+      <LocalWastageBar />
       <Grid columns={{ minWidth: 200, max: 3, repeat: 'fit' }} gap={3}>
         <TextInput
           label="Search"
@@ -188,8 +179,8 @@ export function MenuPage({
             }}
           >
             <SegmentedControlItem label="All" value="all" />
-            <SegmentedControlItem label="In Stock" value="available" />
-            <SegmentedControlItem label="86'd" value="unavailable" />
+            <SegmentedControlItem label="Available" value="available" />
+            <SegmentedControlItem label="Unavailable" value="unavailable" />
           </SegmentedControl>
         </VStack>
       </Grid>

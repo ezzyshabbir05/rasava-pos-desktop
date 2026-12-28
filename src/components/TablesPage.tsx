@@ -1,6 +1,5 @@
 import { useMemo, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
-import { Button } from '@astryxdesign/core/Button';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Grid } from '@astryxdesign/core/Grid';
 import { Icon } from '@astryxdesign/core/Icon';
@@ -34,12 +33,10 @@ export interface LocalFloorplanPayload {
 export function TablesPage({
   floorplan,
   orders,
-  onSyncNow,
   onSelectTable,
 }: {
   floorplan: LocalFloorplanPayload;
   orders: OrderSummary[];
-  onSyncNow: () => void;
   onSelectTable: (table: LocalDiningTable) => void;
 }) {
   const [selectedSection, setSelectedSection] = useState<string>('all');
@@ -74,10 +71,9 @@ export function TablesPage({
   if (floorplan.sections.length === 0) {
     return (
       <EmptyState
-        title="No Dining Areas Synced Yet"
-        description="Add floor areas (AC Dining, Rooftop) and tables on app.rasava.in — they appear here automatically over Live Sync."
+        title="No tables configured"
+        description="Add dining areas and tables in Rasava Cloud to start taking dine-in orders."
         icon={<Icon icon={UtensilsCrossed} size="lg" />}
-        actions={<Button label="Sync Now" variant="secondary" clickAction={onSyncNow} />}
       />
     );
   }

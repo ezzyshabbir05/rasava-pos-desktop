@@ -63,6 +63,7 @@ import { CancelKotItemDialog, type CancelItemTarget } from './CancelKotItemDialo
 import { ItemCustomizeDialog } from './ItemCustomizeDialog.tsx';
 import { ItemDetailsDialog, type ExtendedMenuItem } from './ItemDetailsDialog.tsx';
 import { ManagerApprovalDialog } from './ManagerApprovalDialog.tsx';
+import { MergeTransferDialog } from './MergeTransferDialog.tsx';
 import { OrderBillingPanel } from './OrderBillingPanel.tsx';
 import { ReceiptPreviewDialog } from './ReceiptPreviewDialog.tsx';
 import { SettlePaymentDialog } from './SettlePaymentDialog.tsx';
@@ -122,7 +123,7 @@ const PosMenuItemCard = memo(function PosMenuItemCard({
     },
     {
       id: 'stock',
-      label: item.is_available ? 'Mark Out of Stock (86)' : 'Mark In Stock',
+      label: item.is_available ? 'Mark Unavailable' : 'Mark Available',
       icon: <Icon icon={item.is_available ? Ban : CheckCircle2} size="sm" />,
       onClick: () => onToggleStock(item),
     },
@@ -240,6 +241,7 @@ export function PosOrderWorkspace({
   floorplan,
   allOrders,
   customers,
+  paymentMethods,
   cookingPresets,
   actorName,
   outletName,
@@ -256,6 +258,14 @@ export function PosOrderWorkspace({
   floorplan: LocalFloorplanPayload;
   allOrders: OrderSummary[];
   customers: CustomerDto[];
+  paymentMethods?: Array<{
+    code: string;
+    name: string;
+    is_credit_account: boolean;
+    requires_reference: boolean;
+    requires_customer: boolean;
+    is_active: boolean;
+  }>;
   cookingPresets: string[];
   actorName: string;
   outletName: string;
@@ -292,10 +302,16 @@ export function PosOrderWorkspace({
     }
   });
 
-  const [customItem, setCustomItem] = useState<ExtendedMenuItem | null>(null);
+  const [customState, setCustomState] = useState<{
+    item: ExtendedMenuItem;
+    initialQty?: number;
+    initialVariationId?: string | null;
+  } | null>(null);
+  const customItem = customState?.item ?? null;
   const [detailsItem, setDetailsItem] = useState<ExtendedMenuItem | null>(null);
   const [cancelTarget, setCancelTarget] = useState<CancelItemTarget | null>(null);
   const [splitOpen, setSplitOpen] = useState(false);
+  const [mergeOpen, setMergeOpen] = useState(false);
   const [moveOpen, setMoveOpen] = useState(false);
   const [targetTableId, setTargetTableId] = useState('');
   const [cancelInvTarget, setCancelInvTarget] = useState<InvoiceRecord | null>(null);
@@ -379,24 +395,24 @@ export function PosOrderWorkspace({
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
     const activeCatIds = new Set(
-      menu.categories.filter((c) => isScheduleActiveNow(c.schedule_json)).map((c) => c.id),
+      menu.categories.filter((c) => isScheduleActiveNow(c.availability_schedule)).map((c) => c.id),
     );
     return menu.items.filter((i) => {
       if (!activeCatIds.has(i.category_id)) return false;
-      if (!isScheduleActiveNow(i.schedule_json)) return false;
-      if (i.order_types.length > 0 && !i.order_types.includes(order.channel_code)) return false;
+      if (!isScheduleActiveNow(i.availability_schedule)) return false;
+      if (i.order_types.length > 0 && !i.order_types.includes(order.order_channel_code)) return false;
       if (selectedCat === 'favorites' && !favoriteIds.has(i.id) && !i.is_favorite) return false;
       if (selectedCat !== 'all' && selectedCat !== 'favorites' && i.category_id !== selectedCat) return false;
       if (!q) return true;
       return i.name.toLowerCase().includes(q) || (i.short_code?.toLowerCase().includes(q) ?? false);
     });
-  }, [favoriteIds, menu.categories, menu.items, order.channel_code, search, selectedCat]);
+  }, [favoriteIds, menu.categories, menu.items, order.order_channel_code, search, selectedCat]);
 
   const stagedQtyByMenuId = useMemo(() => {
     const map: Record<string, number> = {};
     for (const it of order.items) {
-      if (it.kot_status === 'STAGED' && it.item_id) {
-        map[it.item_id] = (map[it.item_id] ?? 0) + Math.round(it.qty_thousandths / 1000);
+      if (it.kitchen_status === 'STAGED' && it.menu_item_id) {
+        map[it.menu_item_id] = (map[it.menu_item_id] ?? 0) + Math.round(it.quantity_thousandths / 1000);
       }
     }
     return map;
@@ -405,13 +421,13 @@ export function PosOrderWorkspace({
   const subtotalMinor = useMemo(
     () =>
       order.items
-        .filter((i) => i.kot_status !== 'VOID' && !i.is_complimentary)
-        .reduce((sum, i) => sum + Math.round((i.unit_price_minor * i.qty_thousandths) / 1000), 0),
+        .filter((i) => i.kitchen_status !== 'VOID' && !i.is_complimentary)
+        .reduce((sum, i) => sum + Math.round((i.unit_price_minor * i.quantity_thousandths) / 1000), 0),
     [order.items],
   );
   const grandTotalMinor = Math.max(0, subtotalMinor - order.discount_minor + order.charges_minor);
   const totalOrderQty = useMemo(
-    () => order.items.filter((i) => i.kot_status !== 'VOID').reduce((s, i) => s + i.qty_thousandths / 1000, 0),
+    () => order.items.filter((i) => i.kitchen_status !== 'VOID').reduce((s, i) => s + i.quantity_thousandths / 1000, 0),
     [order.items],
   );
 
@@ -445,7 +461,7 @@ export function PosOrderWorkspace({
             item_id: itemId,
             variation_id: variationId ?? null,
             open_price_minor: openPriceMinor ?? null,
-            qty_thousandths: qtyThousandths,
+            quantity_thousandths: qtyThousandths,
             modifiers,
             note,
           },
@@ -469,30 +485,30 @@ export function PosOrderWorkspace({
         toast({ body: order.status === 'BILLED' ? 'Bill is locked — click Reopen to add items.' : 'Order is closed.' });
         return;
       }
+      const hasAnyAddons = menu.addon_groups.some((g) => g.is_active && g.menu_item_id === item.id);
       const needsDialog =
         item.has_variations ||
         item.item_type === 'COMBO' ||
         item.is_open_price ||
         item.allow_decimals ||
-        getApplicableAddonGroups(menu, item.id, null).length > 0 ||
-        cookingPresets.length > 0;
+        hasAnyAddons;
       if (needsDialog) {
-        setCustomItem(item);
+        setCustomState({ item });
       } else {
         void addItemToOrder(item.id, 1000, [], '');
       }
     },
-    [addItemToOrder, cookingPresets.length, isLockedForPunch, menu, order.status, toast],
+    [addItemToOrder, isLockedForPunch, menu.addon_groups, order.status, toast],
   );
 
   const handleDecrementMenuItem = useCallback(
     async (itemId: string) => {
       if (!electron) return;
-      const line = [...order.items].reverse().find((i) => i.kot_status === 'STAGED' && i.item_id === itemId);
+      const line = [...order.items].reverse().find((i) => i.kitchen_status === 'STAGED' && i.menu_item_id === itemId);
       if (!line) return;
       const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/items/${line.id}`, {
         method: 'PATCH',
-        body: { qty_thousandths: line.qty_thousandths - 1000 },
+        body: { quantity_thousandths: line.quantity_thousandths - 1000 },
       });
       if (res.ok && res.data) onOrderUpdated(res.data);
     },
@@ -508,10 +524,10 @@ export function PosOrderWorkspace({
         body: { is_available: targetAvail, auto_turn_on_at: autoTurnOnAt ?? null },
       });
       if (!res.ok) {
-        toast({ type: 'error', body: res.error?.message || 'Stock update failed' });
+        toast({ type: 'error', body: res.error?.message || 'Unable to update availability.' });
         return;
       }
-      toast({ type: 'info', body: `${item.name} marked ${targetAvail ? 'In Stock' : 'Out of Stock (86)'}.` });
+      toast({ type: 'info', body: `${item.name} marked ${targetAvail ? 'available' : 'unavailable'}.` });
       onMenuChanged?.();
     },
     [electron, onMenuChanged, toast],
@@ -528,6 +544,24 @@ export function PosOrderWorkspace({
       return;
     }
     const norm = parsed.code.toLowerCase();
+    const varMatch =
+      menu.menu_item_variations.find((v) => v.is_active && v.is_available && v.short_code?.toLowerCase() === norm) ??
+      menu.menu_item_variations.find((v) => v.is_active && v.is_available && v.short_code?.toLowerCase().startsWith(norm));
+    if (varMatch) {
+      const parentItem = menu.items.find((i) => i.id === varMatch.menu_item_id && i.is_available);
+      if (parentItem) {
+        setShortCode('');
+        setShortCodeError(null);
+        const varAddons = getApplicableAddonGroups(menu, parentItem.id, varMatch.id);
+        if (parentItem.is_open_price || parentItem.item_type === 'COMBO' || varAddons.length > 0) {
+          setCustomState({ item: parentItem, initialQty: parsed.qty, initialVariationId: varMatch.id });
+          return;
+        }
+        await addItemToOrder(parentItem.id, parsed.qty * 1000, [], '', varMatch.id);
+        toast({ type: 'info', body: `Added ${parsed.qty} × ${parentItem.name} (${varMatch.name})` });
+        return;
+      }
+    }
     const match =
       menu.items.find((i) => i.is_available && i.short_code?.toLowerCase() === norm) ??
       menu.items.find((i) => i.is_available && i.short_code?.toLowerCase().startsWith(norm));
@@ -537,8 +571,9 @@ export function PosOrderWorkspace({
     }
     setShortCode('');
     setShortCodeError(null);
-    if (match.has_variations || match.is_open_price || match.item_type === 'COMBO' || getApplicableAddonGroups(menu, match.id, null).length > 0) {
-      setCustomItem(match);
+    const hasAnyAddons = menu.addon_groups.some((g) => g.is_active && g.menu_item_id === match.id);
+    if (match.has_variations || match.is_open_price || match.item_type === 'COMBO' || match.allow_decimals || hasAnyAddons) {
+      setCustomState({ item: match, initialQty: parsed.qty });
       return;
     }
     await addItemToOrder(match.id, parsed.qty * 1000, [], '');
@@ -602,7 +637,7 @@ export function PosOrderWorkspace({
     }
   }
 
-  async function handleGenerateBill(splitLabel?: string, splitItems?: Array<{ order_item_id: string; qty_thousandths: number }>) {
+  async function handleGenerateBill(splitLabel?: string, splitItems?: Array<{ order_item_id: string; quantity_thousandths: number }>) {
     if (!electron) return;
     setBusy(true);
     try {
@@ -629,7 +664,7 @@ export function PosOrderWorkspace({
 
   const toolbarTitle = order.table_code
     ? `Table ${order.table_code} · ${order.order_number}`
-    : `${getChannelLabel(order.channel_code)} · ${order.order_number}`;
+    : `${getChannelLabel(order.order_channel_code)} · ${order.order_number}`;
 
   const searchInputs = (
     <HStack gap={2} vAlign="center" width="100%">
@@ -700,7 +735,7 @@ export function PosOrderWorkspace({
             <PosMenuItemCard
               key={item.id}
               item={item}
-              priceLabel={getItemPriceLabel(menu, item, activeSectionId, order.channel_code)}
+              priceLabel={getItemPriceLabel(menu, item, activeSectionId, order.order_channel_code)}
               hasCustomizations={
                 item.has_variations ||
                 item.item_type === 'COMBO' ||
@@ -793,7 +828,7 @@ export function PosOrderWorkspace({
       if (!electron) return;
       const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/items/${item.id}`, {
         method: 'PATCH',
-        body: { qty_thousandths: nextQtyTh },
+        body: { quantity_thousandths: nextQtyTh },
       });
       if (res.ok && res.data) onOrderUpdated(res.data);
     },
@@ -810,7 +845,7 @@ export function PosOrderWorkspace({
           return;
         }
         onOrderUpdated(res.data);
-        toast({ type: 'info', body: `KOT fired (${res.data.kots[0]?.kot_number || 'OK'})` });
+        toast({ type: 'info', body: `KOT fired (${res.data.kitchen_order_tickets[0]?.kot_number || 'OK'})` });
       } finally {
         setBusy(false);
       }
@@ -828,11 +863,12 @@ export function PosOrderWorkspace({
         orderId: order.id,
         orderItemId: it.id,
         itemName: it.item_name,
-        maxQty: Math.round((it.qty_thousandths - it.invoiced_qty_th) / 1000) || 1,
-        kotStatus: it.kot_status,
+        maxQty: Math.round((it.quantity_thousandths - it.invoiced_quantity_thousandths) / 1000) || 1,
+        kotStatus: it.kitchen_status,
       });
     },
     onOpenSplit: () => setSplitOpen(true),
+    onOpenMergeTransfer: () => setMergeOpen(true),
     onGenerateBill: () => void handleGenerateBill(),
     onPrintInvoice: (inv: InvoiceRecord) => {
       if (requirePinForReprint && Boolean(inv.original_printed_at)) {
@@ -1014,14 +1050,16 @@ export function PosOrderWorkspace({
         item={customItem}
         menu={menu}
         sectionId={activeSectionId}
-        channelCode={order.channel_code}
+        channelCode={order.order_channel_code}
         cookingPresets={cookingPresets}
-        onClose={() => setCustomItem(null)}
+        initialQty={customState?.initialQty}
+        initialVariationId={customState?.initialVariationId}
+        onClose={() => setCustomState(null)}
         onConfirm={({ variationId, openPriceMinor, qtyThousandths, modifiers, note }) => {
           if (customItem) {
             void addItemToOrder(customItem.id, qtyThousandths, modifiers, note, variationId, openPriceMinor);
           }
-          setCustomItem(null);
+          setCustomState(null);
         }}
       />
 
@@ -1086,9 +1124,57 @@ export function PosOrderWorkspace({
         onConfirm={(label, lines) => void handleGenerateBill(label, lines)}
       />
 
+      <MergeTransferDialog
+        isOpen={mergeOpen}
+        order={order}
+        allOrders={allOrders}
+        floorplan={floorplan}
+        isBusy={busy}
+        onClose={() => setMergeOpen(false)}
+        onMergeOrder={async (targetOrderId) => {
+          if (!electron) return;
+          setBusy(true);
+          try {
+            const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/merge`, {
+              method: 'POST',
+              body: { target_order_id: targetOrderId, actor_name: actorName },
+            });
+            if (!res.ok || !res.data) {
+              toast({ type: 'error', body: res.error?.message || 'Merge failed' });
+              return;
+            }
+            setMergeOpen(false);
+            onOrderUpdated(res.data);
+            toast({ type: 'info', body: `Merged into ${res.data.order_number}.` });
+          } finally {
+            setBusy(false);
+          }
+        }}
+        onTransferItems={async (payload) => {
+          if (!electron) return;
+          setBusy(true);
+          try {
+            const res = await electron.bridge<{ source: OrderDetail; target: OrderDetail }>(
+              `/local/orders/${order.id}/transfer-items`,
+              { method: 'POST', body: { ...payload, actor_name: actorName } },
+            );
+            if (!res.ok || !res.data) {
+              toast({ type: 'error', body: res.error?.message || 'Transfer failed' });
+              return;
+            }
+            setMergeOpen(false);
+            onOrderUpdated(res.data.source);
+            toast({ type: 'info', body: `Transferred items to ${res.data.target.table_code ? `Table ${res.data.target.table_code}` : res.data.target.order_number}.` });
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
+
       <SettlePaymentDialog
         invoice={settleInvoice}
         customers={customers}
+        paymentMethods={paymentMethods}
         defaultCustomerId={order.customer_id}
         isSettling={busy}
         onClose={() => setSettleInvoice(null)}
@@ -1154,7 +1240,7 @@ export function PosOrderWorkspace({
         />
         <Selector
           label="Target Vacant Table"
-          options={vacantTables.map((t) => ({ value: t.id, label: `Table ${t.table_code} (${t.capacity} seats)` }))}
+          options={vacantTables.map((t) => ({ value: t.id, label: `Table ${t.table_code} (${t.seat_capacity} seats)` }))}
           value={targetTableId}
           onChange={(v) => v && setTargetTableId(v)}
         />

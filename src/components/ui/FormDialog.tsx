@@ -54,12 +54,11 @@ export function FormDialog({
     footer !== undefined ? (
       footer
     ) : onSubmit ? (
-      <HStack gap={2} justify="end" width="100%">
-        <Button label={cancelLabel} variant="ghost" size="md" onClick={onClose} />
+      <HStack gap={2} hAlign="end">
+        <Button label={cancelLabel} variant="secondary" onClick={onClose} />
         <Button
           label={submitLabel}
           variant={submitVariant}
-          size="md"
           icon={submitIcon}
           isLoading={isSubmitting}
           isDisabled={isSubmitDisabled}
@@ -76,17 +75,15 @@ export function FormDialog({
       width={width}
     >
       <Layout
-        height="auto"
         header={
           <DialogHeader
             title={title}
             subtitle={subtitle}
             onOpenChange={(open) => !open && onClose()}
-            hasDivider
           />
         }
         content={
-          <LayoutContent padding={4} isScrollable={isScrollable}>
+          <LayoutContent isScrollable={isScrollable}>
             <VStack gap={3} width="100%">
               {errorMessage && (
                 <Banner
@@ -102,7 +99,7 @@ export function FormDialog({
         }
         footer={
           resolvedFooter ? (
-            <LayoutFooter padding={4} hasDivider>
+            <LayoutFooter>
               {resolvedFooter}
             </LayoutFooter>
           ) : undefined

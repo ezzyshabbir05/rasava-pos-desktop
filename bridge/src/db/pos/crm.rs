@@ -66,7 +66,7 @@ impl LocalDb {
     pub fn get_customer_ledger(&self, customer_id: &str) -> Vec<Value> {
         let conn = self.conn();
         conn.prepare(
-            "SELECT id, entry_type, amount_minor, reference_id, notes, created_by_name, created_at FROM customer_ledger WHERE customer_id = ?1 ORDER BY created_at DESC LIMIT 200",
+            "SELECT id, entry_type, amount_minor, reference_id, notes, created_by_name, created_at FROM customer_ledger_entries WHERE customer_id = ?1 ORDER BY created_at DESC LIMIT 200",
         )
         .ok()
         .and_then(|mut s| {
@@ -100,7 +100,7 @@ impl LocalDb {
         tx.execute("UPDATE customers SET credit_balance_minor = ?2, updated_at = ?3 WHERE id = ?1", params![customer_id, next_bal, now_ts])?;
         let entry_id = new_uuid();
         tx.execute(
-            "INSERT INTO customer_ledger (id, customer_id, entry_type, amount_minor, notes, created_by_name, created_at) VALUES (?1, ?2, 'CREDIT_PAYMENT', ?3, ?4, ?5, ?6)",
+            "INSERT INTO customer_ledger_entries (id, customer_id, entry_type, amount_minor, notes, created_by_name, created_at) VALUES (?1, ?2, 'CREDIT_PAYMENT', ?3, ?4, ?5, ?6)",
             params![entry_id, customer_id, amount_minor, notes.trim(), actor, now_ts],
         )?;
         let cust_snap = load_customer_snapshot_tx(&tx, customer_id)?;
@@ -191,7 +191,7 @@ impl LocalDb {
     pub fn list_waitlist(&self) -> Vec<Value> {
         let conn = self.conn();
         conn.prepare(
-            "SELECT id, guest_name, guest_phone, party_size, quoted_wait_min, table_id, status, notes, created_at FROM waitlist_entries ORDER BY created_at DESC LIMIT 150",
+            "SELECT id, guest_name, guest_phone, party_size, quoted_wait_minutes, table_id, status, notes, created_at FROM waitlist_entries ORDER BY created_at DESC LIMIT 150",
         )
         .ok()
         .and_then(|mut s| {
@@ -201,7 +201,7 @@ impl LocalDb {
                     "guest_name": r.get::<_, String>(1)?,
                     "guest_phone": r.get::<_, String>(2)?,
                     "party_size": r.get::<_, i64>(3)?,
-                    "quoted_wait_min": r.get::<_, i64>(4)?,
+                    "quoted_wait_minutes": r.get::<_, i64>(4)?,
                     "table_id": r.get::<_, Option<String>>(5)?,
                     "status": r.get::<_, String>(6)?,
                     "notes": r.get::<_, String>(7)?,
@@ -221,18 +221,18 @@ impl LocalDb {
         let status = input.status.unwrap_or("WAITING").to_ascii_uppercase();
         tx.execute(
             r#"
-            INSERT INTO waitlist_entries (id, guest_name, guest_phone, party_size, quoted_wait_min, table_id, status, notes, created_at, updated_at)
+            INSERT INTO waitlist_entries (id, guest_name, guest_phone, party_size, quoted_wait_minutes, table_id, status, notes, created_at, updated_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
             ON CONFLICT(id) DO UPDATE SET
               guest_name = excluded.guest_name, guest_phone = excluded.guest_phone,
-              party_size = excluded.party_size, quoted_wait_min = excluded.quoted_wait_min,
+              party_size = excluded.party_size, quoted_wait_minutes = excluded.quoted_wait_minutes,
               table_id = excluded.table_id, status = excluded.status, notes = excluded.notes, updated_at = excluded.updated_at
             "#,
             params![id, input.guest_name.trim(), input.guest_phone.trim(), input.party_size.max(1), input.reserved_for_or_wait.max(0), input.table_id, status, input.notes.trim(), input.now_ts],
         )?;
         let out = json!({
             "id": id, "guest_name": input.guest_name.trim(), "guest_phone": input.guest_phone.trim(),
-            "party_size": input.party_size.max(1), "quoted_wait_min": input.reserved_for_or_wait.max(0),
+            "party_size": input.party_size.max(1), "quoted_wait_minutes": input.reserved_for_or_wait.max(0),
             "table_id": input.table_id, "status": status, "notes": input.notes.trim(),
         });
         enqueue_outbox_tx(&tx, "WAITLIST_UPSERT", &out, input.now_ts)?;
@@ -249,9 +249,9 @@ impl LocalDb {
             params![id, next, table_id, now_ts],
         )?;
         let out = tx.query_row(
-            "SELECT guest_name, guest_phone, party_size, quoted_wait_min, table_id, status, notes FROM waitlist_entries WHERE id = ?1",
+            "SELECT guest_name, guest_phone, party_size, quoted_wait_minutes, table_id, status, notes FROM waitlist_entries WHERE id = ?1",
             params![id],
-            |r| Ok(json!({ "id": id, "guest_name": r.get::<_, String>(0)?, "guest_phone": r.get::<_, String>(1)?, "party_size": r.get::<_, i64>(2)?, "quoted_wait_min": r.get::<_, i64>(3)?, "table_id": r.get::<_, Option<String>>(4)?, "status": r.get::<_, String>(5)?, "notes": r.get::<_, String>(6)? })),
+            |r| Ok(json!({ "id": id, "guest_name": r.get::<_, String>(0)?, "guest_phone": r.get::<_, String>(1)?, "party_size": r.get::<_, i64>(2)?, "quoted_wait_minutes": r.get::<_, i64>(3)?, "table_id": r.get::<_, Option<String>>(4)?, "status": r.get::<_, String>(5)?, "notes": r.get::<_, String>(6)? })),
         )?;
         enqueue_outbox_tx(&tx, "WAITLIST_UPSERT", &out, now_ts)?;
         tx.commit()?;

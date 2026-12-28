@@ -42,6 +42,7 @@ import { SidePane } from '../ui/SidePane.tsx';
 import { TablePagination } from '../ui/TablePagination.tsx';
 import { ManagerApprovalDialog } from './ManagerApprovalDialog.tsx';
 import { ReceiptPreviewDialog } from './ReceiptPreviewDialog.tsx';
+import { RefundCreditNoteDialog } from './RefundCreditNoteDialog.tsx';
 import { SettlePaymentDialog } from './SettlePaymentDialog.tsx';
 
 type OrderTabFilter = 'all' | 'open' | 'billed' | 'closed' | 'hold';
@@ -49,6 +50,7 @@ type OrderTabFilter = 'all' | 'open' | 'billed' | 'closed' | 'hold';
 export function OrdersBillingPage({
   orders,
   customers,
+  paymentMethods,
   actorName,
   outletName,
   gstin,
@@ -60,6 +62,14 @@ export function OrdersBillingPage({
 }: {
   orders: OrderSummary[];
   customers: CustomerDto[];
+  paymentMethods?: Array<{
+    code: string;
+    name: string;
+    is_credit_account: boolean;
+    requires_reference: boolean;
+    requires_customer: boolean;
+    is_active: boolean;
+  }>;
   actorName: string;
   outletName: string;
   gstin?: string | null;
@@ -82,6 +92,8 @@ export function OrdersBillingPage({
   const [drawerOrder, setDrawerOrder] = useState<OrderDetail | null>(null);
   const [previewInv, setPreviewInv] = useState<InvoiceRecord | null>(null);
   const [settleInv, setSettleInv] = useState<InvoiceRecord | null>(null);
+  const [refundInv, setRefundInv] = useState<InvoiceRecord | null>(null);
+  const [refundBusy, setRefundBusy] = useState(false);
   const [cancelInv, setCancelInv] = useState<InvoiceRecord | null>(null);
   const [cancelReason, setCancelReason] = useState('');
   const [cancelBusy, setCancelBusy] = useState(false);
@@ -164,7 +176,7 @@ export function OrdersBillingPage({
         o.order_number.toLowerCase().includes(q) ||
         (o.table_code?.toLowerCase().includes(q) ?? false) ||
         (o.guest_name?.toLowerCase().includes(q) ?? false) ||
-        o.channel_code.toLowerCase().includes(q)
+        o.order_channel_code.toLowerCase().includes(q)
       );
     });
   }, [orders, search, statusFilter]);
@@ -201,7 +213,7 @@ export function OrdersBillingPage({
         <VStack gap={0.5}>
           <Text weight="semibold" size="sm">{o.order_number}</Text>
           <Text type="supporting" size="xsm" color="secondary">
-            {o.table_code ? `Table ${o.table_code}` : getChannelLabel(o.channel_code)}
+            {o.table_code ? `Table ${o.table_code}` : getChannelLabel(o.order_channel_code)}
             {o.guest_name ? ` · ${o.guest_name}` : ''}
           </Text>
         </VStack>
@@ -254,7 +266,7 @@ export function OrdersBillingPage({
         <VStack gap={0.5}>
           <Text weight="semibold" size="sm">{i.invoice_number}</Text>
           <Text type="supporting" size="xsm" color="secondary">
-            {i.table_code ? `Table ${i.table_code}` : getChannelLabel(i.channel_code ?? 'TAKEAWAY')}
+            {i.table_code ? `Table ${i.table_code}` : getChannelLabel(i.order_channel_code ?? 'TAKEAWAY')}
           </Text>
         </VStack>
       ),
@@ -311,7 +323,7 @@ export function OrdersBillingPage({
               }
             }}
           />
-          {i.status !== 'PAID' && i.status !== 'CANCELLED' && (
+          {i.status !== 'PAID' && i.status !== 'CANCELLED' && i.invoice_type !== 'CREDIT_NOTE' && (
             <>
               <Button
                 label="Settle"
@@ -331,6 +343,14 @@ export function OrdersBillingPage({
                 }}
               />
             </>
+          )}
+          {i.invoice_type !== 'CREDIT_NOTE' && i.status !== 'CANCELLED' && i.paid_minor > (i.refunded_minor ?? 0) && (
+            <Button
+              label="Refund"
+              size="sm"
+              variant="ghost"
+              onClick={() => setRefundInv(i)}
+            />
           )}
         </HStack>
       ),
@@ -454,7 +474,7 @@ export function OrdersBillingPage({
         title={drawerOrder ? drawerOrder.order_number : 'Order'}
         subtitle={
           drawerOrder
-            ? `${drawerOrder.table_code ? `Table ${drawerOrder.table_code}` : getChannelLabel(drawerOrder.channel_code)}${drawerOrder.guest_name ? ` · ${drawerOrder.guest_name}` : ''}`
+            ? `${drawerOrder.table_code ? `Table ${drawerOrder.table_code}` : getChannelLabel(drawerOrder.order_channel_code)}${drawerOrder.guest_name ? ` · ${drawerOrder.guest_name}` : ''}`
             : ''
         }
         headerEndContent={
@@ -486,23 +506,23 @@ export function OrdersBillingPage({
         {drawerOrder && (
           <VStack gap={4} width="100%">
             <VStack gap={2} width="100%">
-              <Heading level={5}>Items ({drawerOrder.items.filter((i) => i.kot_status !== 'VOID').length})</Heading>
+              <Heading level={5}>Items ({drawerOrder.items.filter((i) => i.kitchen_status !== 'VOID').length})</Heading>
               {drawerOrder.items
-                .filter((i) => i.kot_status !== 'VOID')
+                .filter((i) => i.kitchen_status !== 'VOID')
                 .map((it) => (
                   <HStack key={it.id} justify="between" vAlign="center" width="100%">
                     <VStack gap={0}>
                       <Text size="sm" weight="medium">
-                        {formatQty(it.qty_thousandths)} × {it.item_name}
+                        {formatQty(it.quantity_thousandths)} × {it.item_name}
                         {it.is_complimentary ? ' (COMP)' : ''}
                       </Text>
                       <Text type="supporting" size="xsm" color="secondary">
-                        {it.kot_status}
+                        {it.kitchen_status}
                         {it.note ? ` · ${it.note}` : ''}
                       </Text>
                     </VStack>
                     <Text size="sm" weight="semibold" hasTabularNumbers>
-                      {formatINR(it.is_complimentary ? 0 : Math.round((it.unit_price_minor * it.qty_thousandths) / 1000))}
+                      {formatINR(it.is_complimentary ? 0 : Math.round((it.unit_price_minor * it.quantity_thousandths) / 1000))}
                     </Text>
                   </HStack>
                 ))}
@@ -579,6 +599,7 @@ export function OrdersBillingPage({
       <SettlePaymentDialog
         invoice={settleInv}
         customers={customers}
+        paymentMethods={paymentMethods}
         onClose={() => setSettleInv(null)}
         onConfirm={async (payload) => {
           if (!electron || !settleInv) return;
@@ -639,6 +660,34 @@ export function OrdersBillingPage({
           isRequired
         />
       </FormDialog>
+
+      <RefundCreditNoteDialog
+        invoice={refundInv}
+        paymentMethods={paymentMethods}
+        isBusy={refundBusy}
+        onClose={() => setRefundInv(null)}
+        onConfirm={async (payload) => {
+          if (!electron || !refundInv) return;
+          setRefundBusy(true);
+          try {
+            const res = await electron.bridge(`/local/invoices/${refundInv.id}/refund`, {
+              method: 'POST',
+              body: { ...payload, actor_name: actorName },
+            });
+            if (!res.ok) {
+              toast({ type: 'error', body: res.error?.message || 'Refund failed' });
+              return;
+            }
+            setRefundInv(null);
+            await loadInvoices();
+            if (drawerOrder) void openOrderDrawer(drawerOrder.id);
+            onRefresh();
+            toast({ type: 'info', body: 'Credit note issued & queued for Cloud sync.' });
+          } finally {
+            setRefundBusy(false);
+          }
+        }}
+      />
 
       <ManagerApprovalDialog
         isOpen={Boolean(pinAction)}

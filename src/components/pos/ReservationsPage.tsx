@@ -59,7 +59,7 @@ export function ReservationsPage({ mode }: { mode: 'reservations' | 'waitlist' }
           guest_name: guestName.trim(),
           guest_phone: guestPhone.trim(),
           party_size: partySize,
-          quoted_wait_min: mode === 'waitlist' ? waitMin : undefined,
+          quoted_wait_minutes: mode === 'waitlist' ? waitMin : undefined,
           notes: notes.trim(),
         },
       });
@@ -148,7 +148,7 @@ export function ReservationsPage({ mode }: { mode: 'reservations' | 'waitlist' }
       ),
     },
     { key: 'party_size', header: 'Party', width: pixel(80), renderCell: (w) => <Text size="sm" hasTabularNumbers>{w.party_size}</Text> },
-    { key: 'quoted_wait_min', header: 'Wait', width: pixel(105), renderCell: (w) => <Text size="sm" hasTabularNumbers>{w.quoted_wait_min} min</Text> },
+    { key: 'quoted_wait_minutes', header: 'Wait', width: pixel(105), renderCell: (w) => <Text size="sm" hasTabularNumbers>{w.quoted_wait_minutes} min</Text> },
     {
       key: 'status',
       header: 'Status',

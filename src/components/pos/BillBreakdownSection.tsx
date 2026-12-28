@@ -22,11 +22,13 @@ export function BillBreakdownSection({
   subtotalMinor,
   discountMinor,
   chargesMinor,
+  estimatedPackingMinor = 0,
   taxMinor = 0,
 }: {
   subtotalMinor: number;
   discountMinor: number;
   chargesMinor: number;
+  estimatedPackingMinor?: number;
   taxMinor?: number;
 }) {
   const [isOpen, setIsOpen] = useState(false);
@@ -34,6 +36,7 @@ export function BillBreakdownSection({
   const collapsedSummary = [
     discountMinor > 0 ? `-${formatINR(discountMinor)} disc` : '',
     chargesMinor > 0 ? `+${formatINR(chargesMinor)} chg` : '',
+    estimatedPackingMinor > 0 ? `+${formatINR(estimatedPackingMinor)} pack (est.)` : '',
     taxMinor > 0 ? `+${formatINR(taxMinor)} tax` : '',
   ]
     .filter(Boolean)
@@ -63,7 +66,10 @@ export function BillBreakdownSection({
             <BreakdownRow label="Order Discount" value={`-${formatINR(discountMinor)}`} />
           )}
           {chargesMinor > 0 && (
-            <BreakdownRow label="Service Charge" value={formatINR(chargesMinor)} />
+            <BreakdownRow label="Service / Billed Charges" value={formatINR(chargesMinor)} />
+          )}
+          {estimatedPackingMinor > 0 && (
+            <BreakdownRow label="Packing Charge (est.)" value={formatINR(estimatedPackingMinor)} />
           )}
           {taxMinor > 0 && (
             <BreakdownRow label="Taxes (GST)" value={formatINR(taxMinor)} />

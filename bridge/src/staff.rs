@@ -151,3 +151,27 @@ pub(crate) async fn local_staff_logout(
     }
     Ok(Json(serde_json::json!({ "ok": true })))
 }
+
+pub(crate) async fn local_staff_restore(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<StaffLogoutRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<BridgeError>)> {
+    require_bridge_token(&headers, &state.bridge_token)?;
+    let Some(tok) = req.token.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Err(json_err(
+            StatusCode::UNAUTHORIZED,
+            "SESSION_EXPIRED",
+            "No active staff session.",
+        ));
+    };
+    let now = Utc::now().timestamp();
+    match state.db.restore_staff_session(tok, now) {
+        Some(data) => Ok(Json(data)),
+        None => Err(json_err(
+            StatusCode::UNAUTHORIZED,
+            "SESSION_EXPIRED",
+            "Staff session expired or account is inactive.",
+        )),
+    }
+}

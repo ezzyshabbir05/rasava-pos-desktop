@@ -30,6 +30,9 @@ interface PrinterDto {
   paper_width_mm: number;
   fallback_printer_id: string | null;
   opens_cash_drawer: boolean;
+  print_roles?: string[];
+  station_codes?: string[];
+  copies?: number;
   is_active: boolean;
 }
 
@@ -48,29 +51,43 @@ const ROLE_LABELS: Record<string, string> = {
   KDS: 'Kitchen Display',
 };
 
-export function LanPrintersSettings({ onPrintQueueChanged }: { onPrintQueueChanged: () => void }) {
+export function LanPrintersSettings({
+  onPrintQueueChanged,
+  kitchenStations = [],
+}: {
+  onPrintQueueChanged: () => void;
+  kitchenStations?: Array<{ id: string; code: string; name: string }>;
+}) {
   const toast = useToast();
   const electron = window.rasavaElectron;
 
   const [lan, setLan] = useState<LanStatusDto | null>(null);
   const [printers, setPrinters] = useState<PrinterDto[]>([]);
+  const [windowsPrinters, setWindowsPrinters] = useState<string[]>([]);
   const [copiedKey, setCopiedKey] = useState<'endpoint' | 'code' | null>(null);
   const [codeBusy, setCodeBusy] = useState(false);
 
   const [name, setName] = useState('');
+  const [connType, setConnType] = useState<'TCP_9100' | 'WINDOWS_RAW' | 'VIRTUAL'>('TCP_9100');
   const [addr, setAddr] = useState('192.168.1.50');
   const [port, setPort] = useState(9100);
+  const [paperWidth, setPaperWidth] = useState<number>(80);
+  const [copies, setCopies] = useState<number>(1);
+  const [roles, setRoles] = useState<string[]>(['RECEIPT', 'KOT', 'VOID_KOT', 'Z_REPORT']);
+  const [stationCodes, setStationCodes] = useState<string[]>([]);
   const [fallbackId, setFallbackId] = useState('');
   const [drawer, setDrawer] = useState(false);
 
   const load = useCallback(async () => {
     if (!electron) return;
-    const [lRes, pRes] = await Promise.all([
+    const [lRes, pRes, wRes] = await Promise.all([
       electron.bridge<LanStatusDto>('/local/lan/status'),
       electron.bridge<{ printers: PrinterDto[] }>('/local/printers'),
+      electron.bridge<{ printers: string[] }>('/local/printers/windows'),
     ]);
     if (lRes.ok && lRes.data) setLan(lRes.data);
     if (pRes.ok && pRes.data) setPrinters(pRes.data.printers);
+    if (wRes.ok && wRes.data) setWindowsPrinters(wRes.data.printers);
   }, [electron]);
 
   useEffect(() => {
@@ -109,6 +126,15 @@ export function LanPrintersSettings({ onPrintQueueChanged }: { onPrintQueueChang
     }
   }
 
+  function toggleRole(r: string) {
+    setRoles((prev) => (prev.includes(r) ? prev.filter((x) => x !== r) : [...prev, r]));
+  }
+
+  function toggleStation(code: string) {
+    const up = code.toUpperCase();
+    setStationCodes((prev) => (prev.includes(up) ? prev.filter((x) => x !== up) : [...prev, up]));
+  }
+
   async function handleAddPrinter(e: FormEvent) {
     e.preventDefault();
     if (!electron || !name.trim()) return;
@@ -116,20 +142,27 @@ export function LanPrintersSettings({ onPrintQueueChanged }: { onPrintQueueChang
       method: 'POST',
       body: {
         name: name.trim(),
-        connection_type: 'TCP_9100',
-        address: addr.trim(),
-        port,
-        paper_width_mm: 80,
+        connection_type: connType,
+        address: connType === 'VIRTUAL' ? 'virtual' : addr.trim(),
+        port: connType === 'TCP_9100' ? port : 9100,
+        paper_width_mm: paperWidth,
         fallback_printer_id: fallbackId || null,
         opens_cash_drawer: drawer,
+        print_roles: roles.length > 0 ? roles : ['RECEIPT', 'KOT', 'VOID_KOT', 'Z_REPORT'],
+        station_codes: stationCodes,
+        copies,
         is_active: true,
       },
     });
-    if (res.ok) {
-      setName('');
-      await load();
-      toast({ type: 'info', body: 'Printer saved.' });
+    if (!res.ok) {
+      toast({ type: 'error', body: res.error?.message || 'Could not save printer.' });
+      return;
     }
+    setName('');
+    setStationCodes([]);
+    setDrawer(false);
+    await load();
+    toast({ type: 'info', body: 'Printer saved.' });
   }
 
   return (
@@ -137,9 +170,9 @@ export function LanPrintersSettings({ onPrintQueueChanged }: { onPrintQueueChang
       <Card padding={5}>
         <VStack gap={4} width="100%">
           <VStack gap={1}>
-            <Heading level={4}>Local Network</Heading>
+            <Heading level={4}>Connected Devices</Heading>
             <Text color="secondary">
-              Secondary counters, Captain devices, and Kitchen Displays connect directly over shop Wi-Fi without internet.
+              Connect secondary counters, captain devices, and kitchen displays over the same Wi-Fi.
             </Text>
           </VStack>
 
@@ -195,20 +228,20 @@ export function LanPrintersSettings({ onPrintQueueChanged }: { onPrintQueueChang
           </FormLayout>
 
           <MetadataList columns="single" label={{ position: 'start', width: 150 }}>
-            <MetadataListItem label="LAN Hub">
-              {lan?.lan_active === false ? 'Stopped' : `Listening on port ${actualPort}`}
+            <MetadataListItem label="Status">
+              {lan?.lan_active === false ? 'Stopped' : 'Ready'}
             </MetadataListItem>
-            <MetadataListItem label="Auto-discovery">
+            <MetadataListItem label="Discovery">
               {lan?.mdns?.active
-                ? `Active (${lan.mdns.service_type})`
+                ? 'Active'
                 : lan?.mdns?.available === false
-                  ? 'Unavailable — use manual IP'
+                  ? 'Manual IP only'
                   : 'Standby'}
             </MetadataListItem>
           </MetadataList>
 
           <Text type="supporting" color="secondary">
-            Each pairing code is single-use. Connect all devices to the same Wi-Fi (avoid Guest Wi-Fi / AP isolation).
+            Codes are single-use. Keep all devices on the same Wi-Fi network.
           </Text>
 
           {activeClients.length > 0 && (
@@ -262,25 +295,63 @@ export function LanPrintersSettings({ onPrintQueueChanged }: { onPrintQueueChang
                 <TextInput
                   label="Printer Name"
                   isRequired
-                  placeholder="Kitchen / Main Counter"
+                  placeholder="Tandoor / Main Counter"
                   value={name}
                   onChange={setName}
                   width="100%"
                 />
-                <TextInput
-                  label="TCP IP Address"
-                  isRequired
-                  value={addr}
-                  onChange={setAddr}
+                <Selector
+                  label="Connection Type"
+                  options={[
+                    { value: 'TCP_9100', label: 'Network (TCP 9100)' },
+                    { value: 'WINDOWS_RAW', label: 'USB / Windows Printer (RAW)' },
+                    { value: 'VIRTUAL', label: 'Virtual (Test / No Hardware)' },
+                  ]}
+                  value={connType}
+                  onChange={(v) => {
+                    if (!v) return;
+                    setConnType(v as 'TCP_9100' | 'WINDOWS_RAW' | 'VIRTUAL');
+                    if (v === 'WINDOWS_RAW' && windowsPrinters.length > 0) setAddr(windowsPrinters[0]);
+                  }}
                   width="100%"
                 />
-                <NumberInput
-                  label="Port"
-                  value={port}
-                  onChange={(v) => setPort(v ?? 9100)}
-                  min={1}
-                  max={65535}
+                {connType === 'TCP_9100' && (
+                  <>
+                    <TextInput label="TCP IP Address" isRequired value={addr} onChange={setAddr} width="100%" />
+                    <NumberInput label="Port" value={port} onChange={(v) => setPort(v ?? 9100)} min={1} max={65535} />
+                  </>
+                )}
+                {connType === 'WINDOWS_RAW' && (
+                  windowsPrinters.length > 0 ? (
+                    <Selector
+                      label="Windows Printer"
+                      options={windowsPrinters.map((wp) => ({ value: wp, label: wp }))}
+                      value={addr}
+                      onChange={(v) => v && setAddr(v)}
+                      width="100%"
+                    />
+                  ) : (
+                    <TextInput
+                      label="Exact Windows Printer Name"
+                      isRequired
+                      placeholder="e.g. EPSON TM-T82 Receipt"
+                      value={addr}
+                      onChange={setAddr}
+                      width="100%"
+                    />
+                  )
+                )}
+                <Selector
+                  label="Paper Width"
+                  options={[
+                    { value: '80', label: '80mm (48 cols)' },
+                    { value: '58', label: '58mm (32 cols)' },
+                  ]}
+                  value={String(paperWidth)}
+                  onChange={(v) => v && setPaperWidth(Number(v))}
+                  width="100%"
                 />
+                <NumberInput label="Copies" value={copies} onChange={(v) => setCopies(v ?? 1)} min={1} max={5} />
                 <Selector
                   label="Fallback Printer"
                   options={[
@@ -292,6 +363,36 @@ export function LanPrintersSettings({ onPrintQueueChanged }: { onPrintQueueChang
                   width="100%"
                 />
               </Grid>
+              <VStack gap={1.5}>
+                <Text size="sm" weight="medium">Print Roles</Text>
+                <HStack gap={1.5} wrap="wrap">
+                  {(['RECEIPT', 'KOT', 'VOID_KOT', 'Z_REPORT'] as const).map((r) => (
+                    <Button
+                      key={r}
+                      label={r.replace('_', ' ')}
+                      size="sm"
+                      variant={roles.includes(r) ? 'primary' : 'secondary'}
+                      onClick={() => toggleRole(r)}
+                    />
+                  ))}
+                </HStack>
+              </VStack>
+              {kitchenStations.length > 0 && (roles.includes('KOT') || roles.includes('VOID_KOT')) && (
+                <VStack gap={1.5}>
+                  <Text size="sm" weight="medium">Route Kitchen Stations (leave empty for all)</Text>
+                  <HStack gap={1.5} wrap="wrap">
+                    {kitchenStations.map((st) => (
+                      <Button
+                        key={st.id}
+                        label={`${st.name} (${st.code})`}
+                        size="sm"
+                        variant={stationCodes.includes(st.code.toUpperCase()) ? 'primary' : 'secondary'}
+                        onClick={() => toggleStation(st.code)}
+                      />
+                    ))}
+                  </HStack>
+                </VStack>
+              )}
               <Switch label="Pulse cash drawer on print" value={drawer} onChange={setDrawer} />
               <HStack>
                 <Button type="submit" label="Add Printer" variant="secondary" />
@@ -313,7 +414,10 @@ export function LanPrintersSettings({ onPrintQueueChanged }: { onPrintQueueChang
                       label={p.name}
                       description={
                         <Text type="supporting" color="secondary">
-                          {p.address}:{p.port}
+                          {p.connection_type === 'TCP_9100' ? `${p.address}:${p.port}` : p.connection_type === 'WINDOWS_RAW' ? `USB/Win: ${p.address}` : 'Virtual preview'}
+                          {` · ${p.paper_width_mm}mm`}
+                          {(p.print_roles?.length ?? 0) > 0 ? ` · ${p.print_roles!.join(', ')}` : ''}
+                          {(p.station_codes?.length ?? 0) > 0 ? ` · Stations: ${p.station_codes!.join(', ')}` : ''}
                           {fallbackName ? ` · Fallback: ${fallbackName}` : ''}
                         </Text>
                       }
@@ -325,14 +429,11 @@ export function LanPrintersSettings({ onPrintQueueChanged }: { onPrintQueueChang
                             variant="ghost"
                             clickAction={async () => {
                               if (!electron) return;
-                              await electron.bridge('/local/print-jobs', {
-                                method: 'POST',
-                                body: {
-                                  job_type: 'BILL',
-                                  printer_id: p.id,
-                                  payload_text: `RASAVA TEST PRINT\nPrinter: ${p.name}`,
-                                },
-                              });
+                              const res = await electron.bridge(`/local/printers/${p.id}/test`, { method: 'POST' });
+                              if (!res.ok) {
+                                toast({ type: 'error', body: res.error?.message || 'Test print failed.' });
+                                return;
+                              }
                               onPrintQueueChanged();
                               toast({ type: 'info', body: 'Test print queued.' });
                             }}

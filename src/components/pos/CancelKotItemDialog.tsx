@@ -70,14 +70,16 @@ export function CancelKotItemDialog({
 
   return (
     <Dialog isOpen={Boolean(target)} onOpenChange={(o) => !o && onClose()} width={440} purpose="form">
-      <Layout height="auto">
-        <DialogHeader
-          title={`Cancel ${target.itemName}`}
-          subtitle="Logged to Void KOT & POS Audit Log"
-          onOpenChange={(o) => !o && onClose()}
-          hasDivider
-        />
-        <LayoutContent padding={4}>
+      <Layout
+        header={
+          <DialogHeader
+            title={`Cancel ${target.itemName}`}
+            subtitle="Logged to Void KOT & POS Audit Log"
+            onOpenChange={(o) => !o && onClose()}
+          />
+        }
+        content={
+          <LayoutContent>
           <VStack gap={3}>
             {isPostCook && (
               <Banner
@@ -152,9 +154,11 @@ export function CancelKotItemDialog({
             )}
           </VStack>
         </LayoutContent>
-        <LayoutFooter padding={4} hasDivider>
-          <HStack justify="end" gap={2} width="100%">
-            <Button label="Keep Active" variant="ghost" onClick={onClose} />
+        }
+        footer={
+        <LayoutFooter>
+          <HStack gap={2} hAlign="end">
+            <Button label="Keep Active" variant="secondary" onClick={onClose} />
             <Button
               label={cancelQty < target.maxQty ? `Void ${cancelQty} of ${target.maxQty}` : 'Confirm Void'}
               variant="destructive"
@@ -171,7 +175,8 @@ export function CancelKotItemDialog({
             />
           </HStack>
         </LayoutFooter>
-      </Layout>
+        }
+      />
     </Dialog>
   );
 }

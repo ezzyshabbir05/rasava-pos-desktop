@@ -1,12 +1,15 @@
 mod catalog;
 mod db;
 mod dpapi;
+mod error;
+mod escpos;
 mod lan_hub;
 mod lease;
 mod mdns;
 mod ops;
 mod pos;
 mod printer;
+mod protocol;
 mod staff;
 mod sync;
 
@@ -23,7 +26,7 @@ use std::convert::Infallible;
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -35,9 +38,9 @@ use crate::lease::{
     hardware_fingerprint_hash, is_pinned_server_key_valid, verify_license_lease,
     LeaseEvalInput, DEFAULT_API_BASE_URL,
 };
-use crate::lan_hub::LanPairRateLimiter;
+use crate::lan_hub::{LanIdempotencyCache, LanPairRateLimiter};
 use crate::mdns::MdnsManager;
-use crate::staff::{local_staff_login, local_staff_logout, local_staff_verify_approval};
+use crate::staff::{local_staff_login, local_staff_logout, local_staff_restore, local_staff_verify_approval};
 use crate::sync::{
     build_signed_station_request, perform_delta_pull, perform_heartbeat, spawn_background_daemon,
     spawn_realtime_sse_daemon, CloudErrorEnvelope, CloudOutletSnapshot,
@@ -66,6 +69,8 @@ pub(crate) struct AppState {
     pub lan_port: Arc<AtomicU16>,
     pub lan_hub_handle: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub lan_pair_limiter: Arc<LanPairRateLimiter>,
+    pub lan_idempotency: Arc<LanIdempotencyCache>,
+    pub event_seq: Arc<AtomicU64>,
     pub mdns: Arc<MdnsManager>,
     pub backup_dir: PathBuf,
     pub db_integrity: String,
@@ -102,7 +107,9 @@ impl AppState {
     }
 
     pub(crate) fn emit_local(&self, event_type: &str) {
+        let seq = self.event_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self.local_events.send(serde_json::json!({
+            "seq": seq,
             "type": event_type,
             "sync_state": self.sync_state_str(),
             "realtime_connected": self.realtime_connected.load(Ordering::Relaxed),
@@ -160,18 +167,16 @@ struct LocalPairingStartRequest {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct BridgeError {
-    error: BridgeErrorPayload,
+    pub(crate) error: BridgeErrorPayload,
 }
 
 #[derive(Debug, Serialize)]
-struct BridgeErrorPayload {
-    code: String,
-    message: String,
+pub(crate) struct BridgeErrorPayload {
+    pub(crate) code: String,
+    pub(crate) message: String,
 }
 
-pub(crate) fn json_err(status: StatusCode, code: &str, message: impl Into<String>) -> (StatusCode, Json<BridgeError>) {
-    (status, Json(BridgeError { error: BridgeErrorPayload { code: code.into(), message: message.into() } }))
-}
+pub(crate) use error::json_err;
 
 pub(crate) fn require_bridge_token(headers: &HeaderMap, expected: &str) -> Result<(), (StatusCode, Json<BridgeError>)> {
     let got = headers.get("x-bridge-token").and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -352,7 +357,7 @@ async fn local_pairing_start(
     let init = resp
         .json::<CloudPairingInitResponse>()
         .await
-        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "BAD_CLOUD_RESPONSE", e.to_string()))?;
+        .map_err(|e| error::bad_cloud_response("pairing_init", e))?;
 
     let session = PendingPairingSession {
         privkey_b64: priv_b64,
@@ -428,7 +433,7 @@ async fn local_pairing_poll(
         .json(&serde_json::json!({ "poll_secret": session.poll_secret }))
         .send()
         .await
-        .map_err(|_| json_err(StatusCode::BAD_GATEWAY, "CLOUD_UNREACHABLE", "Checking connection..."))?;
+        .map_err(|_| json_err(StatusCode::BAD_GATEWAY, "CLOUD_UNREACHABLE", "Unable to reach Rasava Cloud. Check your internet connection."))?;
 
     if !resp.status().is_success() {
         let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_REQUEST);
@@ -441,7 +446,7 @@ async fn local_pairing_poll(
     let data = resp
         .json::<CloudPairingPollResponse>()
         .await
-        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "BAD_CLOUD_RESPONSE", e.to_string()))?;
+        .map_err(|e| error::bad_cloud_response("pairing_poll", e))?;
 
     if data.status == "PENDING" {
         return Ok(Json(serde_json::json!({ "status": "PENDING" })));
@@ -493,8 +498,8 @@ async fn local_pairing_poll(
 
     let keys = default_trusted_keys(Some(&server_kid), Some(&server_pub));
     let (_, claims) = verify_license_lease(&lease_jwt, &keys).map_err(|e| {
-        let _ = state.db.add_sync_log("PAIR", "ERROR", &e.to_string(), now);
-        json_err(StatusCode::BAD_GATEWAY, "LEASE_VERIFY_FAILED", e.to_string())
+        let _ = state.db.add_sync_log("PAIR", "ERROR", "License verification failed", now);
+        error::license_verify_err(e)
     })?;
     if claims.station_id.to_string() != station_id
         || claims.outlet_id.to_string() != outlet_snap.outlet_id
@@ -539,7 +544,7 @@ async fn local_pairing_poll(
         pincode: outlet_snap.pincode,
         phone: outlet_snap.phone,
         timezone: outlet_snap.timezone,
-        financial_year_start: outlet_snap.financial_year_start,
+        fiscal_year_start_month: outlet_snap.fiscal_year_start_month,
         day_cutoff_hour: outlet_snap.day_cutoff_hour,
         synced_at: server_ts,
     };
@@ -558,7 +563,7 @@ async fn local_pairing_poll(
     state
         .db
         .save_pair_state(&ident, &outlet, &lic)
-        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string()))?;
+        .map_err(|e| error::db_err("save_pair_state", e))?;
     if let Ok(mut w) = state.pending_pairing.write() {
         *w = None;
     }
@@ -617,7 +622,7 @@ async fn local_backup(
     let info = state
         .db
         .create_backup(&state.backup_dir, BACKUP_KEEP_COUNT)
-        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "BACKUP_FAILED", e.to_string()))?;
+        .map_err(error::backup_err)?;
     let _ = state.db.add_sync_log("BACKUP", "SUCCESS", &format!("Created {}", info.file_name), info.created_at);
     Ok(Json(serde_json::json!({ "backup": info })))
 }
@@ -664,7 +669,7 @@ async fn local_sync_logs(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<BridgeError>)> {
     require_bridge_token(&headers, &state.bridge_token)?;
     let logs = state.db.list_sync_logs(50)
-        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string()))?;
+        .map_err(|e| error::db_err("list_sync_logs", e))?;
     Ok(Json(serde_json::json!({ "logs": logs })))
 }
 
@@ -724,7 +729,7 @@ async fn local_unlink(
         }
     }
     state.db.wipe_pairing()
-        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", e.to_string()))?;
+        .map_err(|e| error::db_err("wipe_pairing", e))?;
     lan_hub::stop_lan_hub(&state).await;
     state.realtime_connected.store(false, Ordering::Relaxed);
     let _ = state.db.add_sync_log("UNLINK", "SUCCESS", "Device unlinked locally", now);
@@ -787,6 +792,8 @@ async fn main() -> Result<()> {
         lan_port: Arc::new(AtomicU16::new(0)),
         lan_hub_handle: Arc::new(tokio::sync::Mutex::new(None)),
         lan_pair_limiter: Arc::new(LanPairRateLimiter::default()),
+        lan_idempotency: Arc::new(LanIdempotencyCache::default()),
+        event_seq: Arc::new(AtomicU64::new(0)),
         mdns: mdns.clone(),
         backup_dir,
         db_integrity,
@@ -828,13 +835,17 @@ async fn main() -> Result<()> {
         .route("/local/orders/{id}/guest", patch(pos::local_guest))
         .route("/local/orders/{id}/hold", post(pos::local_hold))
         .route("/local/orders/{id}/move-table", post(pos::local_move_table))
+        .route("/local/orders/{id}/merge", post(pos::local_merge_order))
+        .route("/local/orders/{id}/transfer-items", post(pos::local_transfer_order_items))
         .route("/local/orders/{id}/reopen", post(pos::local_reopen_order))
         .route("/local/orders/{id}/bill", post(pos::local_generate_bill))
-        .route("/local/kots", get(pos::local_list_kots))
-        .route("/local/kots/{id}/status", post(pos::local_update_kot_status))
+        .route("/local/kitchen_order_tickets", get(pos::local_list_kots))
+        .route("/local/kitchen_order_tickets/{id}/status", post(pos::local_update_kot_status))
         .route("/local/invoices", get(pos::local_list_invoices))
         .route("/local/invoices/{id}/settle", post(pos::local_settle_invoice))
         .route("/local/invoices/{id}/reprint", post(pos::local_reprint_invoice))
+        .route("/local/invoices/{id}/print", post(pos::local_print_invoice_thermal))
+        .route("/local/invoices/{id}/refund", post(pos::local_refund_invoice))
         .route("/local/invoices/{id}/cancel", post(pos::local_cancel_invoice))
         .route("/local/customers", get(pos::local_list_customers).post(pos::local_upsert_customer))
         .route("/local/customers/{id}/ledger", get(pos::local_customer_ledger))
@@ -851,6 +862,8 @@ async fn main() -> Result<()> {
         .route("/local/shifts/close", post(ops::local_close_shift))
         .route("/local/day-end", get(ops::local_list_day_end).post(ops::local_create_day_end))
         .route("/local/printers", get(ops::local_list_printers).post(ops::local_upsert_printer))
+        .route("/local/printers/windows", get(ops::local_list_windows_printers))
+        .route("/local/printers/{id}/test", post(ops::local_test_printer))
         .route("/local/printers/{id}", axum::routing::delete(ops::local_delete_printer))
         .route("/local/print-jobs", get(ops::local_list_print_jobs).post(ops::local_enqueue_print_job))
         .route("/local/print-jobs/retry", post(ops::local_retry_print_jobs))
@@ -859,8 +872,12 @@ async fn main() -> Result<()> {
         .route("/local/lan/discover", get(ops::local_lan_discover))
         .route("/local/lan/code", post(ops::local_lan_rotate_code))
         .route("/local/lan/clients/{id}/revoke", post(ops::local_lan_revoke_client))
+        .route("/local/inventory/materials", get(ops::local_inventory_materials))
+        .route("/local/inventory/low-stock", get(ops::local_inventory_low_stock))
+        .route("/local/inventory/wastage", post(ops::local_log_wastage))
         .route("/local/staff/login", post(local_staff_login))
         .route("/local/staff/switch", post(local_staff_login))
+        .route("/local/staff/restore", post(local_staff_restore))
         .route("/local/staff/verify-approval", post(local_staff_verify_approval))
         .route("/local/staff/logout", post(local_staff_logout))
         .route("/local/events", get(local_events))

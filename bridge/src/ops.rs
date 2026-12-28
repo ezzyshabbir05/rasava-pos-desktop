@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::db::ops::UpsertPrinterInput;
 use crate::lan_hub::detect_lan_ip;
-use crate::{json_err, require_bridge_token, AppState, BridgeError};
+use crate::{require_bridge_token, AppState, BridgeError};
 
 type ApiRes = Result<Json<Value>, (StatusCode, Json<BridgeError>)>;
 
@@ -38,7 +38,7 @@ pub(crate) struct CloseShiftReq {
 #[derive(Debug, Deserialize)]
 pub(crate) struct DayEndReq {
     #[serde(default = "default_obj")]
-    pub denomination_json: Value,
+    pub cash_denominations: Value,
     pub counted_cash_minor: i64,
     #[serde(default)]
     pub actor_name: String,
@@ -63,8 +63,18 @@ pub(crate) struct PrinterReq {
     pub fallback_printer_id: Option<String>,
     #[serde(default)]
     pub opens_cash_drawer: bool,
+    #[serde(default)]
+    pub print_roles: Vec<String>,
+    #[serde(default)]
+    pub station_codes: Vec<String>,
+    #[serde(default = "default_copies")]
+    pub copies: i64,
     #[serde(default = "default_true")]
     pub is_active: bool,
+}
+
+fn default_copies() -> i64 {
+    1
 }
 
 fn default_tcp() -> String {
@@ -89,7 +99,7 @@ pub(crate) struct EnqueuePrintReq {
 }
 
 fn bad_req(e: anyhow::Error) -> (StatusCode, Json<BridgeError>) {
-    json_err(StatusCode::BAD_REQUEST, "OPS_ERROR", e.to_string())
+    crate::error::map_domain_err("OPERATION_FAILED", e)
 }
 
 pub(crate) async fn local_current_shift(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
@@ -150,11 +160,46 @@ pub(crate) async fn local_create_day_end(
     Json(req): Json<DayEndReq>,
 ) -> ApiRes {
     require_bridge_token(&headers, &state.bridge_token)?;
+    let now = Utc::now().timestamp();
     let out = state
         .db
-        .generate_day_end_z_report(&req.denomination_json, req.counted_cash_minor, &req.actor_name, Utc::now().timestamp())
+        .generate_day_end_z_report(&req.cash_denominations, req.counted_cash_minor, &req.actor_name, now)
         .map_err(bad_req)?;
+    // Automatically queue formatted ESC/POS Z-Report slip to printers with Z_REPORT role.
+    let outlet_name = state
+        .db
+        .load_outlet()
+        .ok()
+        .flatten()
+        .map(|o| o.trade_name)
+        .unwrap_or_else(|| "Rasava Outlet".into());
+    let z_printers: Vec<String> = state
+        .db
+        .list_printers()
+        .into_iter()
+        .filter(|p| {
+            p.get("is_active").and_then(|v| v.as_bool()).unwrap_or(false)
+                && p.get("print_roles")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| arr.iter().any(|r| r.as_str() == Some("Z_REPORT")))
+        })
+        .filter_map(|p| p.get("id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    for pid in z_printers {
+        if let Some(pr) = state.db.get_printer(&pid) {
+            let (txt, raw) = crate::escpos::format_z_report_escpos(&out, &outlet_name, pr.paper_width_mm);
+            let _ = state.db.enqueue_raw_print_job(
+                "Z_REPORT",
+                Some(&pid),
+                out.get("id").and_then(|v| v.as_str()),
+                &txt,
+                &raw,
+                now,
+            );
+        }
+    }
     state.emit_local("SHIFT_UPDATED");
+    state.emit_local("PRINT_QUEUE_UPDATED");
     Ok(Json(out))
 }
 
@@ -180,9 +225,47 @@ pub(crate) async fn local_upsert_printer(
             paper_width_mm: req.paper_width_mm,
             fallback_printer_id: req.fallback_printer_id.as_deref(),
             opens_cash_drawer: req.opens_cash_drawer,
+            print_roles: &req.print_roles,
+            station_codes: &req.station_codes,
+            copies: req.copies,
             is_active: req.is_active,
         })
         .map_err(bad_req)?;
+    Ok(Json(out))
+}
+
+pub(crate) async fn local_list_windows_printers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiRes {
+    require_bridge_token(&headers, &state.bridge_token)?;
+    let printers = tokio::task::spawn_blocking(crate::printer::list_windows_printers)
+        .await
+        .unwrap_or_default();
+    Ok(Json(json!({ "printers": printers })))
+}
+
+pub(crate) async fn local_test_printer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiRes {
+    require_bridge_token(&headers, &state.bridge_token)?;
+    let pr = state
+        .db
+        .get_printer(&id)
+        .ok_or_else(|| bad_req(anyhow::anyhow!("Printer not found or inactive.")))?;
+    let (txt, raw) = crate::escpos::format_test_slip(
+        &pr.name,
+        &pr.station_codes,
+        pr.paper_width_mm,
+        pr.opens_cash_drawer,
+    );
+    let out = state
+        .db
+        .enqueue_raw_print_job("TEST", Some(&pr.id), None, &txt, &raw, Utc::now().timestamp())
+        .map_err(bad_req)?;
+    state.emit_local("PRINT_QUEUE_UPDATED");
     Ok(Json(out))
 }
 
@@ -282,4 +365,46 @@ pub(crate) async fn local_lan_revoke_client(
     require_bridge_token(&headers, &state.bridge_token)?;
     state.db.revoke_lan_client(&id);
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct LocalWastageReq {
+    pub raw_material_id: String,
+    pub quantity_thousandths: i64,
+    pub reason: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub actor_name: String,
+}
+
+pub(crate) async fn local_inventory_materials(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
+    require_bridge_token(&headers, &state.bridge_token)?;
+    Ok(Json(json!({ "materials": state.db.list_all_materials() })))
+}
+
+pub(crate) async fn local_inventory_low_stock(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
+    require_bridge_token(&headers, &state.bridge_token)?;
+    Ok(Json(json!({ "low_stock": state.db.list_low_stock_materials() })))
+}
+
+pub(crate) async fn local_log_wastage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<LocalWastageReq>,
+) -> ApiRes {
+    require_bridge_token(&headers, &state.bridge_token)?;
+    let out = state
+        .db
+        .log_local_wastage(
+            &req.raw_material_id,
+            req.quantity_thousandths,
+            &req.reason,
+            &req.notes,
+            &req.actor_name,
+            Utc::now().timestamp(),
+        )
+        .map_err(bad_req)?;
+    state.emit_local("INVENTORY_UPDATED");
+    Ok(Json(out))
 }

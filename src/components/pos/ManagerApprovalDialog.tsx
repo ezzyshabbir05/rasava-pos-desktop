@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useId, useState, type FormEvent } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
@@ -28,6 +28,7 @@ export function ManagerApprovalDialog({
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const formId = useId();
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -60,59 +61,64 @@ export function ManagerApprovalDialog({
 
   return (
     <Dialog isOpen={isOpen} onOpenChange={(o) => !o && onClose()} purpose="form" width={400}>
-      <form onSubmit={handleSubmit}>
-        <Layout height="auto">
+      <Layout
+        header={
           <DialogHeader
             title={title}
             subtitle={subtitle}
             onOpenChange={(o) => !o && onClose()}
-            hasDivider
           />
-          <LayoutContent padding={4}>
-            <FormLayout>
-              <VStack gap={3} width="100%">
-                {error && <Banner status="error" title="Authorization Denied" description={error} />}
-                <TextInput
-                  label="Manager Username"
-                  placeholder="e.g. owner"
-                  value={username}
-                  onChange={(v) => {
-                    setUsername(v);
-                    setError(null);
-                  }}
-                  width="100%"
-                  isRequired
-                />
-                <TextInput
-                  label="Manager Password"
-                  type="password"
-                  placeholder="Enter password"
-                  value={password}
-                  onChange={(v) => {
-                    setPassword(v);
-                    setError(null);
-                  }}
-                  width="100%"
-                  isRequired
-                />
-              </VStack>
-            </FormLayout>
+        }
+        content={
+          <LayoutContent>
+            <form id={formId} onSubmit={handleSubmit}>
+              <FormLayout>
+                <VStack gap={3} width="100%">
+                  {error && <Banner status="error" title="Authorization Denied" description={error} />}
+                  <TextInput
+                    label="Manager Username"
+                    placeholder="e.g. owner"
+                    value={username}
+                    onChange={(v) => {
+                      setUsername(v);
+                      setError(null);
+                    }}
+                    width="100%"
+                    isRequired
+                  />
+                  <TextInput
+                    label="Manager Password"
+                    type="password"
+                    placeholder="Enter password"
+                    value={password}
+                    onChange={(v) => {
+                      setPassword(v);
+                      setError(null);
+                    }}
+                    width="100%"
+                    isRequired
+                  />
+                </VStack>
+              </FormLayout>
+            </form>
           </LayoutContent>
-          <LayoutFooter padding={4} hasDivider>
-            <HStack justify="end" gap={2} width="100%">
-              <Button label="Cancel" variant="ghost" size="sm" onClick={onClose} />
+        }
+        footer={
+          <LayoutFooter>
+            <HStack gap={2} hAlign="end">
+              <Button label="Cancel" variant="secondary" onClick={onClose} />
               <Button
                 label="Authorize"
                 variant="primary"
-                size="sm"
                 type="submit"
+                form={formId}
                 isLoading={busy}
                 isDisabled={!username.trim() || !password}
               />
             </HStack>
           </LayoutFooter>
-        </Layout>
-      </form>
+        }
+      />
     </Dialog>
   );
 }

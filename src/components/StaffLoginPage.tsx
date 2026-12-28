@@ -14,14 +14,12 @@ import { WindowTitleBar } from './WindowTitleBar.tsx';
 export interface StaffLoginPageProps {
   outletName: string;
   deviceCode: string;
-  realtimeConnected: boolean;
   onLoggedIn: (session: StaffSession) => void;
 }
 
 export function StaffLoginPage({
   outletName,
   deviceCode,
-  realtimeConnected,
   onLoggedIn,
 }: StaffLoginPageProps) {
   const electron = window.rasavaElectron;
@@ -119,10 +117,7 @@ export function StaffLoginPage({
                   </Section>
 
                   <Section variant="muted" paddingInline={6} paddingBlock={4} dividers={['top']}>
-                    <HStack justify="between" vAlign="center" gap={3} width="100%">
-                      <Text type="supporting" color="secondary">
-                        {realtimeConnected ? 'Cloud connected' : 'Offline mode'}
-                      </Text>
+                    <HStack justify="end" vAlign="center" gap={3} width="100%">
                       <Button
                         type="submit"
                         form="staff-login-form"
@@ -133,10 +128,6 @@ export function StaffLoginPage({
                     </HStack>
                   </Section>
                 </Card>
-
-                <Text type="supporting" color="secondary" justify="center">
-                  Works offline with synced staff accounts
-                </Text>
               </VStack>
             </Center>
           </LayoutContent>

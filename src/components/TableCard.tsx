@@ -19,7 +19,7 @@ export interface LocalDiningTable {
   outlet_id: string;
   section_id: string;
   table_code: string;
-  capacity: number;
+  seat_capacity: number;
   display_order: number;
   is_active: boolean;
   version: number;
@@ -156,7 +156,7 @@ export function TableCard({ table, onSelect }: TableCardProps) {
           {statusKey === 'vacant' ? (
             <>
               <Text type="supporting" color="secondary" size="xsm">
-                {table.capacity} seats
+                {table.seat_capacity} seats
               </Text>
               <Text type="supporting" color="secondary" size="xsm" weight="medium">
                 Tap to seat
@@ -185,7 +185,7 @@ export function TableCard({ table, onSelect }: TableCardProps) {
           ) : (
             <>
               <Text type="supporting" color="secondary" size="xsm" maxLines={1}>
-                {table.guest_name ? table.guest_name : `${table.capacity} pax`}
+                {table.guest_name ? table.guest_name : `${table.seat_capacity} pax`}
               </Text>
               <Text type="body" weight="bold" size="sm" hasTabularNumbers>
                 {formatINR(table.running_total_minor)}

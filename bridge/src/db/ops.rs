@@ -14,16 +14,25 @@ pub struct UpsertPrinterInput<'a> {
     pub paper_width_mm: i64,
     pub fallback_printer_id: Option<&'a str>,
     pub opens_cash_drawer: bool,
+    pub print_roles: &'a [String],
+    pub station_codes: &'a [String],
+    pub copies: i64,
     pub is_active: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct PrinterRecord {
+    pub id: String,
+    pub name: String,
     pub connection_type: String,
     pub address: String,
     pub port: u16,
+    pub paper_width_mm: i64,
     pub fallback_printer_id: Option<String>,
     pub opens_cash_drawer: bool,
+    pub print_roles: Vec<String>,
+    pub station_codes: Vec<String>,
+    pub copies: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +41,7 @@ pub struct PrintJobRecord {
     pub job_type: String,
     pub printer_id: Option<String>,
     pub payload_text: String,
+    pub raw_bytes_b64: Option<String>,
 }
 
 fn sum_cash_events(events: &[Value]) -> i64 {
@@ -82,14 +92,14 @@ impl LocalDb {
         let id = new_uuid();
         let opening = opening_cash_minor.max(0);
         tx.execute(
-            "INSERT INTO cash_shifts (id, opened_by_name, opening_cash_minor, cash_events_json, status, opened_at) VALUES (?1, ?2, ?3, '[]', 'OPEN', ?4)",
+            "INSERT INTO cash_shifts (id, opened_by_name, opening_cash_minor, cash_events, status, opened_at) VALUES (?1, ?2, ?3, '[]', 'OPEN', ?4)",
             params![id, actor_name, opening, now_ts],
         )?;
         let out = json!({
             "id": id,
             "opened_by_name": actor_name,
             "opening_cash_minor": opening,
-            "cash_events_json": [],
+            "cash_events": [],
             "status": "OPEN",
             "opened_at": now_ts,
         });
@@ -106,7 +116,7 @@ impl LocalDb {
         let tx = conn.transaction()?;
         let (id, opened_by, opening_cash, raw_events, opened_at): (String, String, i64, String, i64) = tx
             .query_row(
-                "SELECT id, opened_by_name, opening_cash_minor, cash_events_json, opened_at FROM cash_shifts WHERE status = 'OPEN' LIMIT 1",
+                "SELECT id, opened_by_name, opening_cash_minor, cash_events, opened_at FROM cash_shifts WHERE status = 'OPEN' LIMIT 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
@@ -121,7 +131,7 @@ impl LocalDb {
             "created_at": now_ts,
         }));
         tx.execute(
-            "UPDATE cash_shifts SET cash_events_json = ?2 WHERE id = ?1",
+            "UPDATE cash_shifts SET cash_events = ?2 WHERE id = ?1",
             params![id, Value::Array(events.clone()).to_string()],
         )?;
         enqueue_outbox_tx(
@@ -131,7 +141,7 @@ impl LocalDb {
                 "id": id,
                 "opened_by_name": opened_by,
                 "opening_cash_minor": opening_cash,
-                "cash_events_json": events,
+                "cash_events": events,
                 "status": "OPEN",
                 "opened_at": opened_at,
             }),
@@ -146,7 +156,7 @@ impl LocalDb {
         let conn = self.conn();
         let row: Option<(String, String, i64, String, i64)> = conn
             .query_row(
-                "SELECT id, opened_by_name, opening_cash_minor, cash_events_json, opened_at FROM cash_shifts WHERE status = 'OPEN' ORDER BY opened_at DESC LIMIT 1",
+                "SELECT id, opened_by_name, opening_cash_minor, cash_events, opened_at FROM cash_shifts WHERE status = 'OPEN' ORDER BY opened_at DESC LIMIT 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
@@ -173,7 +183,7 @@ impl LocalDb {
                 "id": id,
                 "opened_by_name": opened_by,
                 "opening_cash_minor": opening_cash,
-                "cash_events_json": events,
+                "cash_events": events,
                 "net_cash_events_minor": net_events,
                 "cash_sales_minor": cash_sales,
                 "expected_cash_minor": opening_cash + cash_sales + net_events,
@@ -181,7 +191,7 @@ impl LocalDb {
                 "total_sales_minor": total_sales,
                 "tax_total_minor": tax_total,
                 "discount_total_minor": disc_total,
-                "tender_breakdown_json": tenders,
+                "tender_breakdown": tenders,
                 "opened_at": opened_at,
                 "status": "OPEN",
             }
@@ -193,7 +203,7 @@ impl LocalDb {
         let tx = conn.transaction()?;
         let (id, opened_by, opening_cash, raw_events, opened_at): (String, String, i64, String, i64) = tx
             .query_row(
-                "SELECT id, opened_by_name, opening_cash_minor, cash_events_json, opened_at FROM cash_shifts WHERE status = 'OPEN' LIMIT 1",
+                "SELECT id, opened_by_name, opening_cash_minor, cash_events, opened_at FROM cash_shifts WHERE status = 'OPEN' LIMIT 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
@@ -214,7 +224,7 @@ impl LocalDb {
             "opened_by_name": opened_by,
             "closed_by_name": actor_name,
             "opening_cash_minor": opening_cash,
-            "cash_events_json": events,
+            "cash_events": events,
             "expected_cash_minor": expected,
             "counted_cash_minor": counted,
             "variance_minor": variance,
@@ -229,7 +239,7 @@ impl LocalDb {
 
     pub fn generate_day_end_z_report(
         &self,
-        denomination_json: &Value,
+        cash_denominations: &Value,
         counted_cash_minor: i64,
         actor_name: &str,
         now_ts: i64,
@@ -264,7 +274,7 @@ impl LocalDb {
         // Include opening float + net petty cash events from shifts opened after the last Z-Report.
         let mut shift_float_and_events = 0i64;
         if let Ok(mut stmt) = tx.prepare(
-            "SELECT opening_cash_minor, cash_events_json FROM cash_shifts WHERE opened_at > ?1",
+            "SELECT opening_cash_minor, cash_events FROM cash_shifts WHERE opened_at > ?1",
         ) && let Ok(rows) = stmt.query_map(params![last_z_ts], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         }) {
@@ -283,13 +293,13 @@ impl LocalDb {
             r#"
             INSERT INTO day_end_reports
               (id, business_date, bill_count, bill_seq_min, bill_seq_max, grand_total_sum_minor,
-               tax_total_minor, discount_total_minor, tender_breakdown_json, denomination_json,
+               tax_total_minor, discount_total_minor, tender_breakdown, cash_denominations,
                expected_cash_minor, counted_cash_minor, variance_minor, closed_by_name, created_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             "#,
             params![
                 id, business_date, bill_count, bill_min, bill_max, grand_sum, tax_sum, disc_sum,
-                tenders.to_string(), denomination_json.to_string(), expected_cash, counted,
+                tenders.to_string(), cash_denominations.to_string(), expected_cash, counted,
                 variance, actor_name, now_ts,
             ],
         )?;
@@ -303,8 +313,8 @@ impl LocalDb {
             "grand_total_sum_minor": grand_sum,
             "tax_total_minor": tax_sum,
             "discount_total_minor": disc_sum,
-            "tender_breakdown_json": tenders,
-            "denomination_json": denomination_json,
+            "tender_breakdown": tenders,
+            "cash_denominations": cash_denominations,
             "expected_cash_minor": expected_cash,
             "counted_cash_minor": counted,
             "variance_minor": variance,
@@ -319,7 +329,7 @@ impl LocalDb {
     pub fn list_day_end_reports(&self) -> Vec<Value> {
         let conn = self.conn();
         conn.prepare(
-            "SELECT id, business_date, bill_count, bill_seq_min, bill_seq_max, grand_total_sum_minor, tax_total_minor, discount_total_minor, tender_breakdown_json, denomination_json, expected_cash_minor, counted_cash_minor, variance_minor, closed_by_name, created_at FROM day_end_reports ORDER BY created_at DESC LIMIT 60",
+            "SELECT id, business_date, bill_count, bill_seq_min, bill_seq_max, grand_total_sum_minor, tax_total_minor, discount_total_minor, tender_breakdown, cash_denominations, expected_cash_minor, counted_cash_minor, variance_minor, closed_by_name, created_at FROM day_end_reports ORDER BY created_at DESC LIMIT 60",
         )
         .ok()
         .and_then(|mut s| {
@@ -335,8 +345,8 @@ impl LocalDb {
                     "grand_total_sum_minor": r.get::<_, i64>(5)?,
                     "tax_total_minor": r.get::<_, i64>(6)?,
                     "discount_total_minor": r.get::<_, i64>(7)?,
-                    "tender_breakdown_json": serde_json::from_str::<Value>(&tb).unwrap_or_else(|_| json!({})),
-                    "denomination_json": serde_json::from_str::<Value>(&dm).unwrap_or_else(|_| json!({})),
+                    "tender_breakdown": serde_json::from_str::<Value>(&tb).unwrap_or_else(|_| json!({})),
+                    "cash_denominations": serde_json::from_str::<Value>(&dm).unwrap_or_else(|_| json!({})),
                     "expected_cash_minor": r.get::<_, i64>(10)?,
                     "counted_cash_minor": r.get::<_, i64>(11)?,
                     "variance_minor": r.get::<_, i64>(12)?,
@@ -351,16 +361,20 @@ impl LocalDb {
     }
 
     // =====================================================================
-    // Printers & Persistent print_jobs Queue
+    // Printers & Persistent print_jobs Queue (Role + Station Routing)
     // =====================================================================
     pub fn list_printers(&self) -> Vec<Value> {
         let conn = self.conn();
         conn.prepare(
-            "SELECT id, name, connection_type, address, port, paper_width_mm, fallback_printer_id, opens_cash_drawer, is_active FROM printers ORDER BY name ASC",
+            "SELECT id, name, connection_type, address, port, paper_width_mm, fallback_printer_id, opens_cash_drawer, print_roles, station_codes, copies, is_active FROM printers ORDER BY name ASC",
         )
         .ok()
         .and_then(|mut s| {
             s.query_map([], |r| {
+                let roles_raw: String = r.get(8)?;
+                let stations_raw: String = r.get(9)?;
+                let roles: Vec<String> = serde_json::from_str(&roles_raw).unwrap_or_default();
+                let stations: Vec<String> = serde_json::from_str(&stations_raw).unwrap_or_default();
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "name": r.get::<_, String>(1)?,
@@ -370,7 +384,10 @@ impl LocalDb {
                     "paper_width_mm": r.get::<_, i64>(5)?,
                     "fallback_printer_id": r.get::<_, Option<String>>(6)?,
                     "opens_cash_drawer": r.get::<_, i64>(7)? != 0,
-                    "is_active": r.get::<_, i64>(8)? != 0,
+                    "print_roles": roles,
+                    "station_codes": stations,
+                    "copies": r.get::<_, i64>(10)?,
+                    "is_active": r.get::<_, i64>(11)? != 0,
                 }))
             })
             .ok()
@@ -381,28 +398,53 @@ impl LocalDb {
 
     pub fn upsert_printer(&self, input: &UpsertPrinterInput<'_>) -> Result<Value> {
         let conn = self.conn();
+        let conn_type = input.connection_type.trim().to_ascii_uppercase();
+        if !matches!(conn_type.as_str(), "TCP_9100" | "WINDOWS_RAW" | "VIRTUAL") {
+            return Err(anyhow!("Unsupported connection_type '{conn_type}'."));
+        }
         let id = input.id.map(str::to_string).unwrap_or_else(new_uuid);
+        let roles: Vec<String> = if input.print_roles.is_empty() {
+            vec!["RECEIPT".into(), "KOT".into(), "VOID_KOT".into(), "Z_REPORT".into()]
+        } else {
+            input.print_roles.iter().map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()).collect()
+        };
+        let stations: Vec<String> = input
+            .station_codes
+            .iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let copies = input.copies.clamp(1, 5);
+        let width = if input.paper_width_mm <= 58 { 58 } else { 80 };
         conn.execute(
             r#"
-            INSERT INTO printers (id, name, connection_type, address, port, paper_width_mm, fallback_printer_id, opens_cash_drawer, is_active)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            INSERT INTO printers (id, name, connection_type, address, port, paper_width_mm, fallback_printer_id, opens_cash_drawer, print_roles, station_codes, copies, is_active)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
             ON CONFLICT(id) DO UPDATE SET
               name = excluded.name, connection_type = excluded.connection_type, address = excluded.address,
               port = excluded.port, paper_width_mm = excluded.paper_width_mm,
               fallback_printer_id = excluded.fallback_printer_id,
-              opens_cash_drawer = excluded.opens_cash_drawer, is_active = excluded.is_active
+              opens_cash_drawer = excluded.opens_cash_drawer,
+              print_roles = excluded.print_roles, station_codes = excluded.station_codes,
+              copies = excluded.copies, is_active = excluded.is_active
             "#,
             params![
-                id, input.name.trim(), input.connection_type.to_ascii_uppercase(), input.address.trim(),
-                input.port.clamp(1, 65535), input.paper_width_mm, input.fallback_printer_id,
-                i64::from(input.opens_cash_drawer), i64::from(input.is_active),
+                id, input.name.trim(), conn_type, input.address.trim(),
+                input.port.clamp(1, 65535), width, input.fallback_printer_id,
+                i64::from(input.opens_cash_drawer),
+                serde_json::to_string(&roles)?,
+                serde_json::to_string(&stations)?,
+                copies,
+                i64::from(input.is_active),
             ],
         )?;
         Ok(json!({
-            "id": id, "name": input.name.trim(), "connection_type": input.connection_type.to_ascii_uppercase(),
+            "id": id, "name": input.name.trim(), "connection_type": conn_type,
             "address": input.address.trim(), "port": input.port.clamp(1, 65535),
-            "paper_width_mm": input.paper_width_mm, "fallback_printer_id": input.fallback_printer_id,
-            "opens_cash_drawer": input.opens_cash_drawer, "is_active": input.is_active,
+            "paper_width_mm": width, "fallback_printer_id": input.fallback_printer_id,
+            "opens_cash_drawer": input.opens_cash_drawer,
+            "print_roles": roles, "station_codes": stations,
+            "copies": copies, "is_active": input.is_active,
         }))
     }
 
@@ -414,15 +456,23 @@ impl LocalDb {
     pub fn get_printer(&self, id: &str) -> Option<PrinterRecord> {
         let conn = self.conn();
         conn.query_row(
-            "SELECT connection_type, address, port, fallback_printer_id, opens_cash_drawer FROM printers WHERE id = ?1 AND is_active = 1",
+            "SELECT id, name, connection_type, address, port, paper_width_mm, fallback_printer_id, opens_cash_drawer, print_roles, station_codes, copies FROM printers WHERE id = ?1 AND is_active = 1",
             params![id],
             |r| {
+                let roles_raw: String = r.get(8)?;
+                let stations_raw: String = r.get(9)?;
                 Ok(PrinterRecord {
-                    connection_type: r.get(0)?,
-                    address: r.get(1)?,
-                    port: r.get::<_, i64>(2)?.clamp(1, 65535) as u16,
-                    fallback_printer_id: r.get(3)?,
-                    opens_cash_drawer: r.get::<_, i64>(4)? != 0,
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    connection_type: r.get(2)?,
+                    address: r.get(3)?,
+                    port: r.get::<_, i64>(4)?.clamp(1, 65535) as u16,
+                    paper_width_mm: r.get(5)?,
+                    fallback_printer_id: r.get(6)?,
+                    opens_cash_drawer: r.get::<_, i64>(7)? != 0,
+                    print_roles: serde_json::from_str(&roles_raw).unwrap_or_default(),
+                    station_codes: serde_json::from_str(&stations_raw).unwrap_or_default(),
+                    copies: r.get::<_, i64>(10)?.clamp(1, 5),
                 })
             },
         )
@@ -431,21 +481,28 @@ impl LocalDb {
 
     pub fn enqueue_print_job(&self, job_type: &str, printer_id: Option<&str>, reference_id: Option<&str>, payload_text: &str, now_ts: i64) -> Result<Value> {
         let conn = self.conn();
-        let id = new_uuid();
-        let resolved_printer: Option<String> = printer_id
-            .map(str::to_string)
-            .or_else(|| conn.query_row("SELECT id FROM printers WHERE is_active = 1 LIMIT 1", [], |r| r.get(0)).ok());
-        conn.execute(
-            "INSERT INTO print_jobs (id, job_type, printer_id, reference_id, payload_text, status, attempts, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'PENDING', 0, ?6)",
-            params![id, job_type.to_ascii_uppercase(), resolved_printer, reference_id, payload_text, now_ts],
-        )?;
-        Ok(json!({ "id": id, "status": "PENDING", "printer_id": resolved_printer }))
+        enqueue_print_job_raw_tx(&conn, job_type, printer_id, reference_id, payload_text, None, now_ts)
+    }
+
+    pub fn enqueue_raw_print_job(
+        &self,
+        job_type: &str,
+        printer_id: Option<&str>,
+        reference_id: Option<&str>,
+        payload_text: &str,
+        raw_bytes: &[u8],
+        now_ts: i64,
+    ) -> Result<Value> {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
+        let conn = self.conn();
+        enqueue_print_job_raw_tx(&conn, job_type, printer_id, reference_id, payload_text, Some(&b64), now_ts)
     }
 
     pub fn claim_pending_print_jobs(&self, limit: i64) -> Vec<PrintJobRecord> {
         let conn = self.conn();
         let rows: Vec<PrintJobRecord> = conn
-            .prepare("SELECT id, job_type, printer_id, payload_text FROM print_jobs WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT ?1")
+            .prepare("SELECT id, job_type, printer_id, payload_text, raw_bytes_b64 FROM print_jobs WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT ?1")
             .ok()
             .and_then(|mut s| {
                 s.query_map(params![limit], |r| {
@@ -454,6 +511,7 @@ impl LocalDb {
                         job_type: r.get(1)?,
                         printer_id: r.get(2)?,
                         payload_text: r.get(3)?,
+                        raw_bytes_b64: r.get(4)?,
                     })
                 })
                 .ok()
@@ -533,7 +591,7 @@ impl LocalDb {
         let code = format!("{:06}", rand::thread_rng().gen_range(100_000..1_000_000));
         let expires_at = now_ts + 15 * 60;
         conn.execute(
-            "INSERT INTO lan_pairing_code (id, pairing_code, expires_at) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET pairing_code = excluded.pairing_code, expires_at = excluded.expires_at",
+            "INSERT INTO lan_pairing_codes (id, pairing_code, expires_at) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET pairing_code = excluded.pairing_code, expires_at = excluded.expires_at",
             params![code, expires_at],
         )?;
         Ok(json!({ "pairing_code": code, "expires_at": expires_at }))
@@ -542,7 +600,7 @@ impl LocalDb {
     pub fn get_lan_pairing_code(&self, now_ts: i64) -> Option<Value> {
         let conn = self.conn();
         conn.query_row(
-            "SELECT pairing_code, expires_at FROM lan_pairing_code WHERE id = 1 AND expires_at > ?1",
+            "SELECT pairing_code, expires_at FROM lan_pairing_codes WHERE id = 1 AND expires_at > ?1",
             params![now_ts],
             |r| Ok(json!({ "pairing_code": r.get::<_, String>(0)?, "expires_at": r.get::<_, i64>(1)? })),
         )
@@ -551,7 +609,7 @@ impl LocalDb {
 
     pub fn clear_lan_pairing_code(&self) {
         let conn = self.conn();
-        let _ = conn.execute("DELETE FROM lan_pairing_code WHERE id = 1", []);
+        let _ = conn.execute("DELETE FROM lan_pairing_codes WHERE id = 1", []);
     }
 
     pub fn pair_lan_client(&self, code: &str, device_name: &str, role: &str, now_ts: i64) -> Result<Value> {
@@ -559,7 +617,7 @@ impl LocalDb {
         let tx = conn.transaction()?;
         let valid: Option<String> = tx
             .query_row(
-                "SELECT pairing_code FROM lan_pairing_code WHERE id = 1 AND expires_at > ?1",
+                "SELECT pairing_code FROM lan_pairing_codes WHERE id = 1 AND expires_at > ?1",
                 params![now_ts],
                 |r| r.get(0),
             )
@@ -579,7 +637,7 @@ impl LocalDb {
             params![id, device_name.trim(), norm_role, token_hash, now_ts],
         )?;
         // Single-use code: consume immediately so back-to-back pairing requires a fresh code.
-        tx.execute("DELETE FROM lan_pairing_code WHERE id = 1", [])?;
+        tx.execute("DELETE FROM lan_pairing_codes WHERE id = 1", [])?;
         tx.commit()?;
         Ok(json!({
             "client_id": id,
@@ -635,6 +693,108 @@ impl LocalDb {
     }
 }
 
+pub(crate) fn enqueue_print_job_raw_tx(
+    conn: &Connection,
+    job_type: &str,
+    printer_id: Option<&str>,
+    reference_id: Option<&str>,
+    payload_text: &str,
+    raw_bytes_b64: Option<&str>,
+    now_ts: i64,
+) -> Result<Value> {
+    let id = new_uuid();
+    let resolved_printer: Option<String> = printer_id
+        .map(str::to_string)
+        .or_else(|| conn.query_row("SELECT id FROM printers WHERE is_active = 1 LIMIT 1", [], |r| r.get(0)).ok());
+    conn.execute(
+        "INSERT INTO print_jobs (id, job_type, printer_id, reference_id, payload_text, raw_bytes_b64, status, attempts, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'PENDING', 0, ?7)",
+        params![
+            id,
+            job_type.to_ascii_uppercase(),
+            resolved_printer,
+            reference_id,
+            payload_text,
+            raw_bytes_b64,
+            now_ts
+        ],
+    )?;
+    Ok(json!({ "id": id, "status": "PENDING", "printer_id": resolved_printer }))
+}
+
+pub(crate) fn load_active_printers_tx(conn: &Connection) -> Vec<PrinterRecord> {
+    conn.prepare(
+        "SELECT id, name, connection_type, address, port, paper_width_mm, fallback_printer_id, opens_cash_drawer, print_roles, station_codes, copies FROM printers WHERE is_active = 1 ORDER BY name ASC",
+    )
+    .ok()
+    .and_then(|mut s| {
+        s.query_map([], |r| {
+            let roles_raw: String = r.get(8)?;
+            let stations_raw: String = r.get(9)?;
+            Ok(PrinterRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                connection_type: r.get(2)?,
+                address: r.get(3)?,
+                port: r.get::<_, i64>(4)?.clamp(1, 65535) as u16,
+                paper_width_mm: r.get(5)?,
+                fallback_printer_id: r.get(6)?,
+                opens_cash_drawer: r.get::<_, i64>(7)? != 0,
+                print_roles: serde_json::from_str(&roles_raw).unwrap_or_default(),
+                station_codes: serde_json::from_str(&stations_raw).unwrap_or_default(),
+                copies: r.get::<_, i64>(10)?.clamp(1, 5),
+            })
+        })
+        .ok()
+        .map(|rs| rs.filter_map(|x| x.ok()).collect())
+    })
+    .unwrap_or_default()
+}
+
+/// Resolves target printers for a KOT or VOID_KOT routed to `station_code`:
+/// 1) Printers with matching role AND explicit station_code match.
+/// 2) Fallback: Printers with matching role AND empty station_codes (catch-all).
+pub(crate) fn resolve_printers_for_station_tx(
+    conn: &Connection,
+    role: &str,
+    station_code: &str,
+) -> Vec<PrinterRecord> {
+    let all = load_active_printers_tx(conn);
+    let role_up = role.to_ascii_uppercase();
+    let station_up = station_code.to_ascii_uppercase();
+    let exact: Vec<PrinterRecord> = all
+        .iter()
+        .filter(|p| {
+            p.print_roles.iter().any(|r| r.eq_ignore_ascii_case(&role_up))
+                && p.station_codes.iter().any(|s| s.eq_ignore_ascii_case(&station_up))
+        })
+        .cloned()
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    all.into_iter()
+        .filter(|p| {
+            p.print_roles.iter().any(|r| r.eq_ignore_ascii_case(&role_up))
+                && p.station_codes.is_empty()
+        })
+        .collect()
+}
+
+pub(crate) fn resolve_printers_for_role_tx(conn: &Connection, role: &str) -> Vec<PrinterRecord> {
+    let all = load_active_printers_tx(conn);
+    let role_up = role.to_ascii_uppercase();
+    all.into_iter()
+        .filter(|p| p.print_roles.iter().any(|r| r.eq_ignore_ascii_case(&role_up)))
+        .collect()
+}
+
+pub(crate) fn load_outlet_settings_json_tx(conn: &Connection) -> Value {
+    conn.query_row("SELECT payload FROM outlet_settings WHERE id = 1", [], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| json!({}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,11 +818,11 @@ mod tests {
             "price_overrides": []
         })).unwrap();
         let ord = db.create_or_get_order(&CreateOrderInput {
-            channel_code: "TAKEAWAY", table_id: None, customer_id: None, guest_name: "", guest_phone: "",
+            order_channel_code: "TAKEAWAY", table_id: None, customer_id: None, guest_name: "", guest_phone: "",
             delivery_address: "", hold: false, actor_name: "Manager", now_ts: now + 20,
         }).unwrap();
         let oid = ord["id"].as_str().unwrap();
-        db.add_order_item(&AddOrderItemInput { order_id: oid, item_id: "i1", variation_id: None, open_price_minor: None, qty_thousandths: 1000, modifiers: &json!([]), note: "", now_ts: now + 20 }).unwrap();
+        db.add_order_item(&AddOrderItemInput { order_id: oid, item_id: "i1", variation_id: None, open_price_minor: None, quantity_thousandths: 1000, modifiers: &json!([]), note: "", now_ts: now + 20 }).unwrap();
         db.fire_kot(oid, "Manager", now + 20).unwrap();
         let bill = db.generate_bill(oid, None, None, "Manager", now + 20).unwrap();
         let inv_id = bill["invoice_id"].as_str().unwrap();
@@ -694,6 +854,116 @@ mod tests {
         assert!(db.lan_client_role(tok, now + 10).is_some());
         db.revoke_lan_client(cid);
         assert!(db.lan_client_role(tok, now + 15).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn track1_station_routing_merge_transfer_and_credit_note_refund() {
+        let tmp_dir = std::env::temp_dir().join(format!("rasava-track1-test-{}", uuid::Uuid::now_v7()));
+        let db = LocalDb::open(&tmp_dir.join("local.sqlite")).unwrap();
+        let now = 1_800_000_000;
+
+        // Configure dedicated TANDOOR printer & catch-all RECEIPT printer
+        let tandoor_pr = db
+            .upsert_printer(&UpsertPrinterInput {
+                id: None,
+                name: "Tandoor Printer",
+                connection_type: "VIRTUAL",
+                address: "virtual",
+                port: 9100,
+                paper_width_mm: 58,
+                fallback_printer_id: None,
+                opens_cash_drawer: false,
+                print_roles: &["KOT".into(), "VOID_KOT".into()],
+                station_codes: &["TANDOOR".into()],
+                copies: 1,
+                is_active: true,
+            })
+            .unwrap();
+        let receipt_pr = db
+            .upsert_printer(&UpsertPrinterInput {
+                id: None,
+                name: "Counter Receipt",
+                connection_type: "VIRTUAL",
+                address: "virtual",
+                port: 9100,
+                paper_width_mm: 80,
+                fallback_printer_id: None,
+                opens_cash_drawer: true,
+                print_roles: &["RECEIPT".into(), "KOT".into(), "Z_REPORT".into()],
+                station_codes: &[],
+                copies: 1,
+                is_active: true,
+            })
+            .unwrap();
+
+        db.save_tables_bundle(&json!({
+            "sections": [{ "id": "s1", "outlet_id": "o1", "name": "Main", "display_order": 1, "is_active": true, "version": 1 }],
+            "tables": [
+                { "id": "t1", "outlet_id": "o1", "section_id": "s1", "table_code": "T1", "seat_capacity": 4, "display_order": 1, "is_active": true, "version": 1 },
+                { "id": "t2", "outlet_id": "o1", "section_id": "s1", "table_code": "T2", "seat_capacity": 4, "display_order": 2, "is_active": true, "version": 1 },
+                { "id": "t3", "outlet_id": "o1", "section_id": "s1", "table_code": "T3", "seat_capacity": 4, "display_order": 3, "is_active": true, "version": 1 }
+            ]
+        })).unwrap();
+        db.save_catalog_bundle(&json!({
+            "categories": [{ "id": "c1", "name": "Main", "display_order": 1, "is_active": true, "version": 1 }],
+            "items": [
+                { "id": "i_tan", "category_id": "c1", "category_name": "Main", "name": "Paneer Tikka", "dietary_type": "VEG", "base_price_minor": 30_000, "kitchen_station": "TANDOOR", "is_available": true, "is_active": true, "version": 1 },
+                { "id": "i_bar", "category_id": "c1", "category_name": "Main", "name": "Masala Chaas", "dietary_type": "VEG", "base_price_minor": 10_000, "kitchen_station": "BAR", "is_available": true, "is_active": true, "version": 1 }
+            ],
+            "price_overrides": []
+        })).unwrap();
+
+        let o1 = db.create_or_get_order(&CreateOrderInput {
+            order_channel_code: "DINE_IN", table_id: Some("t1"), customer_id: None, guest_name: "", guest_phone: "",
+            delivery_address: "", hold: false, actor_name: "Staff", now_ts: now,
+        }).unwrap();
+        let o1_id = o1["id"].as_str().unwrap();
+        db.add_order_item(&AddOrderItemInput { order_id: o1_id, item_id: "i_tan", variation_id: None, open_price_minor: None, quantity_thousandths: 2000, modifiers: &json!([]), note: "Extra charred", now_ts: now }).unwrap();
+        db.add_order_item(&AddOrderItemInput { order_id: o1_id, item_id: "i_bar", variation_id: None, open_price_minor: None, quantity_thousandths: 1000, modifiers: &json!([]), note: "", now_ts: now }).unwrap();
+        let fired = db.fire_kot(o1_id, "Staff", now + 1).unwrap();
+
+        // TANDOOR item routes to Tandoor Printer, BAR falls back to catch-all Counter Receipt
+        let jobs = db.list_print_jobs(10);
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().any(|j| j["printer_id"] == tandoor_pr["id"]));
+        assert!(jobs.iter().any(|j| j["printer_id"] == receipt_pr["id"]));
+
+        // Transfer 1 of 2 Paneer Tikka to empty T3
+        let tan_item_id = fired["items"].as_array().unwrap().iter().find(|i| i["menu_item_id"] == "i_tan").unwrap()["id"].as_str().unwrap().to_string();
+        let xfer = db.transfer_order_items(o1_id, None, Some("t3"), &[(tan_item_id, 1000)], "Manager", now + 2).unwrap();
+        assert_eq!(xfer["target"]["table_code"], "T3");
+        assert_eq!(xfer["target"]["items"].as_array().unwrap().len(), 1);
+
+        // Open T2 and merge T3 into T2
+        let o2 = db.create_or_get_order(&CreateOrderInput {
+            order_channel_code: "DINE_IN", table_id: Some("t2"), customer_id: None, guest_name: "", guest_phone: "",
+            delivery_address: "", hold: false, actor_name: "Staff", now_ts: now + 3,
+        }).unwrap();
+        let o2_id = o2["id"].as_str().unwrap();
+        let o3_id = xfer["target"]["id"].as_str().unwrap();
+        let merged = db.merge_orders(o3_id, o2_id, "Manager", now + 4).unwrap();
+        assert_eq!(merged["items"].as_array().unwrap().len(), 1);
+
+        // Settle T2 (₹300) and issue partial Credit Note refund (₹100)
+        let bill = db.generate_bill(o2_id, None, None, "Manager", now + 5).unwrap();
+        let inv_id = bill["invoice_id"].as_str().unwrap();
+        db.settle_invoice(&SettleInvoiceInput {
+            invoice_id: inv_id, customer_id: None, supply_type: "B2C", buyer_tax_id: None,
+            tenders: &[TenderInput { tender_type: "CASH".into(), amount_minor: 30_000, tendered_minor: Some(30_000), tip_minor: 0, psp_ref: None, customer_id: None }],
+            actor_name: "Manager", now_ts: now + 6,
+        }).unwrap();
+        let cn = db.issue_credit_note_refund(inv_id, 10_000, None, "CASH", "Cold dish", "Manager", None, now + 7).unwrap();
+        assert_eq!(cn["invoice_type"], "CREDIT_NOTE");
+        assert_eq!(cn["original_invoice_id"], inv_id);
+        assert_eq!(cn["grand_total_minor"], 10_000);
+        // Exceeding remaining refundable balance (₹200) must fail
+        assert!(db.issue_credit_note_refund(inv_id, 25_000, None, "CASH", "Too much", "Manager", None, now + 8).is_err());
+
+        // Print thermal invoice with UPI QR enqueues raw job
+        let pr_res = db.print_invoice_thermal(inv_id, false, now + 9).unwrap();
+        assert_eq!(pr_res["jobs"].as_array().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

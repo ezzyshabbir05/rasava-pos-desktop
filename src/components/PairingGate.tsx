@@ -32,6 +32,7 @@ import {
 import type { DiscoveredMaster, PairingSessionInfo } from '../lib/bridge-types.ts';
 import type { BridgeLifecycleState } from '../vite-env.d.ts';
 import {
+  LAN_PROTOCOL_VERSION,
   normalizeLanBaseUrl,
   type SecondarySession,
 } from './SecondaryTerminalView.tsx';
@@ -343,12 +344,17 @@ export function PairingGate({
     try {
       const resp = await fetch(`${baseUrl}/lan/pair`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Rasava-Protocol': String(LAN_PROTOCOL_VERSION),
+        },
         body: JSON.stringify({
           pairing_code: trimmedCode,
           device_name: trimmedName,
           role,
+          protocol_version: LAN_PROTOCOL_VERSION,
         }),
+        signal: AbortSignal.timeout(8000),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || !data?.lan_token) {
@@ -952,7 +958,7 @@ export function PairingGate({
           <MetadataListItem label="Master Station">
             <Code>{connectedSecondary.baseUrl}</Code>
           </MetadataListItem>
-          <MetadataListItem label="Connection">Local Wi-Fi (Offline ready)</MetadataListItem>
+          <MetadataListItem label="Connection">Local Wi-Fi</MetadataListItem>
         </MetadataList>
       )}
     </SetupShell>

@@ -19,9 +19,9 @@ export function SplitBillDialog({
   isOpen: boolean;
   items: OrderItem[];
   onClose: () => void;
-  onConfirm: (label: string, lines: Array<{ order_item_id: string; qty_thousandths: number }>) => void;
+  onConfirm: (label: string, lines: Array<{ order_item_id: string; quantity_thousandths: number }>) => void;
 }) {
-  const unbilled = items.filter((i) => i.kot_status !== 'VOID' && i.qty_thousandths > i.invoiced_qty_th);
+  const unbilled = items.filter((i) => i.kitchen_status !== 'VOID' && i.quantity_thousandths > i.invoiced_quantity_thousandths);
   const [label, setLabel] = useState('Split 1');
   const [qtyMap, setQtyMap] = useState<Record<string, number>>({});
 
@@ -37,28 +37,30 @@ export function SplitBillDialog({
 
   const selectedLines = Object.entries(qtyMap)
     .filter(([, q]) => q > 0)
-    .map(([order_item_id, qty_thousandths]) => ({ order_item_id, qty_thousandths }));
+    .map(([order_item_id, quantity_thousandths]) => ({ order_item_id, quantity_thousandths }));
 
   const estimatedMinor = selectedLines.reduce((sum, l) => {
     const it = unbilled.find((x) => x.id === l.order_item_id);
     if (!it || it.is_complimentary) return sum;
-    return sum + Math.round((it.unit_price_minor * l.qty_thousandths) / 1000);
+    return sum + Math.round((it.unit_price_minor * l.quantity_thousandths) / 1000);
   }, 0);
 
   return (
     <Dialog isOpen={isOpen} onOpenChange={(o) => !o && onClose()} width={480} purpose="form">
-      <Layout height="auto">
-        <DialogHeader
-          title="Split Bill (Item-wise)"
-          subtitle="Select unbilled item quantities for this invoice."
-          onOpenChange={(o) => !o && onClose()}
-          hasDivider
-        />
-        <LayoutContent padding={4}>
+      <Layout
+        header={
+          <DialogHeader
+            title="Split Bill (Item-wise)"
+            subtitle="Select unbilled item quantities for this invoice."
+            onOpenChange={(o) => !o && onClose()}
+          />
+        }
+        content={
+          <LayoutContent>
           <VStack gap={3}>
             <TextInput label="Split Label" value={label} onChange={setLabel} width="100%" placeholder="Guest A / Seat 1" />
             {unbilled.map((it) => {
-              const maxTh = it.qty_thousandths - it.invoiced_qty_th;
+              const maxTh = it.quantity_thousandths - it.invoiced_quantity_thousandths;
               const curTh = qtyMap[it.id] ?? 0;
               return (
                 <Card key={it.id} variant="muted" padding={3}>
@@ -94,11 +96,13 @@ export function SplitBillDialog({
             })}
           </VStack>
         </LayoutContent>
-        <LayoutFooter padding={4} hasDivider>
+        }
+        footer={
+        <LayoutFooter>
           <HStack justify="between" vAlign="center" width="100%">
             <Text weight="bold">Est. {formatINR(estimatedMinor)}</Text>
             <HStack gap={2}>
-              <Button label="Cancel" variant="ghost" onClick={onClose} />
+              <Button label="Cancel" variant="secondary" onClick={onClose} />
               <Button
                 label="Generate Split Bill"
                 variant="primary"
@@ -108,7 +112,8 @@ export function SplitBillDialog({
             </HStack>
           </HStack>
         </LayoutFooter>
-      </Layout>
+        }
+      />
     </Dialog>
   );
 }

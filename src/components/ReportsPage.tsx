@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
-import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Divider } from '@astryxdesign/core/Divider';
@@ -25,7 +24,7 @@ interface OpenShiftDto {
   id: string;
   opened_by_name: string;
   opening_cash_minor: number;
-  cash_events_json: Array<{ id: string; kind: string; amount_minor: number; reason: string; created_at: number }>;
+  cash_events: Array<{ id: string; kind: string; amount_minor: number; reason: string; created_at: number }>;
   net_cash_events_minor: number;
   cash_sales_minor: number;
   expected_cash_minor: number;
@@ -33,7 +32,7 @@ interface OpenShiftDto {
   total_sales_minor: number;
   tax_total_minor: number;
   discount_total_minor: number;
-  tender_breakdown_json: Record<string, number>;
+  tender_breakdown: Record<string, number>;
   opened_at: number;
 }
 
@@ -149,7 +148,7 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
     const res = await electron.bridge<DayEndReportDto>('/local/day-end', {
       method: 'POST',
       body: {
-        denomination_json: denoms,
+        cash_denominations: denoms,
         counted_cash_minor: Math.round(countedDenomRs * 100),
         actor_name: actorName,
       },
@@ -158,16 +157,8 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
       toast({ type: 'error', body: res.error?.message || 'Z-Report failed' });
       return;
     }
-    await electron.bridge('/local/print-jobs', {
-      method: 'POST',
-      body: {
-        job_type: 'Z_REPORT',
-        reference_id: res.data.id,
-        payload_text: `DAY-END Z-REPORT ${res.data.business_date}\nBills: ${res.data.bill_count} (${res.data.bill_seq_min || '-'}..${res.data.bill_seq_max || '-'})\nTotal: ${formatINR(res.data.grand_total_sum_minor)}\nCounted: ${formatINR(res.data.counted_cash_minor)}\nVariance: ${formatINR(res.data.variance_minor)}`,
-      },
-    });
     setDenoms({});
-    toast({ type: 'info', body: `Z-Report saved & queued for Cloud sync (${res.data.bill_count} bills).` });
+    toast({ type: 'info', body: `Z-Report saved, print queued & syncing (${res.data.bill_count} bills).` });
     await load();
     onChanged();
   }
@@ -224,7 +215,7 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
             <Card padding={5}>
               <VStack gap={3}>
                 <HStack justify="between" vAlign="center">
-                  <Heading level={4}>Live X-Report</Heading>
+                  <Heading level={4}>Current Shift</Heading>
                   <Badge label="SHIFT OPEN" variant="success" />
                 </HStack>
                 <MetadataList columns="single">
@@ -257,10 +248,10 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
                     <Button type="submit" label="Record Entry" variant="secondary" isDisabled={evAmountRs <= 0} />
                   </VStack>
                 </form>
-                {openShift.cash_events_json.length > 0 && (
+                {openShift.cash_events.length > 0 && (
                   <>
                     <Divider />
-                    {openShift.cash_events_json.map((ev) => (
+                    {openShift.cash_events.map((ev) => (
                       <HStack key={ev.id} justify="between">
                         <Text size="sm">{ev.reason}</Text>
                         <Token label={`${ev.kind === 'OUT' ? '-' : '+'}${formatINR(ev.amount_minor)}`} color={ev.kind === 'OUT' ? 'red' : 'green'} size="sm" />
@@ -274,16 +265,11 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
         )
       ) : (
         <VStack gap={4}>
-          <Banner
-            status="info"
-            title="Reconciliation Checksum"
-            description="Day-End Z-Report locks bill count, sequence range, grand total sum, and cash variance and queues them to Rasava Cloud."
-          />
           <Card padding={5}>
             <VStack gap={3}>
               <HStack gap={2} vAlign="center">
                 <Icon icon={Calculator} />
-                <Heading level={4}>Indian Currency Denomination Count</Heading>
+                <Heading level={4}>Cash Denomination Count</Heading>
               </HStack>
               <Grid columns={{ minWidth: 120, max: 5, repeat: 'fill' }} gap={2}>
                 {DENOMINATIONS.map((d) => (

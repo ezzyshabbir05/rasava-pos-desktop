@@ -10,13 +10,13 @@ use crate::db::pos::{
     TenderInput, UpsertBookingInput, UpsertCustomerInput, VoidItemInput,
 };
 use crate::sync::flush_sync_outbox;
-use crate::{json_err, require_bridge_token, AppState, BridgeError};
+use crate::{require_bridge_token, AppState, BridgeError};
 
 type ApiRes = Result<Json<Value>, (StatusCode, Json<BridgeError>)>;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CreateOrderReq {
-    pub channel_code: String,
+    pub order_channel_code: String,
     pub table_id: Option<String>,
     pub customer_id: Option<String>,
     #[serde(default)]
@@ -37,7 +37,7 @@ pub(crate) struct AddItemReq {
     pub variation_id: Option<String>,
     pub open_price_minor: Option<i64>,
     #[serde(default = "default_qty_th")]
-    pub qty_thousandths: i64,
+    pub quantity_thousandths: i64,
     #[serde(default = "default_arr")]
     pub modifiers: Value,
     #[serde(default)]
@@ -53,7 +53,7 @@ fn default_arr() -> Value {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct UpdateStagedReq {
-    pub qty_thousandths: i64,
+    pub quantity_thousandths: i64,
     pub note: Option<String>,
 }
 
@@ -118,7 +118,7 @@ pub(crate) struct MoveTableReq {
 #[derive(Debug, Deserialize)]
 pub(crate) struct SplitLineReq {
     pub order_item_id: String,
-    pub qty_thousandths: i64,
+    pub quantity_thousandths: i64,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -171,6 +171,51 @@ pub(crate) struct CancelInvoiceReq {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct MergeOrderReq {
+    pub target_order_id: String,
+    #[serde(default)]
+    pub actor_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct TransferItemLine {
+    pub order_item_id: String,
+    pub quantity_thousandths: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct TransferItemsReq {
+    pub target_order_id: Option<String>,
+    pub target_table_id: Option<String>,
+    pub items: Vec<TransferItemLine>,
+    #[serde(default)]
+    pub actor_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RefundInvoiceReq {
+    pub refund_amount_minor: i64,
+    #[serde(default)]
+    pub refund_items: Option<Vec<Value>>,
+    #[serde(default = "default_cash")]
+    pub tender_type: String,
+    pub reason: String,
+    #[serde(default)]
+    pub actor_name: String,
+    pub approved_by_name: Option<String>,
+}
+
+fn default_cash() -> String {
+    "CASH".into()
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PrintInvoiceReq {
+    #[serde(default)]
+    pub open_drawer: bool,
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct StatusReq {
     pub status: String,
     pub table_id: Option<String>,
@@ -211,7 +256,7 @@ pub(crate) struct UpsertBookingReq {
     #[serde(default = "default_party")]
     pub party_size: i64,
     pub reserved_for: Option<i64>,
-    pub quoted_wait_min: Option<i64>,
+    pub quoted_wait_minutes: Option<i64>,
     pub table_id: Option<String>,
     pub status: Option<String>,
     #[serde(default)]
@@ -223,7 +268,7 @@ fn default_party() -> i64 {
 }
 
 fn bad_req(e: anyhow::Error) -> (StatusCode, Json<BridgeError>) {
-    json_err(StatusCode::BAD_REQUEST, "POS_ERROR", e.to_string())
+    crate::error::map_domain_err("POS_ACTION_FAILED", e)
 }
 
 pub(crate) async fn local_pos_state(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
@@ -240,7 +285,7 @@ pub(crate) async fn local_create_order(
     let out = state
         .db
         .create_or_get_order(&CreateOrderInput {
-            channel_code: &req.channel_code,
+            order_channel_code: &req.order_channel_code,
             table_id: req.table_id.as_deref(),
             customer_id: req.customer_id.as_deref(),
             guest_name: &req.guest_name,
@@ -278,7 +323,7 @@ pub(crate) async fn local_add_order_item(
             item_id: &req.item_id,
             variation_id: req.variation_id.as_deref(),
             open_price_minor: req.open_price_minor,
-            qty_thousandths: req.qty_thousandths,
+            quantity_thousandths: req.quantity_thousandths,
             modifiers: &req.modifiers,
             note: &req.note,
             now_ts: Utc::now().timestamp(),
@@ -297,7 +342,7 @@ pub(crate) async fn local_update_staged_item(
     require_bridge_token(&headers, &state.bridge_token)?;
     let out = state
         .db
-        .update_staged_item(&order_id, &item_id, req.qty_thousandths, req.note.as_deref(), Utc::now().timestamp())
+        .update_staged_item(&order_id, &item_id, req.quantity_thousandths, req.note.as_deref(), Utc::now().timestamp())
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
     Ok(Json(out))
@@ -453,7 +498,7 @@ pub(crate) async fn local_generate_bill(
     require_bridge_token(&headers, &state.bridge_token)?;
     let splits: Option<Vec<(String, i64)>> = req
         .split_items
-        .map(|arr| arr.into_iter().map(|s| (s.order_item_id, s.qty_thousandths)).collect());
+        .map(|arr| arr.into_iter().map(|s| (s.order_item_id, s.quantity_thousandths)).collect());
     let out = state
         .db
         .generate_bill(&id, splits.as_deref(), req.split_label.as_deref(), &req.actor_name, Utc::now().timestamp())
@@ -464,7 +509,7 @@ pub(crate) async fn local_generate_bill(
 
 pub(crate) async fn local_list_kots(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
     require_bridge_token(&headers, &state.bridge_token)?;
-    Ok(Json(json!({ "kots": state.db.list_kots() })))
+    Ok(Json(json!({ "kitchen_order_tickets": state.db.list_kots() })))
 }
 
 pub(crate) async fn local_update_kot_status(
@@ -603,6 +648,88 @@ pub(crate) async fn local_customer_payment(
     Ok(Json(out))
 }
 
+pub(crate) async fn local_merge_order(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MergeOrderReq>,
+) -> ApiRes {
+    require_bridge_token(&headers, &state.bridge_token)?;
+    let out = state
+        .db
+        .merge_orders(&id, &req.target_order_id, &req.actor_name, Utc::now().timestamp())
+        .map_err(bad_req)?;
+    state.emit_local("POS_UPDATED");
+    Ok(Json(out))
+}
+
+pub(crate) async fn local_transfer_order_items(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<TransferItemsReq>,
+) -> ApiRes {
+    require_bridge_token(&headers, &state.bridge_token)?;
+    let pairs: Vec<(String, i64)> = req
+        .items
+        .into_iter()
+        .map(|l| (l.order_item_id, l.quantity_thousandths))
+        .collect();
+    let out = state
+        .db
+        .transfer_order_items(
+            &id,
+            req.target_order_id.as_deref(),
+            req.target_table_id.as_deref(),
+            &pairs,
+            &req.actor_name,
+            Utc::now().timestamp(),
+        )
+        .map_err(bad_req)?;
+    state.emit_local("POS_UPDATED");
+    Ok(Json(out))
+}
+
+pub(crate) async fn local_refund_invoice(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<RefundInvoiceReq>,
+) -> ApiRes {
+    require_bridge_token(&headers, &state.bridge_token)?;
+    let out = state
+        .db
+        .issue_credit_note_refund(
+            &id,
+            req.refund_amount_minor,
+            req.refund_items.as_deref(),
+            &req.tender_type,
+            &req.reason,
+            &req.actor_name,
+            req.approved_by_name.as_deref(),
+            Utc::now().timestamp(),
+        )
+        .map_err(bad_req)?;
+    state.emit_local("POS_UPDATED");
+    Ok(Json(out))
+}
+
+pub(crate) async fn local_print_invoice_thermal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<PrintInvoiceReq>>,
+) -> ApiRes {
+    require_bridge_token(&headers, &state.bridge_token)?;
+    let open_drawer = body.map(|b| b.open_drawer).unwrap_or(false);
+    let out = state
+        .db
+        .print_invoice_thermal(&id, open_drawer, Utc::now().timestamp())
+        .map_err(bad_req)?;
+    state.emit_local("PRINT_QUEUE_UPDATED");
+    Ok(Json(out))
+}
+
 pub(crate) async fn local_list_reservations(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
     require_bridge_token(&headers, &state.bridge_token)?;
     Ok(Json(json!({ "reservations": state.db.list_reservations() })))
@@ -666,7 +793,7 @@ pub(crate) async fn local_upsert_waitlist(
             guest_name: &req.guest_name,
             guest_phone: &req.guest_phone,
             party_size: req.party_size,
-            reserved_for_or_wait: req.quoted_wait_min.unwrap_or(15),
+            reserved_for_or_wait: req.quoted_wait_minutes.unwrap_or(15),
             table_id: req.table_id.as_deref(),
             status: req.status.as_deref(),
             notes: &req.notes,

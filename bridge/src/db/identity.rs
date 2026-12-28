@@ -38,7 +38,7 @@ pub struct LocalOutlet {
     pub pincode: String,
     pub phone: String,
     pub timezone: String,
-    pub financial_year_start: i64,
+    pub fiscal_year_start_month: i64,
     pub day_cutoff_hour: i64,
     pub synced_at: i64,
 }
@@ -79,7 +79,7 @@ impl LocalDb {
         let wrapped_priv = protect_secret(&ident.device_privkey_b64);
         tx.execute(
             r#"
-            INSERT INTO local_device_identity
+            INSERT INTO device_identity
               (id, device_id, tenant_id, outlet_id, device_code, device_name, device_role, device_status,
                device_privkey_b64, device_pubkey_b64, device_token, server_kid, server_pubkey_b64, paired_at)
             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
@@ -98,24 +98,24 @@ impl LocalDb {
                 ident.device_token, ident.server_kid, ident.server_pubkey_b64, ident.paired_at,
             ],
         )?;
-        tx.execute("DELETE FROM local_outlet_snapshot", [])?;
+        tx.execute("DELETE FROM outlet_snapshot", [])?;
         tx.execute(
             r#"
-            INSERT INTO local_outlet_snapshot
+            INSERT INTO outlet_snapshot
               (outlet_id, tenant_id, outlet_code, trade_name, legal_name, gstin, gst_state_code, fssai_number,
-               address_line1, city, state_name, pincode, phone, timezone, financial_year_start, day_cutoff_hour, synced_at)
+               address_line1, city, state_name, pincode, phone, timezone, fiscal_year_start_month, day_cutoff_hour, synced_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
             "#,
             params![
                 outlet.outlet_id, outlet.tenant_id, outlet.outlet_code, outlet.trade_name, outlet.legal_name,
                 outlet.gstin, outlet.gst_state_code, outlet.fssai_number, outlet.address_line1, outlet.city,
-                outlet.state_name, outlet.pincode, outlet.phone, outlet.timezone, outlet.financial_year_start,
+                outlet.state_name, outlet.pincode, outlet.phone, outlet.timezone, outlet.fiscal_year_start_month,
                 outlet.day_cutoff_hour, outlet.synced_at,
             ],
         )?;
         tx.execute(
             r#"
-            INSERT INTO local_license_state
+            INSERT INTO license_state
               (id, license_lease_jwt, plan_code, plan_name, status, valid_until_utc, grace_until_utc,
                license_version, last_cloud_sync_utc, last_seen_wall_utc)
             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -138,25 +138,25 @@ impl LocalDb {
     pub fn update_sync_snapshot(&self, device_status: &str, outlet: &LocalOutlet, lic: &LocalLicense) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        tx.execute("UPDATE local_device_identity SET device_status = ?1 WHERE id = 1", params![device_status])?;
-        tx.execute("DELETE FROM local_outlet_snapshot", [])?;
+        tx.execute("UPDATE device_identity SET device_status = ?1 WHERE id = 1", params![device_status])?;
+        tx.execute("DELETE FROM outlet_snapshot", [])?;
         tx.execute(
             r#"
-            INSERT INTO local_outlet_snapshot
+            INSERT INTO outlet_snapshot
               (outlet_id, tenant_id, outlet_code, trade_name, legal_name, gstin, gst_state_code, fssai_number,
-               address_line1, city, state_name, pincode, phone, timezone, financial_year_start, day_cutoff_hour, synced_at)
+               address_line1, city, state_name, pincode, phone, timezone, fiscal_year_start_month, day_cutoff_hour, synced_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
             "#,
             params![
                 outlet.outlet_id, outlet.tenant_id, outlet.outlet_code, outlet.trade_name, outlet.legal_name,
                 outlet.gstin, outlet.gst_state_code, outlet.fssai_number, outlet.address_line1, outlet.city,
-                outlet.state_name, outlet.pincode, outlet.phone, outlet.timezone, outlet.financial_year_start,
+                outlet.state_name, outlet.pincode, outlet.phone, outlet.timezone, outlet.fiscal_year_start_month,
                 outlet.day_cutoff_hour, outlet.synced_at,
             ],
         )?;
         tx.execute(
             r#"
-            UPDATE local_license_state SET
+            UPDATE license_state SET
               license_lease_jwt = ?1, plan_code = ?2, plan_name = ?3, status = ?4,
               valid_until_utc = ?5, grace_until_utc = ?6, license_version = ?7,
               last_cloud_sync_utc = ?8, last_seen_wall_utc = ?9
@@ -174,7 +174,7 @@ impl LocalDb {
     pub fn bump_wall_watermark(&self, now_utc: i64) -> Result<()> {
         let conn = self.conn();
         conn.execute(
-            "UPDATE local_license_state SET last_seen_wall_utc = MAX(last_seen_wall_utc, ?1) WHERE id = 1",
+            "UPDATE license_state SET last_seen_wall_utc = MAX(last_seen_wall_utc, ?1) WHERE id = 1",
             params![now_utc],
         )?;
         Ok(())
@@ -183,7 +183,7 @@ impl LocalDb {
     pub fn set_device_status(&self, device_status: &str) -> Result<()> {
         let conn = self.conn();
         conn.execute(
-            "UPDATE local_device_identity SET device_status = ?1 WHERE id = 1",
+            "UPDATE device_identity SET device_status = ?1 WHERE id = 1",
             params![device_status],
         )?;
         Ok(())
@@ -192,7 +192,7 @@ impl LocalDb {
     pub fn update_device_token(&self, new_token: &str) -> Result<()> {
         let conn = self.conn();
         conn.execute(
-            "UPDATE local_device_identity SET device_token = ?1 WHERE id = 1",
+            "UPDATE device_identity SET device_token = ?1 WHERE id = 1",
             params![new_token],
         )?;
         Ok(())
@@ -202,7 +202,7 @@ impl LocalDb {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT device_id, tenant_id, outlet_id, device_code, device_name, device_role, device_status, device_privkey_b64, device_pubkey_b64, device_token, server_kid, server_pubkey_b64, paired_at FROM local_device_identity WHERE id = 1",
+                "SELECT device_id, tenant_id, outlet_id, device_code, device_name, device_role, device_status, device_privkey_b64, device_pubkey_b64, device_token, server_kid, server_pubkey_b64, paired_at FROM device_identity WHERE id = 1",
                 [],
                 |r| Ok(LocalIdentity {
                     device_id: r.get(0)?, tenant_id: r.get(1)?, outlet_id: r.get(2)?, device_code: r.get(3)?,
@@ -219,13 +219,13 @@ impl LocalDb {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT outlet_id, tenant_id, outlet_code, trade_name, legal_name, gstin, gst_state_code, fssai_number, address_line1, city, state_name, pincode, phone, timezone, financial_year_start, day_cutoff_hour, synced_at FROM local_outlet_snapshot LIMIT 1",
+                "SELECT outlet_id, tenant_id, outlet_code, trade_name, legal_name, gstin, gst_state_code, fssai_number, address_line1, city, state_name, pincode, phone, timezone, fiscal_year_start_month, day_cutoff_hour, synced_at FROM outlet_snapshot LIMIT 1",
                 [],
                 |r| Ok(LocalOutlet {
                     outlet_id: r.get(0)?, tenant_id: r.get(1)?, outlet_code: r.get(2)?, trade_name: r.get(3)?,
                     legal_name: r.get(4)?, gstin: r.get(5)?, gst_state_code: r.get(6)?, fssai_number: r.get(7)?,
                     address_line1: r.get(8)?, city: r.get(9)?, state_name: r.get(10)?, pincode: r.get(11)?,
-                    phone: r.get(12)?, timezone: r.get(13)?, financial_year_start: r.get(14)?,
+                    phone: r.get(12)?, timezone: r.get(13)?, fiscal_year_start_month: r.get(14)?,
                     day_cutoff_hour: r.get(15)?, synced_at: r.get(16)?,
                 }),
             )
@@ -236,7 +236,7 @@ impl LocalDb {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT license_lease_jwt, plan_code, plan_name, status, valid_until_utc, grace_until_utc, license_version, last_cloud_sync_utc, last_seen_wall_utc FROM local_license_state WHERE id = 1",
+                "SELECT license_lease_jwt, plan_code, plan_name, status, valid_until_utc, grace_until_utc, license_version, last_cloud_sync_utc, last_seen_wall_utc FROM license_state WHERE id = 1",
                 [],
                 |r| Ok(LocalLicense {
                     license_lease_jwt: r.get(0)?, plan_code: r.get(1)?, plan_name: r.get(2)?, status: r.get(3)?,
@@ -250,7 +250,7 @@ impl LocalDb {
     pub fn latest_revoked_reason(&self) -> Option<String> {
         let conn = self.conn();
         conn.query_row(
-            "SELECT message FROM local_sync_log WHERE status = 'REVOKED' ORDER BY id DESC LIMIT 1",
+            "SELECT message FROM sync_logs WHERE status = 'REVOKED' ORDER BY id DESC LIMIT 1",
             [],
             |r| r.get::<_, String>(0),
         )
@@ -290,9 +290,9 @@ impl LocalDb {
         if let Some(settings) = bundle.get("outlet_settings") {
             tx.execute(
                 r#"
-                INSERT INTO outlet_settings (id, payload_json, updated_at)
+                INSERT INTO outlet_settings (id, payload, updated_at)
                 VALUES (1, ?1, ?2)
-                ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at
+                ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
                 "#,
                 params![settings.to_string(), now_ts],
             )?;
@@ -308,9 +308,9 @@ impl LocalDb {
             if let Some(val) = bundle.get(key) {
                 tx.execute(
                     r#"
-                    INSERT INTO ref_bundles (key, payload_json, updated_at)
+                    INSERT INTO reference_bundles (bundle_key, payload, updated_at)
                     VALUES (?1, ?2, ?3)
-                    ON CONFLICT(key) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at
+                    ON CONFLICT(bundle_key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
                     "#,
                     params![key, val.to_string(), now_ts],
                 )?;
@@ -323,7 +323,7 @@ impl LocalDb {
     pub fn load_config_payload(&self) -> serde_json::Value {
         let conn = self.conn();
         let settings: serde_json::Value = conn
-            .query_row("SELECT payload_json FROM outlet_settings WHERE id = 1", [], |r| {
+            .query_row("SELECT payload FROM outlet_settings WHERE id = 1", [], |r| {
                 r.get::<_, String>(0)
             })
             .ok()
@@ -339,7 +339,7 @@ impl LocalDb {
             "cooking_instructions",
         ] {
             let val: serde_json::Value = conn
-                .query_row("SELECT payload_json FROM ref_bundles WHERE key = ?1", params![key], |r| {
+                .query_row("SELECT payload FROM reference_bundles WHERE bundle_key = ?1", params![key], |r| {
                     r.get::<_, String>(0)
                 })
                 .ok()
@@ -348,10 +348,10 @@ impl LocalDb {
             out[key] = val;
         }
         let staff_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM staff_profiles WHERE is_active = 1", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM staff_members WHERE is_active = 1", [], |r| r.get(0))
             .unwrap_or(0);
         let roles_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM roles", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM staff_roles", [], |r| r.get(0))
             .unwrap_or(0);
         out["staff_count"] = serde_json::json!(staff_count);
         out["roles_count"] = serde_json::json!(roles_count);

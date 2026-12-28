@@ -33,6 +33,8 @@ export interface ItemCustomizeDialogProps {
   sectionId: string | null;
   channelCode: string;
   cookingPresets: string[];
+  initialQty?: number;
+  initialVariationId?: string | null;
   onClose: () => void;
   onConfirm: (payload: ItemCustomizeConfirm) => void;
 }
@@ -43,6 +45,8 @@ export function ItemCustomizeDialog({
   sectionId,
   channelCode,
   cookingPresets,
+  initialQty,
+  initialVariationId,
   onClose,
   onConfirm,
 }: ItemCustomizeDialogProps) {
@@ -58,43 +62,50 @@ export function ItemCustomizeDialog({
   const variations = useMemo(
     () =>
       item && item.has_variations
-        ? menu.item_variations
-            .filter((v) => v.item_id === item.id && v.is_active)
+        ? menu.menu_item_variations
+            .filter((v) => v.menu_item_id === item.id && v.is_active)
             .sort((a, b) => a.display_order - b.display_order)
         : [],
-    [item, menu.item_variations],
+    [item, menu.menu_item_variations],
   );
 
   const comboGroups = useMemo(
     () =>
       item && item.item_type === 'COMBO'
-        ? menu.combo_groups
-            .filter((g) => g.combo_item_id === item.id)
+        ? menu.menu_item_combo_groups
+            .filter((g) => g.combo_menu_item_id === item.id)
             .sort((a, b) => a.display_order - b.display_order)
         : [],
-    [item, menu.combo_groups],
+    [item, menu.menu_item_combo_groups],
   );
 
   useEffect(() => {
     if (!item) return;
-    setQtyStr('1');
+    setQtyStr(String(initialQty && initialQty > 0 ? initialQty : 1));
     setNote('');
     setOpenPriceStr(item.is_open_price ? '' : String(item.base_price_minor / 100));
     const vars = item.has_variations
-      ? menu.item_variations
-          .filter((v) => v.item_id === item.id && v.is_active)
+      ? menu.menu_item_variations
+          .filter((v) => v.menu_item_id === item.id && v.is_active)
           .sort((a, b) => a.display_order - b.display_order)
       : [];
-    const defaultVar = vars.find((v) => v.is_default && v.is_available) ?? vars.find((v) => v.is_available) ?? vars[0];
+    const requestedVar = initialVariationId
+      ? vars.find((v) => v.id === initialVariationId && v.is_available)
+      : undefined;
+    const defaultVar =
+      requestedVar ??
+      vars.find((v) => v.is_default && v.is_available) ??
+      vars.find((v) => v.is_available) ??
+      vars[0];
     setVariationId(defaultVar ? defaultVar.id : null);
 
     // Pre-select default add-on items
     const nextAddons: Record<string, number> = {};
     const groups = getApplicableAddonGroups(menu, item.id, defaultVar ? defaultVar.id : null);
     for (const g of groups) {
-      const defaults = menu.addon_items.filter((a) => a.group_id === g.id && a.is_active && a.is_available && a.is_default);
+      const defaults = menu.addon_items.filter((a) => a.addon_group_id === g.id && a.is_active && a.is_available && a.is_default);
       for (const d of defaults) {
-        if (g.max_select > 0 && Object.keys(nextAddons).filter((id) => menu.addon_items.find((a) => a.id === id)?.group_id === g.id).length >= g.max_select) break;
+        if (g.max_select > 0 && Object.keys(nextAddons).filter((id) => menu.addon_items.find((a) => a.id === id)?.addon_group_id === g.id).length >= g.max_select) break;
         nextAddons[d.id] = 1;
       }
     }
@@ -102,29 +113,28 @@ export function ItemCustomizeDialog({
 
     // Pre-select default combo items
     const nextCombo: Record<string, string[]> = {};
-    for (const cg of menu.combo_groups.filter((g) => g.combo_item_id === item.id)) {
-      const opts = menu.combo_group_items.filter((ci) => ci.combo_group_id === cg.id).sort((a, b) => a.display_order - b.display_order);
+    for (const cg of menu.menu_item_combo_groups.filter((g) => g.combo_menu_item_id === item.id)) {
+      const opts = menu.menu_item_combo_options.filter((ci) => ci.combo_group_id === cg.id).sort((a, b) => a.display_order - b.display_order);
       const defs = opts.filter((ci) => ci.is_default).slice(0, cg.max_select || 1).map((ci) => ci.id);
       nextCombo[cg.id] = defs;
     }
     setComboSel(nextCombo);
-  }, [item, menu]);
+  }, [item, menu, initialQty, initialVariationId]);
 
   const addonGroups = useMemo(
     () => (item ? getApplicableAddonGroups(menu, item.id, variationId) : []),
     [item, menu, variationId],
   );
 
-  // When switching variation, clear selections for add-on groups no longer applicable
   const handleSelectVariation = (vid: string) => {
     setVariationId(vid);
-    if (!item) return;
+    if (!item || !item.has_variation_addons) return;
     const validGroupIds = new Set(getApplicableAddonGroups(menu, item.id, vid).map((g) => g.id));
     setAddonQty((prev) => {
       const next: Record<string, number> = {};
       for (const [aid, q] of Object.entries(prev)) {
         const ai = menu.addon_items.find((a) => a.id === aid);
-        if (ai && validGroupIds.has(ai.group_id)) next[aid] = q;
+        if (ai && validGroupIds.has(ai.addon_group_id)) next[aid] = q;
       }
       return next;
     });
@@ -132,7 +142,7 @@ export function ItemCustomizeDialog({
 
   const groupSelectedCount = (groupId: string) =>
     menu.addon_items
-      .filter((a) => a.group_id === groupId)
+      .filter((a) => a.addon_group_id === groupId)
       .reduce((sum, a) => sum + (addonQty[a.id] ?? 0), 0);
 
   const setAddonCount = (groupId: string, addonId: string, nextVal: number, maxSelect: number, allowMultiple: boolean, maxQtyPerOpt: number) => {
@@ -142,14 +152,14 @@ export function ItemCustomizeDialog({
       if (maxSelect === 1 && !allowMultiple) {
         // Radio behavior
         for (const a of menu.addon_items) {
-          if (a.group_id === groupId) delete next[a.id];
+          if (a.addon_group_id === groupId) delete next[a.id];
         }
         if (nextVal > 0) next[addonId] = 1;
         return next;
       }
       const clamped = Math.max(0, Math.min(allowMultiple ? maxQtyPerOpt : 1, nextVal));
       const othersTotal = menu.addon_items
-        .filter((a) => a.group_id === groupId && a.id !== addonId)
+        .filter((a) => a.addon_group_id === groupId && a.id !== addonId)
         .reduce((sum, a) => sum + (prev[a.id] ?? 0), 0);
       if (maxSelect > 0 && othersTotal + clamped > maxSelect && clamped > curr) {
         return prev;
@@ -173,7 +183,7 @@ export function ItemCustomizeDialog({
   const chosenModifiers = useMemo<SelectedModifier[]>(() => {
     const out: SelectedModifier[] = [];
     for (const g of addonGroups) {
-      const items = menu.addon_items.filter((a) => a.group_id === g.id && a.is_active);
+      const items = menu.addon_items.filter((a) => a.addon_group_id === g.id && a.is_active);
       for (const a of items) {
         const q = addonQty[a.id] ?? 0;
         if (q > 0) {
@@ -191,12 +201,14 @@ export function ItemCustomizeDialog({
     for (const cg of comboGroups) {
       const picked = comboSel[cg.id] ?? [];
       for (const cid of picked) {
-        const ci = menu.combo_group_items.find((x) => x.id === cid);
+        const ci = menu.menu_item_combo_options.find((x) => x.id === cid);
         if (!ci) continue;
-        const baseItem = menu.items.find((i) => i.id === ci.item_id);
-        const baseVar = ci.variation_id ? menu.item_variations.find((v) => v.id === ci.variation_id) : undefined;
+        const baseItem = menu.items.find((i) => i.id === ci.menu_item_id);
+        const baseVar = ci.menu_item_variation_id ? menu.menu_item_variations.find((v) => v.id === ci.menu_item_variation_id) : undefined;
         const label = baseVar ? `${baseItem?.name ?? 'Item'} (${baseVar.name})` : baseItem?.name ?? 'Item';
         out.push({
+          combo_group_id: cg.id,
+          combo_group_item_id: ci.id,
           group_name: cg.name,
           name: label,
           price_delta_minor: ci.price_delta_minor,
@@ -211,7 +223,12 @@ export function ItemCustomizeDialog({
 
   const qtyNum = Math.max(item.allow_decimals ? 0.01 : 1, Number(qtyStr) || 1);
   const qtyThousandths = item.allow_decimals ? Math.round(qtyNum * 1000) : Math.max(1000, Math.round(qtyNum) * 1000);
-  const openPriceParsed = item.is_open_price ? Math.round((Number(openPriceStr) || 0) * 100) : null;
+  const rawOpenPrice = openPriceStr.trim();
+  const parsedOpenNum = rawOpenPrice === '' ? NaN : Number(rawOpenPrice);
+  const openPriceParsed =
+    item.is_open_price && Number.isFinite(parsedOpenNum) && parsedOpenNum >= 0
+      ? Math.round(parsedOpenNum * 100)
+      : null;
   const resolvedBaseMinor = item.is_open_price
     ? Math.max(0, openPriceParsed ?? 0)
     : resolveDisplayPrice(menu, item, variationId, sectionId, channelCode);
@@ -233,17 +250,49 @@ export function ItemCustomizeDialog({
   const openPriceValid = !item.is_open_price || (openPriceParsed !== null && openPriceParsed >= 0);
 
   const canConfirm = variationValid && addonsValid && combosValid && openPriceValid && qtyThousandths > 0;
+  let disabledReason: string | null = null;
+  if (!openPriceValid) {
+    disabledReason = 'Enter a valid item price';
+  } else if (!variationValid) {
+    disabledReason = 'Select an available size / variant';
+  } else {
+    const missingCombo = comboGroups.find((cg) => {
+      const count = (comboSel[cg.id] ?? []).length;
+      return count < cg.min_select || (cg.max_select > 0 && count > cg.max_select);
+    });
+    if (missingCombo) {
+      const count = (comboSel[missingCombo.id] ?? []).length;
+      disabledReason =
+        count < missingCombo.min_select
+          ? `Pick at least ${missingCombo.min_select} in ${missingCombo.name}`
+          : `Pick at most ${missingCombo.max_select} in ${missingCombo.name}`;
+    } else {
+      const missingAddon = addonGroups.find((g) => {
+        const count = groupSelectedCount(g.id);
+        return (g.min_select > 0 && count < g.min_select) || (g.max_select > 0 && count > g.max_select);
+      });
+      if (missingAddon) {
+        const count = groupSelectedCount(missingAddon.id);
+        disabledReason =
+          missingAddon.min_select > 0 && count < missingAddon.min_select
+            ? `Pick at least ${missingAddon.min_select} in ${missingAddon.name}`
+            : `Pick at most ${missingAddon.max_select} in ${missingAddon.name}`;
+      }
+    }
+  }
 
   return (
     <Dialog isOpen={Boolean(item)} onOpenChange={(o) => !o && onClose()} width={520} purpose="form">
-      <Layout height="auto">
-        <DialogHeader
-          title={item.name}
-          subtitle={item.is_open_price ? 'Enter price for this item' : `Base ${formatINR(resolvedBaseMinor)}`}
-          onOpenChange={(o) => !o && onClose()}
-          hasDivider
-        />
-        <LayoutContent padding={4} isScrollable>
+      <Layout
+        header={
+          <DialogHeader
+            title={item.name}
+            subtitle={item.is_open_price ? 'Enter price for this item' : `Base ${formatINR(resolvedBaseMinor)}`}
+            onOpenChange={(o) => !o && onClose()}
+          />
+        }
+        content={
+          <LayoutContent>
           <VStack gap={4}>
             {item.is_open_price && (
               <TextInput
@@ -283,7 +332,7 @@ export function ItemCustomizeDialog({
             )}
 
             {comboGroups.map((cg) => {
-              const opts = menu.combo_group_items
+              const opts = menu.menu_item_combo_options
                 .filter((ci) => ci.combo_group_id === cg.id)
                 .sort((a, b) => a.display_order - b.display_order);
               const picked = comboSel[cg.id] ?? [];
@@ -299,9 +348,11 @@ export function ItemCustomizeDialog({
                     </HStack>
                     <HStack gap={1.5} wrap="wrap">
                       {opts.map((ci) => {
-                        const baseItem = menu.items.find((i) => i.id === ci.item_id);
-                        const baseVar = ci.variation_id ? menu.item_variations.find((v) => v.id === ci.variation_id) : undefined;
-                        const label = `${baseItem?.name ?? 'Item'}${baseVar ? ` (${baseVar.name})` : ''}${ci.price_delta_minor > 0 ? ` +${formatINR(ci.price_delta_minor)}` : ''}`;
+                        const baseItem = menu.items.find((i) => i.id === ci.menu_item_id);
+                        const baseVar = ci.menu_item_variation_id ? menu.menu_item_variations.find((v) => v.id === ci.menu_item_variation_id) : undefined;
+                        const choiceOut =
+                          !baseItem || !baseItem.is_available || Boolean(baseVar && !baseVar.is_available);
+                        const label = `${baseItem?.name ?? 'Item'}${baseVar ? ` (${baseVar.name})` : ''}${ci.price_delta_minor > 0 ? ` +${formatINR(ci.price_delta_minor)}` : ''}${choiceOut ? ' (Out)' : ''}`;
                         const active = picked.includes(ci.id);
                         return (
                           <Button
@@ -309,6 +360,7 @@ export function ItemCustomizeDialog({
                             label={label}
                             size="sm"
                             variant={active ? 'primary' : 'secondary'}
+                            isDisabled={choiceOut}
                             onClick={() => toggleComboOption(cg.id, ci.id, cg.max_select || 1)}
                           />
                         );
@@ -321,7 +373,7 @@ export function ItemCustomizeDialog({
 
             {addonGroups.map((g) => {
               const opts = menu.addon_items
-                .filter((a) => a.group_id === g.id && a.is_active)
+                .filter((a) => a.addon_group_id === g.id && a.is_active)
                 .sort((a, b) => a.display_order - b.display_order);
               const pickedCount = groupSelectedCount(g.id);
               const limitLabel =
@@ -359,7 +411,7 @@ export function ItemCustomizeDialog({
                                   size="sm"
                                   variant="secondary"
                                   isDisabled={!opt.is_available || q <= 0}
-                                  onClick={() => setAddonCount(g.id, opt.id, q - 1, g.max_select, true, g.max_qty_per_option)}
+                                  onClick={() => setAddonCount(g.id, opt.id, q - 1, g.max_select, true, g.max_quantity_per_option)}
                                 />
                                 <Text size="sm" weight="semibold" hasTabularNumbers>{q}</Text>
                                 <IconButton
@@ -367,8 +419,8 @@ export function ItemCustomizeDialog({
                                   label={`Add ${opt.name}`}
                                   size="sm"
                                   variant="secondary"
-                                  isDisabled={!opt.is_available || q >= g.max_qty_per_option || (g.max_select > 0 && pickedCount >= g.max_select)}
-                                  onClick={() => setAddonCount(g.id, opt.id, q + 1, g.max_select, true, g.max_qty_per_option)}
+                                  isDisabled={!opt.is_available || q >= g.max_quantity_per_option || (g.max_select > 0 && pickedCount >= g.max_select)}
+                                  onClick={() => setAddonCount(g.id, opt.id, q + 1, g.max_select, true, g.max_quantity_per_option)}
                                 />
                               </HStack>
                             </HStack>
@@ -466,26 +518,34 @@ export function ItemCustomizeDialog({
             </HStack>
           </VStack>
         </LayoutContent>
-        <LayoutFooter padding={4} hasDivider>
-          <HStack justify="end" gap={2} width="100%">
-            <Button label="Cancel" variant="ghost" onClick={onClose} />
-            <Button
-              label={`Add · ${formatINR(lineTotalMinor)}`}
-              variant="primary"
-              isDisabled={!canConfirm}
-              onClick={() =>
-                onConfirm({
-                  variationId,
-                  openPriceMinor: item.is_open_price ? Math.max(0, openPriceParsed ?? 0) : null,
-                  qtyThousandths,
-                  modifiers: chosenModifiers,
-                  note: note.trim(),
-                })
-              }
-            />
+        }
+        footer={
+        <LayoutFooter>
+          <HStack gap={2} justify="between" vAlign="center" width="100%">
+            <Text size="xsm" color="secondary">
+              {disabledReason ?? ''}
+            </Text>
+            <HStack gap={2} hAlign="end">
+              <Button label="Cancel" variant="secondary" onClick={onClose} />
+              <Button
+                label={`Add · ${formatINR(lineTotalMinor)}`}
+                variant="primary"
+                isDisabled={!canConfirm}
+                onClick={() =>
+                  onConfirm({
+                    variationId,
+                    openPriceMinor: item.is_open_price ? Math.max(0, openPriceParsed ?? 0) : null,
+                    qtyThousandths,
+                    modifiers: chosenModifiers,
+                    note: note.trim(),
+                  })
+                }
+              />
+            </HStack>
           </HStack>
         </LayoutFooter>
-      </Layout>
+        }
+      />
     </Dialog>
   );
 }

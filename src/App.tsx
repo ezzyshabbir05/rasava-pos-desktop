@@ -5,12 +5,10 @@ import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Center } from '@astryxdesign/core/Center';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
-import { Icon } from '@astryxdesign/core/Icon';
-import { HStack, Layout, LayoutContent, VStack } from '@astryxdesign/core/Layout';
-import { Heading, Text } from '@astryxdesign/core/Text';
 import { useToast } from '@astryxdesign/core/Toast';
-import { Token } from '@astryxdesign/core/Token';
-import { RefreshCw } from 'lucide-react';
+import { ErrorBoundary } from './components/ErrorBoundary.tsx';
+import { HStack, Layout, LayoutContent, LayoutFooter } from '@astryxdesign/core/Layout';
+import { Heading, Text } from '@astryxdesign/core/Text';
 import { LoginBackground } from './components/LoginBackground.tsx';
 import { LogoLoading } from './components/LogoLoading.tsx';
 import { MenuPage } from './components/MenuPage.tsx';
@@ -39,7 +37,6 @@ import type {
   LocalStatus,
   PairingPollResult,
   PairingSessionInfo,
-  SyncLogRow,
 } from './lib/bridge-types.ts';
 import {
   EMPTY_LOCAL_MENU,
@@ -53,15 +50,15 @@ import type { StaffSession, WorkspaceRouteId } from './lib/permissions.ts';
 import type { BridgeLifecycleState, DesktopSettings } from './vite-env.d.ts';
 
 const ROUTE_TITLES: Record<WorkspaceRouteId, string> = {
-  tables: 'Dining Tables',
-  orders: 'Orders & Billing',
-  kots: 'Running KOTs',
-  customers: 'Customers & Credits',
+  tables: 'Tables',
+  orders: 'Orders',
+  kots: 'Kitchen Tickets',
+  customers: 'Customers',
   reservations: 'Reservations',
   waitlist: 'Waitlist',
-  menu: 'Menu Catalog',
-  reports: 'Reports & Day-End',
-  settings: 'Settings & Device',
+  menu: 'Menu',
+  reports: 'Reports',
+  settings: 'Settings',
 };
 
 const EMPTY_POS_STATE: PosOverviewState = {
@@ -71,6 +68,26 @@ const EMPTY_POS_STATE: PosOverviewState = {
 };
 
 const SECONDARY_SESSION_KEY = 'rasava_secondary_terminal';
+// sessionStorage keeps the opaque token across in-window reloads (Ctrl+R)
+// while forcing a fresh staff login on every app restart.
+const STAFF_SESSION_TOKEN_KEY = 'rasava_staff_session_token';
+
+function saveStaffSessionToken(token: string | null) {
+  try {
+    if (token) sessionStorage.setItem(STAFF_SESSION_TOKEN_KEY, token);
+    else sessionStorage.removeItem(STAFF_SESSION_TOKEN_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readStaffSessionToken(): string | null {
+  try {
+    return sessionStorage.getItem(STAFF_SESSION_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
 
 export default function App() {
   const toast = useToast();
@@ -85,7 +102,6 @@ export default function App() {
   const [customers, setCustomers] = useState<CustomerDto[]>([]);
   const [activeOrder, setActiveOrder] = useState<OrderDetail | null>(null);
   const [failedPrintJobs, setFailedPrintJobs] = useState(0);
-  const [logs, setLogs] = useState<SyncLogRow[]>([]);
   const [staffSession, setStaffSession] = useState<StaffSession | null>(null);
   const [route, setRoute] = useState<WorkspaceRouteId>('tables');
 
@@ -126,9 +142,8 @@ export default function App() {
     if (res.ok && res.data) {
       setStatus(res.data);
       if (res.data.paired) {
-        const [cfgRes, logRes, menuRes, floorRes, posRes, custRes, pjRes] = await Promise.all([
+        const [cfgRes, menuRes, floorRes, posRes, custRes, pjRes] = await Promise.all([
           electron.bridge<LocalConfig>('/local/config'),
-          electron.bridge<{ logs: SyncLogRow[] }>('/local/sync-logs'),
           electron.bridge<LocalMenuPayload>('/local/menu'),
           electron.bridge<LocalFloorplanPayload>('/local/floorplan'),
           electron.bridge<PosOverviewState>('/local/pos/state'),
@@ -136,7 +151,6 @@ export default function App() {
           electron.bridge<{ failed_count: number }>('/local/print-jobs'),
         ]);
         if (cfgRes.ok && cfgRes.data) setConfig(cfgRes.data);
-        if (logRes.ok && logRes.data) setLogs(logRes.data.logs);
         if (menuRes.ok && menuRes.data) setMenu(menuRes.data);
         if (floorRes.ok && floorRes.data) setFloorplan(floorRes.data);
         if (posRes.ok && posRes.data) setPosState(posRes.data);
@@ -160,6 +174,18 @@ export default function App() {
           setSettings(st);
           setBridgeState(bs);
           await loadAll();
+          const savedToken = readStaffSessionToken();
+          if (savedToken) {
+            const restored = await electron.bridge<StaffSession>('/local/staff/restore', {
+              method: 'POST',
+              body: { token: savedToken },
+            });
+            if (restored.ok && restored.data) {
+              setStaffSession(restored.data);
+            } else {
+              saveStaffSessionToken(null);
+            }
+          }
         }
       } finally {
         setBooting(false);
@@ -176,6 +202,7 @@ export default function App() {
     const unsubRt = electron.onRealtimeEvent((ev) => {
       void loadAll();
       if (ev.type === 'STATION_REVOKED') {
+        saveStaffSessionToken(null);
         setStaffSession(null);
         toast({ type: 'error', body: 'This Master Station was revoked or transferred.' });
       }
@@ -387,7 +414,7 @@ export default function App() {
       setCustomers([]);
       setActiveOrder(null);
       setFailedPrintJobs(0);
-      setLogs([]);
+      saveStaffSessionToken(null);
       setStaffSession(null);
       setPairingSession(null);
       setPairError(null);
@@ -396,7 +423,7 @@ export default function App() {
       setJustLinked(false);
       setConfirmUnlink(false);
       setUnlinkNeedsForce(null);
-      toast({ type: 'info', body: 'This PC has been unlinked.' });
+      toast({ type: 'info', body: 'Terminal unlinked.' });
     } finally {
       setUnlinkBusy(false);
     }
@@ -407,7 +434,7 @@ export default function App() {
     const res = await electron.bridge<OrderDetail>('/local/orders', {
       method: 'POST',
       body: {
-        channel_code: channel,
+        order_channel_code: channel,
         table_id: tableId ?? null,
         actor_name: staffSession?.name || status?.device?.device_name || 'Cashier',
       },
@@ -436,6 +463,7 @@ export default function App() {
     if (electron && staffSession) {
       await electron.bridge('/local/staff/logout', { method: 'POST', body: { token: staffSession.token } });
     }
+    saveStaffSessionToken(null);
     setStaffSession(null);
   }
 
@@ -453,8 +481,8 @@ export default function App() {
     return (
       <Center axis="both" height="100%">
         <Card padding={6}>
-          <Heading level={4}>Rasava Orbit Desktop</Heading>
-          <Text color="secondary">Launch this app inside Electron to access the local SQLite bridge.</Text>
+          <Heading level={4}>Rasava POS</Heading>
+          <Text color="secondary">Open this screen from the installed desktop application.</Text>
         </Card>
       </Center>
     );
@@ -508,26 +536,36 @@ export default function App() {
       width={440}
       purpose="form"
     >
-      <VStack gap={4}>
-        <DialogHeader
-          title="Unlink while offline?"
-          subtitle="Rasava Cloud could not be reached to release this computer cleanly."
-          onOpenChange={(open) => {
-            setConfirmUnlink(open);
-            if (!open) setUnlinkNeedsForce(null);
-          }}
-        />
-        <Banner status="warning" title="Manual release required" description={unlinkNeedsForce} />
-        <HStack justify="end" gap={2}>
-          <Button label="Cancel" variant="secondary" onClick={() => setConfirmUnlink(false)} />
-          <Button
-            label="Unlink Anyway"
-            variant="destructive"
-            isLoading={unlinkBusy}
-            clickAction={() => handleUnlink(true)}
+      <Layout
+        header={
+          <DialogHeader
+            title="Unlink while offline?"
+            subtitle="Rasava Cloud could not be reached to release this computer cleanly."
+            onOpenChange={(open) => {
+              setConfirmUnlink(open);
+              if (!open) setUnlinkNeedsForce(null);
+            }}
           />
-        </HStack>
-      </VStack>
+        }
+        content={
+          <LayoutContent>
+            <Banner status="warning" title="Manual release required" description={unlinkNeedsForce} />
+          </LayoutContent>
+        }
+        footer={
+          <LayoutFooter>
+            <HStack gap={2} hAlign="end">
+              <Button label="Cancel" variant="secondary" onClick={() => setConfirmUnlink(false)} />
+              <Button
+                label="Unlink Anyway"
+                variant="destructive"
+                isLoading={unlinkBusy}
+                clickAction={() => handleUnlink(true)}
+              />
+            </HStack>
+          </LayoutFooter>
+        }
+      />
     </Dialog>
   ) : (
     <AlertDialog
@@ -601,8 +639,8 @@ export default function App() {
       <StaffLoginPage
         outletName={outlet.trade_name}
         deviceCode={device.device_code}
-        realtimeConnected={Boolean(status.realtime_connected)}
         onLoggedIn={(sess) => {
+          saveStaffSessionToken(sess.token);
           setStaffSession(sess);
           setRoute('tables');
         }}
@@ -647,7 +685,10 @@ export default function App() {
       onSyncNow={() => void handleSyncNow(false)}
       onRestartBridge={() => void electron.restartBridge()}
       onOpenUnlink={() => setConfirmUnlink(true)}
-      onSessionChanged={setStaffSession}
+      onSessionChanged={(next) => {
+        saveStaffSessionToken(next.token);
+        setStaffSession(next);
+      }}
       onLoggedOut={() => void handleLogoutStaff()}
     >
       {route === 'orders' && activeOrder ? (
@@ -657,13 +698,14 @@ export default function App() {
           floorplan={floorplan}
           allOrders={posState.orders}
           customers={customers}
+          paymentMethods={config?.payment_methods}
           cookingPresets={(config?.cooking_instructions ?? []).map((p) => p.text)}
           actorName={actorName}
           outletName={outlet.trade_name}
           gstin={outlet.gstin}
-          requirePinForCancel={Boolean(config?.outlet_settings?.require_manager_approval_for_cancel)}
-          requirePinForReprint={Boolean(config?.outlet_settings?.require_manager_approval_for_reprint)}
-          requirePinForDiscountBps={config?.outlet_settings?.require_manager_approval_for_discount_bps ?? 0}
+          requirePinForCancel={Boolean(config?.outlet_settings?.require_approval_for_cancel)}
+          requirePinForReprint={Boolean(config?.outlet_settings?.require_approval_for_reprint)}
+          requirePinForDiscountBps={config?.outlet_settings?.max_self_discount_bps ?? 0}
           onOrderUpdated={(next) => {
             setActiveOrder(next);
             void loadAll();
@@ -677,64 +719,18 @@ export default function App() {
       ) : (
         <Layout
           height="fill"
-          header={
-            <WorkspaceHeader
-              title={ROUTE_TITLES[route]}
-              endContent={
-                <HStack gap={2} vAlign="center">
-                  <Token
-                    label={
-                      effectiveSyncState === 'LIVE'
-                        ? 'Live Sync'
-                        : effectiveSyncState === 'ONLINE'
-                          ? 'Cloud Online'
-                          : effectiveSyncState === 'ERROR'
-                            ? 'Sync Error'
-                            : 'Offline Mode'
-                    }
-                    color={
-                      effectiveSyncState === 'LIVE'
-                        ? 'green'
-                        : effectiveSyncState === 'ONLINE'
-                          ? 'blue'
-                          : effectiveSyncState === 'ERROR'
-                            ? 'red'
-                            : 'yellow'
-                    }
-                    size="sm"
-                  />
-                  <Button
-                    label="Sync Now"
-                    size="sm"
-                    variant="secondary"
-                    icon={<Icon icon={RefreshCw} size="sm" />}
-                    isLoading={syncBusy}
-                    clickAction={() => handleSyncNow(false)}
-                  />
-                </HStack>
-              }
-            />
-          }
+          header={<WorkspaceHeader title={ROUTE_TITLES[route]} />}
           content={
             <LayoutContent padding={5}>
+              <ErrorBoundary scope="section" resetKey={route}>
             {route === 'settings' && (
               <SettingsPage
                 status={status}
                 config={config}
-                outbox={posState.outbox}
-                logs={logs}
                 settings={settings}
                 syncBusy={syncBusy}
                 backupBusy={backupBusy}
-                onForceFullSync={() => void handleSyncNow(true)}
-                onFlushOutbox={() => {
-                  void electron.bridge('/local/outbox/flush', { method: 'POST' }).then(async (r) => {
-                    if (r.ok) {
-                      await loadAll();
-                      toast({ type: 'info', body: 'Outbox flush attempted.' });
-                    }
-                  });
-                }}
+                onRefreshData={() => void handleSyncNow(true)}
                 onBackupNow={() => void handleBackupNow()}
                 onExportDiagnostics={() => {
                   void electron.exportDiagnostics().then((r) => {
@@ -752,7 +748,6 @@ export default function App() {
               <TablesPage
                 floorplan={floorplan}
                 orders={posState.orders}
-                onSyncNow={() => void handleSyncNow(false)}
                 onSelectTable={(t) => void handleStartOrder('DINE_IN', t.id)}
               />
             )}
@@ -761,11 +756,12 @@ export default function App() {
               <OrdersBillingPage
                 orders={posState.orders}
                 customers={customers}
+                paymentMethods={config?.payment_methods}
                 actorName={actorName}
                 outletName={outlet.trade_name}
                 gstin={outlet.gstin}
-                requirePinForReprint={Boolean(config?.outlet_settings?.require_manager_approval_for_reprint)}
-                requirePinForCancel={Boolean(config?.outlet_settings?.require_manager_approval_for_cancel)}
+                requirePinForReprint={Boolean(config?.outlet_settings?.require_approval_for_reprint)}
+                requirePinForCancel={Boolean(config?.outlet_settings?.require_approval_for_cancel)}
                 onOpenOrder={(id) => void handleOpenOrder(id)}
                 onNewChannelOrder={(ch) => void handleStartOrder(ch)}
                 onRefresh={() => void loadAll()}
@@ -785,19 +781,16 @@ export default function App() {
             {route === 'menu' && (
               <MenuPage
                 menu={menu}
-                onSyncNow={() => void handleSyncNow(false)}
                 onToggleAvailability={async (itemId, nextAvail, autoTurnOnAt) => {
                   const res = await electron.bridge<{ synced_cloud: boolean }>(
                     `/local/menu/${itemId}/availability`,
                     { method: 'POST', body: { is_available: nextAvail, auto_turn_on_at: autoTurnOnAt ?? null } },
                   );
-                  if (!res.ok) throw new Error(res.error?.message || 'Failed to update stock');
+                  if (!res.ok) throw new Error(res.error?.message || 'Unable to update availability.');
                   await loadAll();
                   toast({
                     type: 'info',
-                    body: res.data?.synced_cloud
-                      ? 'Updated & synced to Rasava Cloud.'
-                      : 'Saved locally (will sync when online).',
+                    body: nextAvail ? 'Marked available.' : 'Marked unavailable.',
                   });
                 }}
               />
@@ -808,6 +801,7 @@ export default function App() {
                 onChanged={() => void loadAll()}
               />
             )}
+              </ErrorBoundary>
           </LayoutContent>
         }
       />

@@ -379,9 +379,13 @@ function installAppMenu() {
     {
       label: 'View',
       submenu: [
-        { role: 'reload' },
-        { role: 'toggleDevTools' },
-        { type: 'separator' },
+        ...(isDev
+          ? [
+              { role: 'reload' },
+              { role: 'toggleDevTools' },
+              { type: 'separator' },
+            ]
+          : []),
         {
           label: 'Toggle Fullscreen (Kiosk)',
           accelerator: 'F11',
@@ -463,14 +467,16 @@ ipcMain.handle('rasava:restart-bridge', async () => {
     await startLocalBridge();
     return { ok: true, state: bridgeState };
   } catch (err) {
-    return { ok: false, state: bridgeState, error: err instanceof Error ? err.message : 'Restart failed' };
+    appendLog(`Bridge restart failed: ${err instanceof Error ? err.message : String(err)}`);
+    return { ok: false, state: bridgeState, error: 'Unable to restart the POS service. Please reopen the app.' };
   }
 });
 ipcMain.handle('rasava:export-diagnostics', async () => {
-  if (!bridgePort || !bridgeToken) return { ok: false, error: 'Local bridge not ready' };
+  if (!bridgePort || !bridgeToken) return { ok: false, error: 'POS service is still starting.' };
   try {
     const res = await fetch(`http://127.0.0.1:${bridgePort}/local/diagnostics`, {
       headers: { 'X-Bridge-Token': bridgeToken },
+      signal: AbortSignal.timeout(10000),
     });
     const diag = await res.json();
     diag.electron = {
@@ -482,7 +488,7 @@ ipcMain.handle('rasava:export-diagnostics', async () => {
       log_tail: readLogTail(80),
     };
     const save = await dialog.showSaveDialog(mainWindow, {
-      title: 'Export Rasava Diagnostics',
+      title: 'Export Diagnostics',
       defaultPath: `rasava-diagnostics-${new Date().toISOString().slice(0, 10)}.json`,
       filters: [{ name: 'JSON', extensions: ['json'] }],
     });
@@ -490,7 +496,8 @@ ipcMain.handle('rasava:export-diagnostics', async () => {
     fs.writeFileSync(save.filePath, JSON.stringify(diag, null, 2), 'utf8');
     return { ok: true, filePath: save.filePath };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Export failed' };
+    appendLog(`Diagnostics export failed: ${err instanceof Error ? err.message : String(err)}`);
+    return { ok: false, error: 'Unable to export diagnostics.' };
   }
 });
 
@@ -513,10 +520,10 @@ ipcMain.handle('rasava:window-close', () => {
 
 ipcMain.handle('rasava:bridge', async (_event, { method = 'GET', route, body }) => {
   if (!bridgePort || !bridgeToken) {
-    return { ok: false, status: 503, error: { code: 'BRIDGE_NOT_READY', message: 'Local bridge is starting...' } };
+    return { ok: false, status: 503, error: { code: 'SERVICE_STARTING', message: 'POS service is starting. Please wait a moment.' } };
   }
   if (typeof route !== 'string' || !route.startsWith('/local/')) {
-    return { ok: false, status: 400, error: { code: 'INVALID_ROUTE', message: 'Disallowed local route' } };
+    return { ok: false, status: 400, error: { code: 'INVALID_REQUEST', message: 'Unsupported request.' } };
   }
 
   try {
@@ -527,21 +534,32 @@ ipcMain.handle('rasava:bridge', async (_event, { method = 'GET', route, body }) 
         'X-Bridge-Token': bridgeToken,
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(15000),
     });
     const data = await res.json().catch(() => null);
     if (!res.ok) {
       return {
         ok: false,
         status: res.status,
-        error: data?.error || { code: 'BRIDGE_ERROR', message: `Bridge error (${res.status})` },
+        error: data?.error || {
+          code: 'REQUEST_FAILED',
+          message: res.status >= 500 ? 'Something went wrong. Please try again.' : 'Request could not be completed.',
+        },
       };
     }
     return { ok: true, status: res.status, data };
   } catch (err) {
+    const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    appendLog(`Bridge IPC error (${method} ${route}): ${err instanceof Error ? err.message : String(err)}`);
     return {
       ok: false,
-      status: 502,
-      error: { code: 'BRIDGE_UNREACHABLE', message: err instanceof Error ? err.message : 'Local bridge unreachable' },
+      status: isTimeout ? 504 : 502,
+      error: {
+        code: isTimeout ? 'REQUEST_TIMEOUT' : 'SERVICE_UNAVAILABLE',
+        message: isTimeout
+          ? 'The request took too long. Please try again.'
+          : 'POS service is temporarily unavailable. Please wait a moment.',
+      },
     };
   }
 });

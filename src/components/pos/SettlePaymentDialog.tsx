@@ -34,6 +34,7 @@ interface SplitTender {
 export function SettlePaymentDialog({
   invoice,
   customers,
+  paymentMethods,
   defaultCustomerId,
   isSettling = false,
   onClose,
@@ -41,6 +42,14 @@ export function SettlePaymentDialog({
 }: {
   invoice: InvoiceRecord | null;
   customers: CustomerDto[];
+  paymentMethods?: Array<{
+    code: string;
+    name: string;
+    is_credit_account: boolean;
+    requires_reference: boolean;
+    requires_customer: boolean;
+    is_active: boolean;
+  }>;
   defaultCustomerId?: string | null;
   isSettling?: boolean;
   onClose: () => void;
@@ -119,18 +128,37 @@ export function SettlePaymentDialog({
       ? Math.max(0, Math.round(cashTenderedRs * 100) - dueMinor)
       : 0;
 
+  const availableMethods = useMemo(() => {
+    const active = (paymentMethods ?? []).filter((m) => m.is_active);
+    if (active.length > 0) {
+      return active.map((m) => ({
+        value: m.code.toUpperCase(),
+        label: m.name,
+        requiresReference: m.requires_reference,
+      }));
+    }
+    return METHODS.map((m) => ({
+      ...m,
+      requiresReference: m.value === 'UPI' || m.value === 'CARD',
+    }));
+  }, [paymentMethods]);
+
   if (!invoice) return null;
+
+  const activeMethodMeta = availableMethods.find((m) => m.value === method);
 
   return (
     <Dialog isOpen={Boolean(invoice)} onOpenChange={(o) => !o && onClose()} width={500} purpose="form">
-      <Layout height="auto">
-        <DialogHeader
-          title={`Settle ${invoice.invoice_number}`}
-          subtitle={`Balance due: ${formatINR(dueMinor)}`}
-          onOpenChange={(o) => !o && onClose()}
-          hasDivider
-        />
-        <LayoutContent padding={4}>
+      <Layout
+        header={
+          <DialogHeader
+            title={`Settle ${invoice.invoice_number}`}
+            subtitle={`Balance due: ${formatINR(dueMinor)}`}
+            onOpenChange={(o) => !o && onClose()}
+          />
+        }
+        content={
+          <LayoutContent>
           <VStack gap={4}>
             <Card variant="muted" padding={3}>
               <HStack justify="between" vAlign="center">
@@ -147,7 +175,7 @@ export function SettlePaymentDialog({
             {mode === 'single' ? (
               <VStack gap={3}>
                 <HStack gap={1.5} wrap="wrap">
-                  {METHODS.map((m) => (
+                  {availableMethods.map((m) => (
                     <Button
                       key={m.value}
                       label={m.label}
@@ -171,8 +199,15 @@ export function SettlePaymentDialog({
                     )}
                   </HStack>
                 )}
-                {(method === 'UPI' || method === 'CARD') && (
-                  <TextInput label="Reference / UTR / Last 4" isOptional value={pspRef} onChange={setPspRef} width="100%" />
+                {method !== 'CASH' && method !== 'CREDIT' && (
+                  <TextInput
+                    label="Reference / UTR / Last 4"
+                    isOptional={!activeMethodMeta?.requiresReference}
+                    isRequired={Boolean(activeMethodMeta?.requiresReference)}
+                    value={pspRef}
+                    onChange={setPspRef}
+                    width="100%"
+                  />
                 )}
               </VStack>
             ) : (
@@ -181,7 +216,7 @@ export function SettlePaymentDialog({
                   <HStack key={s.id} gap={2} vAlign="end">
                     <Selector
                       label="Mode"
-                      options={METHODS}
+                      options={availableMethods}
                       value={s.tenderType}
                       onChange={(v) =>
                         v && setSplits(splits.map((x) => (x.id === s.id ? { ...x, tenderType: v } : x)))
@@ -264,9 +299,11 @@ export function SettlePaymentDialog({
             )}
           </VStack>
         </LayoutContent>
-        <LayoutFooter padding={4} hasDivider>
-          <HStack justify="end" gap={2} width="100%">
-            <Button label="Cancel" variant="ghost" onClick={onClose} />
+        }
+        footer={
+        <LayoutFooter>
+          <HStack gap={2} hAlign="end">
+            <Button label="Cancel" variant="secondary" onClick={onClose} />
             <Button
               label={`Confirm ${formatINR(dueMinor)}`}
               variant="primary"
@@ -305,7 +342,8 @@ export function SettlePaymentDialog({
             />
           </HStack>
         </LayoutFooter>
-      </Layout>
+        }
+      />
     </Dialog>
   );
 }
