@@ -375,10 +375,16 @@ export function PairingGate({
       });
       setLanCheck('reachable');
       setMode('secondary_done');
-    } catch {
+    } catch (err) {
       setLanCheck('unreachable');
+      const reason =
+        err instanceof DOMException && err.name === 'TimeoutError'
+          ? 'connection timed out'
+          : err instanceof Error && err.message
+            ? err.message
+            : 'network error';
       setSecError(
-        `Could not reach ${baseUrl}. Make sure both devices are on the same Wi-Fi and Rasava Orbit is open on the Master Station.`,
+        `Could not reach ${baseUrl} (${reason}). Make sure both devices are on the same Wi-Fi, Rasava Orbit is open on the Master Station, and TCP port 47890 is allowed through the firewall.`,
       );
     } finally {
       setSecBusy(false);

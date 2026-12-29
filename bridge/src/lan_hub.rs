@@ -349,15 +349,25 @@ async fn lan_cors_middleware(req: Request, next: Next) -> Response {
         if let Some(ov) = echo_origin {
             h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, ov);
         }
+        h.insert(header::VARY, HeaderValue::from_static("Origin"));
         h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
         h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static(allow_headers));
+        h.insert(
+            header::HeaderName::from_static("access-control-allow-private-network"),
+            HeaderValue::from_static("true"),
+        );
         return resp;
     }
     let mut resp = next.run(req).await;
     if let Some(ov) = echo_origin {
         let h = resp.headers_mut();
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, ov);
+        h.insert(header::VARY, HeaderValue::from_static("Origin"));
         h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static(allow_headers));
+        h.insert(
+            header::HeaderName::from_static("access-control-allow-private-network"),
+            HeaderValue::from_static("true"),
+        );
     }
     resp
 }
