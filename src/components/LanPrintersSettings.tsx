@@ -16,10 +16,12 @@ import { Switch } from '@astryxdesign/core/Switch';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
-import { Trash2 } from 'lucide-react';
+import { Trash2 } from './icons.tsx';
 import type { MdnsStatus } from '../lib/bridge-types.ts';
 import { formatUnixDateTimeIST } from '../lib/format.ts';
-import { DEFAULT_LAN_PORT } from './SecondaryTerminalView.tsx';
+import type { SecondaryTerminalConfig } from '../vite-env.d.ts';
+
+const DEFAULT_LAN_PORT = 47890;
 
 interface PrinterDto {
   id: string;
@@ -36,25 +38,34 @@ interface PrinterDto {
   is_active: boolean;
 }
 
+interface PendingLanRequestDto {
+  id: string;
+  device_name: string;
+  ip: string;
+  match_code: string;
+  created_at: number;
+  expires_at: number;
+}
+
 interface LanStatusDto {
   lan_active?: boolean;
   lan_ip: string;
   lan_port: number;
-  pairing: { pairing_code: string; expires_at: number } | null;
+  pending_requests?: PendingLanRequestDto[];
   mdns?: MdnsStatus;
-  clients: Array<{ id: string; device_name: string; role: string; status: string; last_seen_at: number }>;
+  clients: Array<{ id: string; device_name: string; status: string; last_seen_at: number }>;
 }
 
-const ROLE_LABELS: Record<string, string> = {
-  SECONDARY_PC: 'Secondary Counter',
-  CAPTAIN: 'Captain Device',
-  KDS: 'Kitchen Display',
-};
-
 export function LanPrintersSettings({
+  isSecondary = false,
+  secondaryMaster = null,
+  onDisconnectMaster,
   onPrintQueueChanged,
   kitchenStations = [],
 }: {
+  isSecondary?: boolean;
+  secondaryMaster?: SecondaryTerminalConfig | null;
+  onDisconnectMaster?: () => void;
   onPrintQueueChanged: () => void;
   kitchenStations?: Array<{ id: string; code: string; name: string }>;
 }) {
@@ -64,8 +75,8 @@ export function LanPrintersSettings({
   const [lan, setLan] = useState<LanStatusDto | null>(null);
   const [printers, setPrinters] = useState<PrinterDto[]>([]);
   const [windowsPrinters, setWindowsPrinters] = useState<string[]>([]);
-  const [copiedKey, setCopiedKey] = useState<'endpoint' | 'code' | null>(null);
-  const [codeBusy, setCodeBusy] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<'endpoint' | null>(null);
+  const [actionBusyId, setActionBusyId] = useState<string | null>(null);
 
   const [name, setName] = useState('');
   const [connType, setConnType] = useState<'TCP_9100' | 'WINDOWS_RAW' | 'VIRTUAL'>('TCP_9100');
@@ -80,6 +91,11 @@ export function LanPrintersSettings({
 
   const load = useCallback(async () => {
     if (!electron) return;
+    if (isSecondary) {
+      const pRes = await electron.bridge<{ printers: PrinterDto[] }>('/local/printers');
+      if (pRes.ok && pRes.data) setPrinters(pRes.data.printers);
+      return;
+    }
     const [lRes, pRes, wRes] = await Promise.all([
       electron.bridge<LanStatusDto>('/local/lan/status'),
       electron.bridge<{ printers: PrinterDto[] }>('/local/printers'),
@@ -88,13 +104,18 @@ export function LanPrintersSettings({
     if (lRes.ok && lRes.data) setLan(lRes.data);
     if (pRes.ok && pRes.data) setPrinters(pRes.data.printers);
     if (wRes.ok && wRes.data) setWindowsPrinters(wRes.data.printers);
-  }, [electron]);
+  }, [electron, isSecondary]);
 
   useEffect(() => {
     void load();
     if (!electron) return;
     return electron.onRealtimeEvent((ev) => {
-      if (ev.type === 'LAN_CLIENT_PAIRED' || ev.type === 'PAIRED' || ev.type === 'UNLINKED') {
+      if (
+        ev.type === 'LAN_CLIENT_PAIRED' ||
+        ev.type === 'LAN_PAIR_REQUESTED' ||
+        ev.type === 'PAIRED' ||
+        ev.type === 'UNLINKED'
+      ) {
         void load();
       }
     });
@@ -102,27 +123,41 @@ export function LanPrintersSettings({
 
   const actualPort = lan?.lan_port ?? DEFAULT_LAN_PORT;
   const endpoint = `http://${lan?.lan_ip || '127.0.0.1'}:${actualPort}`;
+  const pendingRequests = lan?.pending_requests ?? [];
   const activeClients = (lan?.clients ?? []).filter((c) => c.status === 'ACTIVE');
 
-  async function copyValue(value: string, key: 'endpoint' | 'code') {
+  async function copyEndpoint() {
     try {
-      await navigator.clipboard.writeText(value);
-      setCopiedKey(key);
+      await navigator.clipboard.writeText(endpoint);
+      setCopiedKey('endpoint');
       window.setTimeout(() => setCopiedKey(null), 2000);
-      toast({ type: 'info', body: key === 'code' ? 'Pairing code copied.' : 'Endpoint copied.' });
+      toast({ type: 'info', body: 'Endpoint copied.' });
     } catch {
       toast({ type: 'error', body: 'Could not copy automatically.' });
     }
   }
 
-  async function handleGenerateCode() {
+  async function handleApproveRequest(id: string) {
     if (!electron) return;
-    setCodeBusy(true);
+    setActionBusyId(id);
     try {
-      await electron.bridge('/local/lan/code', { method: 'POST' });
+      const res = await electron.bridge(`/local/lan/requests/${id}/approve`, { method: 'POST' });
+      if (!res.ok) toast({ type: 'error', body: res.error?.message || 'Could not approve terminal.' });
+      else toast({ type: 'info', body: 'Terminal approved.' });
       await load();
     } finally {
-      setCodeBusy(false);
+      setActionBusyId(null);
+    }
+  }
+
+  async function handleRejectRequest(id: string) {
+    if (!electron) return;
+    setActionBusyId(id);
+    try {
+      await electron.bridge(`/local/lan/requests/${id}/reject`, { method: 'POST' });
+      await load();
+    } finally {
+      setActionBusyId(null);
     }
   }
 
@@ -167,16 +202,44 @@ export function LanPrintersSettings({
 
   return (
     <Grid columns={{ minWidth: 320, max: 2, repeat: 'fit' }} gap={4} align="start">
-      <Card padding={5}>
-        <VStack gap={4} width="100%">
-          <VStack gap={1}>
-            <Heading level={4}>Connected Devices</Heading>
-            <Text color="secondary">
-              Connect secondary counters, captain devices, and kitchen displays over the same Wi-Fi.
-            </Text>
+      {isSecondary ? (
+        <Card padding={5}>
+          <VStack gap={4} width="100%">
+            <VStack gap={1}>
+              <Heading level={4}>Master Station Connection</Heading>
+              <Text color="secondary">
+                This terminal uses the Master Station for live orders, billing, printing, and cloud sync.
+              </Text>
+            </VStack>
+            <MetadataList columns="single" label={{ position: 'start', width: 140 }}>
+              <MetadataListItem label="Terminal">{secondaryMaster?.deviceName || 'Secondary Terminal'}</MetadataListItem>
+              <MetadataListItem label="Outlet">{secondaryMaster?.outletName || '—'}</MetadataListItem>
+              <MetadataListItem label="Master IP">
+                <Text type="code">{secondaryMaster?.baseUrl || '—'}</Text>
+              </MetadataListItem>
+            </MetadataList>
+            {onDisconnectMaster && (
+              <HStack>
+                <Button
+                  label="Disconnect from Master"
+                  variant="destructive"
+                  size="sm"
+                  onClick={onDisconnectMaster}
+                />
+              </HStack>
+            )}
           </VStack>
+        </Card>
+      ) : (
+        <Card padding={5}>
+          <VStack gap={4} width="100%">
+            <VStack gap={1}>
+              <Heading level={4}>Connected Terminals</Heading>
+              <Text color="secondary">
+                Approve secondary terminals on the same Wi-Fi. Staff permissions apply to every terminal automatically.
+              </Text>
+            </VStack>
 
-          <FormLayout direction="vertical">
             <InputGroup label="Master Station Endpoint">
               <TextInput
                 label="Master Station Endpoint"
@@ -188,97 +251,99 @@ export function LanPrintersSettings({
               <Button
                 label={copiedKey === 'endpoint' ? 'Copied' : 'Copy'}
                 variant="secondary"
-                onClick={() => void copyValue(endpoint, 'endpoint')}
+                onClick={() => void copyEndpoint()}
               />
             </InputGroup>
 
-            {lan?.pairing ? (
-              <InputGroup
-                label="6-Digit Pairing Code"
-                description={`Expires ${formatUnixDateTimeIST(lan.pairing.expires_at)}`}
-              >
-                <TextInput
-                  label="6-Digit Pairing Code"
-                  isLabelHidden
-                  isReadOnly
-                  value={lan.pairing.pairing_code}
-                  width="100%"
-                />
-                <Button
-                  label={copiedKey === 'code' ? 'Copied' : 'Copy'}
-                  variant="secondary"
-                  onClick={() => void copyValue(lan.pairing!.pairing_code, 'code')}
-                />
-              </InputGroup>
-            ) : (
-              <VStack gap={2} width="100%">
-                <Text color="secondary">
-                  No active pairing code. Generate one to connect a new device over Wi-Fi.
-                </Text>
-                <HStack>
-                  <Button
-                    label="Generate Pairing Code"
-                    variant="primary"
-                    isLoading={codeBusy}
-                    onClick={() => void handleGenerateCode()}
-                  />
-                </HStack>
-              </VStack>
+            <MetadataList columns="single" label={{ position: 'start', width: 150 }}>
+              <MetadataListItem label="Status">
+                {lan?.lan_active === false ? 'Stopped' : 'Ready'}
+              </MetadataListItem>
+              <MetadataListItem label="Discovery">
+                {lan?.mdns?.active
+                  ? 'Active'
+                  : lan?.mdns?.available === false
+                    ? 'Manual IP only'
+                    : 'Standby'}
+              </MetadataListItem>
+            </MetadataList>
+
+            {pendingRequests.length > 0 && (
+              <>
+                <Divider />
+                <VStack gap={2} width="100%">
+                  <Heading level={5}>Pending Approvals ({pendingRequests.length})</Heading>
+                  <List hasDividers density="compact" edge="flush">
+                    {pendingRequests.map((req) => (
+                      <ListItem
+                        key={req.id}
+                        label={`${req.device_name} · Code ${req.match_code}`}
+                        description={
+                          <Text type="supporting" color="secondary">
+                            {req.ip}
+                          </Text>
+                        }
+                        endContent={
+                          <HStack gap={1}>
+                            <Button
+                              label="Reject"
+                              size="sm"
+                              variant="ghost"
+                              isDisabled={actionBusyId === req.id}
+                              onClick={() => void handleRejectRequest(req.id)}
+                            />
+                            <Button
+                              label="Approve"
+                              size="sm"
+                              variant="primary"
+                              isLoading={actionBusyId === req.id}
+                              onClick={() => void handleApproveRequest(req.id)}
+                            />
+                          </HStack>
+                        }
+                      />
+                    ))}
+                  </List>
+                </VStack>
+              </>
             )}
-          </FormLayout>
 
-          <MetadataList columns="single" label={{ position: 'start', width: 150 }}>
-            <MetadataListItem label="Status">
-              {lan?.lan_active === false ? 'Stopped' : 'Ready'}
-            </MetadataListItem>
-            <MetadataListItem label="Discovery">
-              {lan?.mdns?.active
-                ? 'Active'
-                : lan?.mdns?.available === false
-                  ? 'Manual IP only'
-                  : 'Standby'}
-            </MetadataListItem>
-          </MetadataList>
-
-          <Text type="supporting" color="secondary">
-            Codes are single-use. Keep all devices on the same Wi-Fi network.
-          </Text>
-
-          {activeClients.length > 0 && (
-            <>
-              <Divider />
-              <VStack gap={2} width="100%">
-                <Heading level={5}>Paired Devices ({activeClients.length})</Heading>
-                <List hasDividers density="compact" edge="flush">
-                  {activeClients.map((c) => (
-                    <ListItem
-                      key={c.id}
-                      label={c.device_name}
-                      description={
-                        <Text type="supporting" color="secondary">
-                          {ROLE_LABELS[c.role] || c.role} · Last seen {formatUnixDateTimeIST(c.last_seen_at)}
-                        </Text>
-                      }
-                      endContent={
-                        <Button
-                          label="Revoke"
-                          size="sm"
-                          variant="ghost"
-                          clickAction={async () => {
-                            if (!electron) return;
-                            await electron.bridge(`/local/lan/clients/${c.id}/revoke`, { method: 'POST' });
-                            await load();
-                          }}
-                        />
-                      }
-                    />
-                  ))}
-                </List>
-              </VStack>
-            </>
-          )}
-        </VStack>
-      </Card>
+            {activeClients.length > 0 && (
+              <>
+                <Divider />
+                <VStack gap={2} width="100%">
+                  <Heading level={5}>Paired Terminals ({activeClients.length})</Heading>
+                  <List hasDividers density="compact" edge="flush">
+                    {activeClients.map((c) => (
+                      <ListItem
+                        key={c.id}
+                        label={c.device_name}
+                        description={
+                          <Text type="supporting" color="secondary">
+                            Last seen {formatUnixDateTimeIST(c.last_seen_at)}
+                          </Text>
+                        }
+                        endContent={
+                          <Button
+                            label="Revoke"
+                            size="sm"
+                            variant="ghost"
+                            clickAction={async () => {
+                              if (!electron) return;
+                              await electron.bridge(`/local/lan/clients/${c.id}/revoke`, { method: 'POST' });
+                              await load();
+                            }}
+                          />
+                        }
+                      />
+                    ))}
+                  </List>
+                </VStack>
+              </>
+            )}
+          </VStack>
+        </Card>
+      )}
 
       <Card padding={5}>
         <VStack gap={4} width="100%">

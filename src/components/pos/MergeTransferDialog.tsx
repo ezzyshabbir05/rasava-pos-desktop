@@ -9,7 +9,7 @@ import { HStack, Layout, LayoutContent, LayoutFooter, VStack } from '@astryxdesi
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
-import { Minus, Plus } from 'lucide-react';
+import { Minus, Plus } from '../icons.tsx';
 import { formatQty, type OrderDetail, type OrderSummary } from '../../lib/pos-types.ts';
 import type { LocalFloorplanPayload } from '../TablesPage.tsx';
 

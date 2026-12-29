@@ -7,7 +7,6 @@ import { Collapsible } from '@astryxdesign/core/Collapsible';
 import { Divider } from '@astryxdesign/core/Divider';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { FormLayout } from '@astryxdesign/core/FormLayout';
-import { Grid } from '@astryxdesign/core/Grid';
 import { Icon } from '@astryxdesign/core/Icon';
 import { RadioIndicator } from '@astryxdesign/core/Indicator';
 import { InputGroup } from '@astryxdesign/core/InputGroup';
@@ -19,54 +18,34 @@ import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList'
 import { ProgressBar } from '@astryxdesign/core/ProgressBar';
 import { SelectableCard } from '@astryxdesign/core/SelectableCard';
 import { SelectableCardGroup } from '@astryxdesign/core/SelectableCardGroup';
-import { Selector, SelectorOption } from '@astryxdesign/core/Selector';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import {
-  CheckCircle2,
   Clock,
   CloudOff,
-} from 'lucide-react';
+} from './icons.tsx';
 import type { DiscoveredMaster, PairingSessionInfo } from '../lib/bridge-types.ts';
-import type { BridgeLifecycleState } from '../vite-env.d.ts';
-import {
-  LAN_PROTOCOL_VERSION,
-  normalizeLanBaseUrl,
-  type SecondarySession,
-} from './SecondaryTerminalView.tsx';
+import type { BridgeLifecycleState, SecondaryTerminalConfig } from '../vite-env.d.ts';
 import { SetupShell, type SetupStepItem } from './SetupShell.tsx';
 
 type TerminalKind = 'master' | 'secondary';
-type SetupMode = 'choose' | 'master' | 'secondary' | 'secondary_done';
+type SetupMode = 'choose' | 'master' | 'secondary' | 'secondary_waiting';
 type LanCheckState = 'idle' | 'checking' | 'reachable' | 'unreachable';
 
-const ROLE_OPTIONS: Array<{
-  value: SecondarySession['role'];
-  label: string;
-  description: string;
-  defaultName: string;
-}> = [
-  {
-    value: 'SECONDARY_PC',
-    label: 'Secondary Counter',
-    description: 'View tables, place orders, and track KOTs',
-    defaultName: 'Counter 2',
-  },
-  {
-    value: 'CAPTAIN',
-    label: 'Captain Device',
-    description: 'Take table orders and fire KOTs from the floor',
-    defaultName: 'Captain 1',
-  },
-  {
-    value: 'KDS',
-    label: 'Kitchen Display',
-    description: 'View incoming KOTs and mark dishes ready',
-    defaultName: 'Kitchen Display',
-  },
-];
+function normalizeLanBaseUrl(raw: string): string {
+  let trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (!/^https?:\/\//i.test(trimmed)) trimmed = `http://${trimmed}`;
+  try {
+    const u = new URL(trimmed);
+    if (!u.port) u.port = '47890';
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return trimmed;
+  }
+}
 
 const MASTER_STEPS: ReadonlyArray<SetupStepItem> = [
   { label: 'Terminal role' },
@@ -118,7 +97,7 @@ export function PairingGate({
   onRetryPoll: () => void;
   onPairingExpired: () => void;
   onRestartBridge: () => void;
-  onSecondaryPaired: (sec: SecondarySession) => void;
+  onSecondaryPaired: (sec: SecondaryTerminalConfig) => void;
 }) {
   const toast = useToast();
   const [selectedKind, setSelectedKind] = useState<TerminalKind>('master');
@@ -131,18 +110,20 @@ export function PairingGate({
   const expiredNotifiedRef = useRef<string>('');
 
   const [masterAddr, setMasterAddr] = useState('');
-  const [pairingCode, setPairingCode] = useState('');
   const [deviceName, setDeviceName] = useState('Counter 2');
-  const [deviceNameEdited, setDeviceNameEdited] = useState(false);
-  const [role, setRole] = useState<SecondarySession['role']>('SECONDARY_PC');
   const [addrError, setAddrError] = useState<string | null>(null);
-  const [codeError, setCodeError] = useState<string | null>(null);
   const [nameError, setNameError] = useState<string | null>(null);
   const [secError, setSecError] = useState<string | null>(null);
   const [secBusy, setSecBusy] = useState(false);
   const [lanCheck, setLanCheck] = useState<LanCheckState>('idle');
   const [testedMasterLabel, setTestedMasterLabel] = useState<string | null>(null);
-  const [connectedSecondary, setConnectedSecondary] = useState<SecondarySession | null>(null);
+  const [pendingPair, setPendingPair] = useState<{
+    baseUrl: string;
+    requestId: string;
+    pollSecret: string;
+    matchCode: string;
+    outletName?: string;
+  } | null>(null);
 
   // mDNS discovery state for Secondary Terminal setup
   const [scanBusy, setScanBusy] = useState(false);
@@ -162,8 +143,8 @@ export function PairingGate({
     }
     setScanBusy(true);
     try {
-      const res = await electron.bridge<{ masters: DiscoveredMaster[] }>('/local/lan/discover');
-      const list = res.ok && res.data?.masters ? res.data.masters : [];
+      const res = await electron.lanDiscover();
+      const list = res.ok && res.masters ? res.masters : [];
       setDiscovered(list);
       setHasScanned(true);
       if (list.length === 1 && !selectedMasterUrl && !masterAddr) {
@@ -240,8 +221,8 @@ export function PairingGate({
     } else {
       setSecError(null);
       setAddrError(null);
-      setCodeError(null);
       setNameError(null);
+      setPendingPair(null);
       setMode('secondary');
     }
   }
@@ -252,14 +233,14 @@ export function PairingGate({
     }
     setSecError(null);
     setAddrError(null);
-    setCodeError(null);
     setNameError(null);
+    setPendingPair(null);
     setLanCheck('idle');
     setMode('choose');
   }
 
   function handleStepClick(index: number) {
-    if (index === 0 && (mode === 'master' || mode === 'secondary')) {
+    if (index === 0 && (mode === 'master' || mode === 'secondary' || mode === 'secondary_waiting')) {
       handleBackToChoose();
     }
   }
@@ -273,17 +254,9 @@ export function PairingGate({
     setSelectedMasterUrl(null);
   }
 
-  function handleRoleChange(next: string | null) {
-    if (!next) return;
-    const roleVal = next as SecondarySession['role'];
-    setRole(roleVal);
-    if (!deviceNameEdited) {
-      const match = ROLE_OPTIONS.find((o) => o.value === roleVal);
-      if (match) setDeviceName(match.defaultName);
-    }
-  }
-
   async function handleTestMasterConnection() {
+    const electron = window.rasavaElectron;
+    if (!electron) return;
     setAddrError(null);
     setSecError(null);
     setTestedMasterLabel(null);
@@ -293,45 +266,70 @@ export function PairingGate({
       return;
     }
     setLanCheck('checking');
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 3500);
     try {
-      const resp = await fetch(`${baseUrl}/lan/health`, { signal: controller.signal });
-      const data = await resp.json().catch(() => null);
-      if (resp.ok && data?.service === 'rasava-lan-hub') {
-        const label = data.outlet_name
-          ? `${data.outlet_name}${data.station_code ? ` (${data.station_code})` : ''}`
+      const res = await electron.lanHealth(baseUrl);
+      if (res.ok && res.data) {
+        const label = res.data.outlet_name
+          ? `${res.data.outlet_name}${res.data.station_code ? ` (${res.data.station_code})` : ''}`
           : baseUrl;
         setTestedMasterLabel(label);
         setLanCheck('reachable');
       } else {
         setLanCheck('unreachable');
       }
-    } catch {
-      setLanCheck('unreachable');
     } finally {
-      window.clearTimeout(timer);
+      // handled above
     }
   }
 
+  useEffect(() => {
+    if (mode !== 'secondary_waiting' || !pendingPair) return;
+    const electron = window.rasavaElectron;
+    if (!electron) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void electron
+        .lanPairPoll({
+          baseUrl: pendingPair.baseUrl,
+          requestId: pendingPair.requestId,
+          pollSecret: pendingPair.pollSecret,
+        })
+        .then((res) => {
+          if (cancelled) return;
+          if (res.status === 'APPROVED' && res.secondaryTerminal) {
+            setPendingPair(null);
+            onSecondaryPaired(res.secondaryTerminal);
+          } else if (res.status === 'REJECTED') {
+            setPendingPair(null);
+            setSecError('Pairing request was rejected on the Master Station.');
+            setMode('secondary');
+          } else if (res.status === 'EXPIRED') {
+            setPendingPair(null);
+            setSecError('Pairing request expired. Please send a new request.');
+            setMode('secondary');
+          }
+        });
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [mode, pendingPair, onSecondaryPaired]);
+
   async function handleConnectSecondary(e?: FormEvent) {
     e?.preventDefault();
+    const electron = window.rasavaElectron;
+    if (!electron) return;
     setSecError(null);
     setAddrError(null);
-    setCodeError(null);
     setNameError(null);
 
     const baseUrl = normalizeLanBaseUrl(masterAddr);
-    const trimmedCode = pairingCode.trim();
     const trimmedName = deviceName.trim();
     let hasError = false;
 
     if (!baseUrl) {
-      setAddrError('Enter the Master Station IP address (for example 192.168.1.10).');
-      hasError = true;
-    }
-    if (trimmedCode.length !== 6) {
-      setCodeError('Enter the 6-digit pairing code shown on the Master Station.');
+      setAddrError('Select a Master Station or enter its IP address (e.g. 192.168.1.10).');
       hasError = true;
     }
     if (!trimmedName) {
@@ -342,61 +340,32 @@ export function PairingGate({
 
     setSecBusy(true);
     try {
-      const resp = await fetch(`${baseUrl}/lan/pair`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Rasava-Protocol': String(LAN_PROTOCOL_VERSION),
-        },
-        body: JSON.stringify({
-          pairing_code: trimmedCode,
-          device_name: trimmedName,
-          role,
-          protocol_version: LAN_PROTOCOL_VERSION,
-        }),
-        signal: AbortSignal.timeout(8000),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || !data?.lan_token) {
-        setSecError(
-          data?.error?.message ||
-            'Pairing code was rejected or expired. Generate a fresh code on the Master Station.',
-        );
+      const res = await electron.lanPairRequest({ baseUrl, deviceName: trimmedName });
+      if (!res.ok || !res.data) {
+        setLanCheck('unreachable');
+        setSecError(res.error || `Could not reach ${baseUrl}. Check Wi-Fi and firewall port 47890.`);
         return;
       }
-      setConnectedSecondary({
-        baseUrl,
-        lanToken: data.lan_token,
-        deviceName: data.device_name || trimmedName,
-        role: (data.role || role) as SecondarySession['role'],
-        outletCode: data.outlet_code || undefined,
-        outletName: data.outlet_name || undefined,
-        stationCode: data.station_code || undefined,
-      });
       setLanCheck('reachable');
-      setMode('secondary_done');
-    } catch (err) {
-      setLanCheck('unreachable');
-      const reason =
-        err instanceof DOMException && err.name === 'TimeoutError'
-          ? 'connection timed out'
-          : err instanceof Error && err.message
-            ? err.message
-            : 'network error';
-      setSecError(
-        `Could not reach ${baseUrl} (${reason}). Make sure both devices are on the same Wi-Fi, Rasava Orbit is open on the Master Station, and TCP port 47890 is allowed through the firewall.`,
-      );
+      setPendingPair({
+        baseUrl: res.baseUrl || baseUrl,
+        requestId: res.data.request_id,
+        pollSecret: res.data.poll_secret,
+        matchCode: res.data.match_code,
+        outletName: res.data.outlet_name,
+      });
+      setMode('secondary_waiting');
     } finally {
       setSecBusy(false);
     }
   }
 
   const steps =
-    selectedKind === 'secondary' || mode === 'secondary' || mode === 'secondary_done'
+    selectedKind === 'secondary' || mode === 'secondary' || mode === 'secondary_waiting'
       ? SECONDARY_STEPS
       : MASTER_STEPS;
 
-  const activeStep = mode === 'choose' ? 0 : mode === 'secondary_done' ? 2 : 1;
+  const activeStep = mode === 'choose' ? 0 : mode === 'secondary_waiting' ? 2 : 1;
 
   // Step 1: Role Selection
   if (mode === 'choose') {
@@ -718,7 +687,7 @@ export function PairingGate({
           <Button
             type="submit"
             form="secondary-connect-form"
-            label="Connect Terminal"
+            label="Request Pairing"
             variant="primary"
             isLoading={secBusy}
           />
@@ -729,7 +698,7 @@ export function PairingGate({
             Connect to Master Station
           </Heading>
           <Text color="secondary">
-            Enter the IP address and 6-digit pairing code shown on your main billing PC.
+            Select your main billing PC on this Wi-Fi and approve this terminal from it.
           </Text>
         </VStack>
 
@@ -845,54 +814,18 @@ export function PairingGate({
             )}
 
             <TextInput
-              label="6-Digit Pairing Code"
-              description="Shown on Master PC → Settings → Local Network."
-              placeholder="123456"
-              inputMode="numeric"
-              value={pairingCode}
+              label="Terminal Name"
+              description="Shown on the Master Station when approving this device."
+              placeholder="Counter 2"
+              value={deviceName}
               onChange={(v) => {
-                setPairingCode(v.replace(/\D+/g, '').slice(0, 6));
-                setCodeError(null);
-                setSecError(null);
+                setDeviceName(v);
+                setNameError(null);
               }}
-              status={codeError ? { type: 'error', message: codeError } : undefined}
+              status={nameError ? { type: 'error', message: nameError } : undefined}
               isRequired
               width="100%"
             />
-
-            <Grid columns={{ minWidth: 220, max: 2, repeat: 'fit' }} gap={3} align="start">
-              <TextInput
-                label="Terminal Name"
-                placeholder="Counter 2"
-                value={deviceName}
-                onChange={(v) => {
-                  setDeviceName(v);
-                  setDeviceNameEdited(true);
-                  setNameError(null);
-                }}
-                status={nameError ? { type: 'error', message: nameError } : undefined}
-                isRequired
-                width="100%"
-              />
-
-              <Selector
-                label="Terminal Role"
-                width="100%"
-                options={ROLE_OPTIONS.map((o) => ({
-                  value: o.value,
-                  label: o.label,
-                  description: o.description,
-                }))}
-                value={role}
-                onChange={handleRoleChange}
-                renderOption={(opt) => (
-                  <SelectorOption
-                    label={opt.label}
-                    description={opt.description}
-                  />
-                )}
-              />
-            </Grid>
           </FormLayout>
         </form>
 
@@ -902,41 +835,37 @@ export function PairingGate({
           defaultIsOpen={false}
           trigger={
             <Text weight="medium" color="secondary">
-              Where do I find the IP address and code?
+              How does pairing work?
             </Text>
           }
         >
           <List listStyle="decimal" density="compact" edge="flush">
-            <ListItem label="Open Rasava Orbit on your main billing PC (Master Station)." />
-            <ListItem label="Go to Settings → Local Network." />
-            <ListItem label="Generate a single-use 6-digit Pairing Code (and copy the IP if not discovered automatically)." />
-            <ListItem label="Ensure all devices are on the same Wi-Fi network (not Guest Wi-Fi / AP isolation)." />
+            <ListItem label="Open Rasava Orbit on your main billing PC (Master Station) and sign in as a Manager." />
+            <ListItem label="Select the Master Station above and click Request Pairing." />
+            <ListItem label="Confirm the 4-digit match code on the Master Station and click Approve." />
+            <ListItem label="Sign in with any staff account — permissions follow your role automatically." />
           </List>
         </Collapsible>
       </SetupShell>
     );
   }
 
-  // Step 3B: Secondary Connected Confirmation
-  const roleLabel =
-    ROLE_OPTIONS.find((r) => r.value === connectedSecondary?.role)?.label ??
-    connectedSecondary?.role ??
-    'Terminal';
-
+  // Step 3B: Waiting for Tap-to-Approve on Master Station
   return (
     <SetupShell
       steps={[
         { label: 'Terminal role' },
-        { label: 'Connect Wi-Fi' },
-        { label: 'Ready', status: 'success' },
+        { label: 'Connect Wi-Fi', status: 'success' },
+        { label: 'Approve' },
       ]}
       activeStep={2}
-      footerEnd={
+      footerStart={
         <Button
-          label="Open Terminal"
-          variant="primary"
+          label="Cancel"
+          variant="ghost"
           onClick={() => {
-            if (connectedSecondary) onSecondaryPaired(connectedSecondary);
+            setPendingPair(null);
+            setMode('secondary');
           }}
         />
       }
@@ -944,29 +873,30 @@ export function PairingGate({
       <Item
         align="center"
         density="compact"
-        startContent={<Icon icon={CheckCircle2} size="lg" color="accent" />}
+        startContent={<Spinner size="md" />}
         label={
           <Heading level={2} weight="bold">
-            Terminal connected
+            Waiting for approval
           </Heading>
         }
-        description="Paired over local Wi-Fi and ready to use."
+        description={
+          pendingPair?.outletName
+            ? `Approve this terminal on ${pendingPair.outletName} (Master Station).`
+            : 'Approve this terminal on the Master Station.'
+        }
       />
 
       <Divider />
 
-      {connectedSecondary && (
-        <MetadataList columns="single" label={{ position: 'start', width: 160 }}>
-          <MetadataListItem label="Terminal name">
-            <Text weight="semibold">{connectedSecondary.deviceName}</Text>
-          </MetadataListItem>
-          <MetadataListItem label="Role">{roleLabel}</MetadataListItem>
-          <MetadataListItem label="Master Station">
-            <Code>{connectedSecondary.baseUrl}</Code>
-          </MetadataListItem>
-          <MetadataListItem label="Connection">Local Wi-Fi</MetadataListItem>
-        </MetadataList>
-      )}
+      <VStack gap={2} hAlign="center" width="100%">
+        <Text color="secondary">Match code</Text>
+        <Heading level={1} weight="bold">
+          {pendingPair?.matchCode || '----'}
+        </Heading>
+        <Text type="supporting" color="secondary">
+          Verify this code matches the prompt on the Master Station before approving.
+        </Text>
+      </VStack>
     </SetupShell>
   );
 }

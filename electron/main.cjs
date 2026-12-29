@@ -20,20 +20,122 @@ let bridgeState = 'starting';
 let localEventAbort = null;
 let localEventReconnectTimer = null;
 
+const DEFAULT_LAN_PORT = 47890;
+
+function normalizeLanBaseUrl(raw) {
+  let trimmed = String(raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (!/^https?:\/\//i.test(trimmed)) trimmed = `http://${trimmed}`;
+  try {
+    const u = new URL(trimmed);
+    if (!u.port) u.port = String(DEFAULT_LAN_PORT);
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return trimmed;
+  }
+}
+
+function getSecondaryTerminal() {
+  return readSettings().secondaryTerminal || null;
+}
+
+function setSecondaryTerminal(sec) {
+  const cur = readSettings();
+  const clean = sec
+    ? {
+        baseUrl: normalizeLanBaseUrl(sec.baseUrl),
+        lanToken: String(sec.lanToken || ''),
+        deviceName: String(sec.deviceName || 'Secondary Terminal'),
+        outletCode: sec.outletCode ? String(sec.outletCode) : undefined,
+        outletName: sec.outletName ? String(sec.outletName) : undefined,
+        stationCode: sec.stationCode ? String(sec.stationCode) : undefined,
+      }
+    : null;
+  const payload = {
+    launchOnStartup: Boolean(cur.launchOnStartup),
+    startInFullScreen: Boolean(cur.startInFullScreen),
+    ...(clean ? { secondaryTerminal: clean } : {}),
+  };
+  fs.mkdirSync(path.dirname(settingsFilePath()), { recursive: true });
+  fs.writeFileSync(settingsFilePath(), JSON.stringify(payload, null, 2), 'utf8');
+  return clean;
+}
+
+function clearSecondaryAndNotify() {
+  setSecondaryTerminal(null);
+  staffToken = null;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('rasava:realtime-event', {
+      type: 'LAN_DEVICE_REVOKED',
+      ts: Math.floor(Date.now() / 1000),
+    });
+  }
+  startLocalEventStream();
+}
+
+async function tryRediscoverMaster(sec) {
+  if (!sec || !bridgePort || !bridgeToken) return null;
+  try {
+    const res = await fetch(`http://127.0.0.1:${bridgePort}/local/lan/discover`, {
+      headers: { 'X-Bridge-Token': bridgeToken },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    const masters = Array.isArray(data?.masters) ? data.masters : [];
+    const match = masters.find(
+      (m) =>
+        (sec.stationCode && m.station_code === sec.stationCode) ||
+        (sec.outletCode && m.outlet_code === sec.outletCode),
+    );
+    if (!match?.base_url) return null;
+    const candidate = normalizeLanBaseUrl(match.base_url);
+    const hRes = await fetch(`${candidate}/lan/health`, { signal: AbortSignal.timeout(3000) });
+    const hData = await hRes.json().catch(() => null);
+    if (hRes.ok && hData?.service === 'rasava-lan-hub') {
+      if (sec.stationCode && hData.station_code && hData.station_code !== sec.stationCode) {
+        return null;
+      }
+      setSecondaryTerminal({ ...sec, baseUrl: candidate });
+      return candidate;
+    }
+  } catch {
+    // ignore rediscovery error
+  }
+  return null;
+}
+
 function startLocalEventStream() {
   stopLocalEventStream();
-  if (!bridgePort || !bridgeToken || isQuitting) return;
+  if (isQuitting) return;
+  const sec = getSecondaryTerminal();
+  if (!sec && (!bridgePort || !bridgeToken)) return;
+
   const controller = new AbortController();
   localEventAbort = controller;
-  const url = `http://127.0.0.1:${bridgePort}/local/events`;
+  const url = sec
+    ? `${sec.baseUrl}/local/events`
+    : `http://127.0.0.1:${bridgePort}/local/events`;
+  const headers = sec
+    ? { 'X-Lan-Token': sec.lanToken, Accept: 'text/event-stream' }
+    : { 'X-Bridge-Token': bridgeToken, Accept: 'text/event-stream' };
 
   (async () => {
+    let sawRevoked = false;
     try {
       const res = await fetch(url, {
-        headers: { 'X-Bridge-Token': bridgeToken, Accept: 'text/event-stream' },
+        headers,
         signal: controller.signal,
       });
-      if (!res.ok || !res.body) return;
+      if (sec && res.status === 401) {
+        sawRevoked = true;
+        clearSecondaryAndNotify();
+        return;
+      }
+      if (!res.ok || !res.body) {
+        if (sec) await tryRediscoverMaster(sec);
+        return;
+      }
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = '';
@@ -60,11 +162,13 @@ function startLocalEventStream() {
         }
       }
     } catch {
-      // aborted or bridge restarting
+      if (sec && !controller.signal.aborted) {
+        await tryRediscoverMaster(sec);
+      }
     } finally {
-      if (localEventAbort === controller) {
+      if (localEventAbort === controller && !sawRevoked) {
         localEventAbort = null;
-        if (!isQuitting && bridgeState === 'ready') {
+        if (!isQuitting && (sec || bridgeState === 'ready')) {
           if (localEventReconnectTimer) clearTimeout(localEventReconnectTimer);
           localEventReconnectTimer = setTimeout(startLocalEventStream, 2000);
         }
@@ -127,14 +231,27 @@ function settingsFilePath() {
 }
 
 function readSettings() {
-  const defaults = { launchOnStartup: false, startInFullScreen: false };
+  const defaults = { launchOnStartup: false, startInFullScreen: false, secondaryTerminal: null };
   try {
     const file = settingsFilePath();
     if (!fs.existsSync(file)) return defaults;
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const sec = parsed?.secondaryTerminal;
+    const validSec =
+      sec && typeof sec === 'object' && typeof sec.baseUrl === 'string' && typeof sec.lanToken === 'string' && sec.lanToken.length > 0
+        ? {
+            baseUrl: normalizeLanBaseUrl(sec.baseUrl),
+            lanToken: sec.lanToken,
+            deviceName: typeof sec.deviceName === 'string' && sec.deviceName ? sec.deviceName : 'Secondary Terminal',
+            outletCode: typeof sec.outletCode === 'string' ? sec.outletCode : undefined,
+            outletName: typeof sec.outletName === 'string' ? sec.outletName : undefined,
+            stationCode: typeof sec.stationCode === 'string' ? sec.stationCode : undefined,
+          }
+        : null;
     return {
       launchOnStartup: Boolean(parsed.launchOnStartup),
       startInFullScreen: Boolean(parsed.startInFullScreen),
+      secondaryTerminal: validSec,
     };
   } catch {
     return defaults;
@@ -142,9 +259,11 @@ function readSettings() {
 }
 
 function writeSettings(next) {
+  const cur = readSettings();
   const clean = {
     launchOnStartup: Boolean(next.launchOnStartup),
     startInFullScreen: Boolean(next.startInFullScreen),
+    ...(cur.secondaryTerminal ? { secondaryTerminal: cur.secondaryTerminal } : {}),
   };
   fs.mkdirSync(path.dirname(settingsFilePath()), { recursive: true });
   fs.writeFileSync(settingsFilePath(), JSON.stringify(clean, null, 2), 'utf8');
@@ -153,7 +272,7 @@ function writeSettings(next) {
   } catch {
     // ignore on unsupported platforms
   }
-  return clean;
+  return { ...clean, secondaryTerminal: cur.secondaryTerminal };
 }
 
 function setBridgeState(next) {
@@ -460,6 +579,91 @@ ipcMain.handle('rasava:meta', () => ({
 
 ipcMain.handle('rasava:get-settings', () => readSettings());
 ipcMain.handle('rasava:save-settings', (_event, next) => writeSettings(next || {}));
+ipcMain.handle('rasava:get-secondary', () => getSecondaryTerminal());
+ipcMain.handle('rasava:lan-discover', async () => {
+  if (!bridgePort || !bridgeToken) return { ok: false, masters: [] };
+  try {
+    const res = await fetch(`http://127.0.0.1:${bridgePort}/local/lan/discover`, {
+      headers: { 'X-Bridge-Token': bridgeToken },
+      signal: AbortSignal.timeout(5000),
+    });
+    const data = await res.json().catch(() => null);
+    return { ok: res.ok, masters: Array.isArray(data?.masters) ? data.masters : [] };
+  } catch {
+    return { ok: false, masters: [] };
+  }
+});
+ipcMain.handle('rasava:lan-health', async (_event, rawUrl) => {
+  const baseUrl = normalizeLanBaseUrl(rawUrl);
+  if (!baseUrl) return { ok: false, error: 'Invalid address.' };
+  try {
+    const res = await fetch(`${baseUrl}/lan/health`, { signal: AbortSignal.timeout(3500) });
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.service === 'rasava-lan-hub') {
+      return { ok: true, baseUrl, data };
+    }
+    return { ok: false, error: 'Not a Rasava Master Station.' };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Network error';
+    return { ok: false, error: msg };
+  }
+});
+ipcMain.handle('rasava:lan-pair-request', async (_event, { baseUrl: rawUrl, deviceName }) => {
+  const baseUrl = normalizeLanBaseUrl(rawUrl);
+  if (!baseUrl) return { ok: false, error: 'Invalid Master Station address.' };
+  try {
+    const res = await fetch(`${baseUrl}/lan/pair/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_name: String(deviceName || os.hostname() || 'Secondary Terminal') }),
+      signal: AbortSignal.timeout(6000),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      return { ok: false, error: data?.error?.message || `HTTP ${res.status}` };
+    }
+    return { ok: true, baseUrl, data };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Network error';
+    return { ok: false, error: `Could not reach ${baseUrl} (${msg}). Check Wi-Fi and firewall port 47890.` };
+  }
+});
+ipcMain.handle('rasava:lan-pair-poll', async (_event, { baseUrl: rawUrl, requestId, pollSecret }) => {
+  const baseUrl = normalizeLanBaseUrl(rawUrl);
+  if (!baseUrl) return { ok: false, status: 'EXPIRED' };
+  try {
+    const res = await fetch(`${baseUrl}/lan/pair/poll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ request_id: String(requestId || ''), poll_secret: String(pollSecret || '') }),
+      signal: AbortSignal.timeout(6000),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data) return { ok: false, status: 'PENDING' };
+    if (data.status === 'APPROVED' && data.lan_token) {
+      const saved = setSecondaryTerminal({
+        baseUrl,
+        lanToken: data.lan_token,
+        deviceName: data.device_name,
+        outletCode: data.outlet_code,
+        outletName: data.outlet_name,
+        stationCode: data.station_code,
+      });
+      staffToken = null;
+      startLocalEventStream();
+      return { ok: true, status: 'APPROVED', secondaryTerminal: saved };
+    }
+    return { ok: true, status: data.status || 'PENDING', match_code: data.match_code };
+  } catch {
+    return { ok: false, status: 'PENDING' };
+  }
+});
+ipcMain.handle('rasava:lan-disconnect', async () => {
+  setSecondaryTerminal(null);
+  staffToken = null;
+  startLocalEventStream();
+  return { ok: true };
+});
 ipcMain.handle('rasava:bridge-state', () => bridgeState);
 ipcMain.handle('rasava:restart-bridge', async () => {
   bridgeRestartAttempts = 0;
@@ -520,29 +724,35 @@ ipcMain.handle('rasava:window-close', () => {
 });
 
 ipcMain.handle('rasava:bridge', async (_event, { method = 'GET', route, body, staffToken: explicitStaffToken }) => {
-  if (!bridgePort || !bridgeToken) {
-    return { ok: false, status: 503, error: { code: 'SERVICE_STARTING', message: 'POS service is starting. Please wait a moment.' } };
-  }
   if (typeof route !== 'string' || !route.startsWith('/local/')) {
     return { ok: false, status: 400, error: { code: 'INVALID_REQUEST', message: 'Unsupported request.' } };
+  }
+  const sec = route === '/local/lan/discover' ? null : getSecondaryTerminal();
+  if (!sec && (!bridgePort || !bridgeToken)) {
+    return { ok: false, status: 503, error: { code: 'SERVICE_STARTING', message: 'POS service is starting. Please wait a moment.' } };
   }
 
   try {
     const reqHeaders = {
       'Content-Type': 'application/json',
-      'X-Bridge-Token': bridgeToken,
+      ...(sec ? { 'X-Lan-Token': sec.lanToken } : { 'X-Bridge-Token': bridgeToken }),
     };
     const activeStaffToken = explicitStaffToken || staffToken;
     if (activeStaffToken) {
       reqHeaders['X-Staff-Token'] = activeStaffToken;
     }
-    const res = await fetch(`http://127.0.0.1:${bridgePort}${route}`, {
+    const baseUrl = sec ? sec.baseUrl : `http://127.0.0.1:${bridgePort}`;
+    const res = await fetch(`${baseUrl}${route}`, {
       method,
       headers: reqHeaders,
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(15000),
     });
     const data = await res.json().catch(() => null);
+    if (sec && res.status === 401 && data?.error?.code === 'LAN_DEVICE_REVOKED') {
+      clearSecondaryAndNotify();
+      return { ok: false, status: 401, error: data.error };
+    }
     if (
       route === '/local/staff/login' ||
       route === '/local/staff/switch' ||
@@ -570,6 +780,7 @@ ipcMain.handle('rasava:bridge', async (_event, { method = 'GET', route, body, st
     }
     return { ok: true, status: res.status, data };
   } catch (err) {
+    if (sec) await tryRediscoverMaster(sec);
     const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
     appendLog(`Bridge IPC error (${method} ${route}): ${err instanceof Error ? err.message : String(err)}`);
     return {
@@ -579,7 +790,9 @@ ipcMain.handle('rasava:bridge', async (_event, { method = 'GET', route, body, st
         code: isTimeout ? 'REQUEST_TIMEOUT' : 'SERVICE_UNAVAILABLE',
         message: isTimeout
           ? 'The request took too long. Please try again.'
-          : 'POS service is temporarily unavailable. Please wait a moment.',
+          : sec
+            ? 'Could not reach the Master Station. Check that both devices are on the same Wi-Fi.'
+            : 'POS service is temporarily unavailable. Please wait a moment.',
       },
     };
   }

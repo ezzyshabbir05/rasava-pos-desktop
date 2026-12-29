@@ -13,7 +13,7 @@ import { paginateData, pixel, proportional, Table, type TableColumn } from '@ast
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
-import { Plus, Search, Users, Wallet } from 'lucide-react';
+import { Plus, Search, Users, Wallet } from '../icons.tsx';
 import { formatUnixDateTimeIST } from '../../lib/format.ts';
 import { formatINR, type CustomerDto, type CustomerLedgerEntry } from '../../lib/pos-types.ts';
 import { FormDialog } from '../ui/FormDialog.tsx';

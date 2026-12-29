@@ -22,7 +22,7 @@ import {
   Search,
   ShoppingBag,
   Truck,
-} from 'lucide-react';
+} from '../icons.tsx';
 import { formatUnixDateTimeIST } from '../../lib/format.ts';
 import {
   formatINR,

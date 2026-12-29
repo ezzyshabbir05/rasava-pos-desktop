@@ -8,7 +8,7 @@ import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
-import { Trash2 } from 'lucide-react';
+import { Trash2 } from './icons.tsx';
 import { FormDialog } from './ui/FormDialog.tsx';
 
 interface LocalMat {

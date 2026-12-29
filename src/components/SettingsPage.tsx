@@ -6,32 +6,38 @@ import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
 import { Switch } from '@astryxdesign/core/Switch';
 import { Heading, Text } from '@astryxdesign/core/Text';
-import { Download } from 'lucide-react';
+import { Download } from './icons.tsx';
 import type { LocalConfig, LocalStatus } from '../lib/bridge-types.ts';
 import { formatUnixDateTimeIST, formatUnixIST } from '../lib/format.ts';
-import type { DesktopSettings } from '../vite-env.d.ts';
+import type { DesktopSettings, SecondaryTerminalConfig } from '../vite-env.d.ts';
 import { LanPrintersSettings } from './LanPrintersSettings.tsx';
 
 export function SettingsPage({
   status,
   config,
   settings,
+  isSecondary = false,
+  secondaryMaster = null,
   syncBusy,
   backupBusy,
   onRefreshData,
   onBackupNow,
   onExportDiagnostics,
+  onDisconnectMaster,
   onSaveSettings,
   onChanged,
 }: {
   status: LocalStatus;
   config: LocalConfig | null;
   settings: DesktopSettings;
+  isSecondary?: boolean;
+  secondaryMaster?: SecondaryTerminalConfig | null;
   syncBusy: boolean;
   backupBusy: boolean;
   onRefreshData: () => void;
   onBackupNow: () => void;
   onExportDiagnostics: () => void;
+  onDisconnectMaster?: () => void;
   onSaveSettings: (next: DesktopSettings) => void;
   onChanged: () => void;
 }) {
@@ -102,32 +108,34 @@ export function SettingsPage({
           </VStack>
         </Card>
 
-        <Card padding={5}>
-          <VStack gap={3}>
-            <Heading level={4}>Backup & Support</Heading>
-            <MetadataList columns="single">
-              <MetadataListItem label="Last backup">
-                {status.db.last_backup ? formatUnixDateTimeIST(status.db.last_backup.created_at) : 'Scheduled'}
-              </MetadataListItem>
-            </MetadataList>
-            <HStack gap={2} wrap="wrap">
-              <Button
-                label="Back Up Now"
-                size="sm"
-                variant="secondary"
-                isLoading={backupBusy}
-                clickAction={onBackupNow}
-              />
-              <Button
-                label="Export Diagnostics"
-                size="sm"
-                variant="secondary"
-                icon={<Icon icon={Download} size="sm" />}
-                clickAction={onExportDiagnostics}
-              />
-            </HStack>
-          </VStack>
-        </Card>
+        {!isSecondary && (
+          <Card padding={5}>
+            <VStack gap={3}>
+              <Heading level={4}>Backup & Support</Heading>
+              <MetadataList columns="single">
+                <MetadataListItem label="Last backup">
+                  {status.db.last_backup ? formatUnixDateTimeIST(status.db.last_backup.created_at) : 'Scheduled'}
+                </MetadataListItem>
+              </MetadataList>
+              <HStack gap={2} wrap="wrap">
+                <Button
+                  label="Back Up Now"
+                  size="sm"
+                  variant="secondary"
+                  isLoading={backupBusy}
+                  clickAction={onBackupNow}
+                />
+                <Button
+                  label="Export Diagnostics"
+                  size="sm"
+                  variant="secondary"
+                  icon={<Icon icon={Download} size="sm" />}
+                  clickAction={onExportDiagnostics}
+                />
+              </HStack>
+            </VStack>
+          </Card>
+        )}
 
         <Card padding={5}>
           <VStack gap={3}>
@@ -149,6 +157,9 @@ export function SettingsPage({
       </Grid>
 
       <LanPrintersSettings
+        isSecondary={isSecondary}
+        secondaryMaster={secondaryMaster}
+        onDisconnectMaster={onDisconnectMaster}
         onPrintQueueChanged={onChanged}
         kitchenStations={config?.kitchen_stations ?? []}
       />

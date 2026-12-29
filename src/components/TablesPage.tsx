@@ -9,7 +9,7 @@ import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/Segme
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Token } from '@astryxdesign/core/Token';
-import { Search, UtensilsCrossed } from 'lucide-react';
+import { Search, UtensilsCrossed } from './icons.tsx';
 import type { OrderSummary, TableSession } from '../lib/pos-types.ts';
 import type { NormalizedTableStatus } from '../lib/presenters.ts';
 import { TableCard, type LocalDiningTable } from './TableCard.tsx';

@@ -15,7 +15,7 @@ import { Heading, Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Token } from '@astryxdesign/core/Token';
 import { useToast } from '@astryxdesign/core/Toast';
-import { Calculator, FileCheck2, Printer } from 'lucide-react';
+import { Calculator, FileCheck2, Printer } from './icons.tsx';
 import { formatUnixDateTimeIST } from '../lib/format.ts';
 import { formatINR } from '../lib/pos-types.ts';
 import { TablePagination } from './ui/TablePagination.tsx';

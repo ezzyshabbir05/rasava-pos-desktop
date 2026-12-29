@@ -20,6 +20,12 @@ contextBridge.exposeInMainWorld('rasavaElectron', {
   },
   getSettings: () => ipcRenderer.invoke('rasava:get-settings'),
   saveSettings: (next) => ipcRenderer.invoke('rasava:save-settings', next),
+  getSecondaryTerminal: () => ipcRenderer.invoke('rasava:get-secondary'),
+  lanDiscover: () => ipcRenderer.invoke('rasava:lan-discover'),
+  lanHealth: (baseUrl) => ipcRenderer.invoke('rasava:lan-health', baseUrl),
+  lanPairRequest: (payload) => ipcRenderer.invoke('rasava:lan-pair-request', payload),
+  lanPairPoll: (payload) => ipcRenderer.invoke('rasava:lan-pair-poll', payload),
+  lanDisconnect: () => ipcRenderer.invoke('rasava:lan-disconnect'),
   getBridgeState: () => ipcRenderer.invoke('rasava:bridge-state'),
   restartBridge: () => ipcRenderer.invoke('rasava:restart-bridge'),
   onBridgeStateChanged: (cb) => {

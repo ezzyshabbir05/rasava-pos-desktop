@@ -11,7 +11,7 @@ import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList'
 import { ProgressBar } from '@astryxdesign/core/ProgressBar';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { useToast } from '@astryxdesign/core/Toast';
-import { CheckCircle2, Circle } from 'lucide-react';
+import { CheckCircle2, Circle } from './icons.tsx';
 import { SetupShell } from './SetupShell.tsx';
 
 const DASHBOARD_URL = 'https://app.rasava.in';

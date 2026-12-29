@@ -7,7 +7,7 @@ import { Icon } from '@astryxdesign/core/Icon';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { HStack, Layout, LayoutContent, StackItem, VStack } from '@astryxdesign/core/Layout';
 import { Text } from '@astryxdesign/core/Text';
-import { Plus, SlidersHorizontal, Star } from 'lucide-react';
+import { Plus, SlidersHorizontal, Star } from '../icons.tsx';
 import {
   computeAutoRestorePreset,
   formatINR,

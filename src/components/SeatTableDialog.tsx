@@ -4,7 +4,7 @@ import { Icon } from '@astryxdesign/core/Icon';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { LogOut, UserPlus, UtensilsCrossed } from 'lucide-react';
+import { LogOut, UserPlus, UtensilsCrossed } from './icons.tsx';
 import type { CustomerDto, TableSession } from '../lib/pos-types.ts';
 import type { LocalDiningTable } from './TableCard.tsx';
 import { FormDialog } from './ui/FormDialog.tsx';

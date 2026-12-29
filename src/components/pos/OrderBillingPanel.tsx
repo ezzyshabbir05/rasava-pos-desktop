@@ -46,7 +46,7 @@ import {
   StickyNote,
   UserPlus,
   X,
-} from 'lucide-react';
+} from '../icons.tsx';
 import { DietaryIcon } from '../DietaryIcon.tsx';
 import {
   estimateUnbilledPackingMinor,

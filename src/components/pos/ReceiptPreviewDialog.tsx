@@ -7,7 +7,7 @@ import { Divider } from '@astryxdesign/core/Divider';
 import { HStack, Layout, LayoutContent, LayoutFooter, VStack } from '@astryxdesign/core/Layout';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { useToast } from '@astryxdesign/core/Toast';
-import { Printer } from 'lucide-react';
+import { Printer } from '../icons.tsx';
 import { Icon } from '@astryxdesign/core/Icon';
 import { formatUnixDateTimeIST } from '../../lib/format.ts';
 import { formatINR, formatQty, type InvoiceRecord } from '../../lib/pos-types.ts';

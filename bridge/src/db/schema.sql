@@ -629,17 +629,10 @@ CREATE INDEX IF NOT EXISTS idx_day_end_reports_date ON day_end_reports(business_
 CREATE TABLE IF NOT EXISTS lan_clients (
   id           TEXT PRIMARY KEY,
   device_name  TEXT NOT NULL,
-  role         TEXT NOT NULL CHECK (role IN ('SECONDARY_PC', 'CAPTAIN', 'KDS')),
   token_hash   TEXT NOT NULL UNIQUE,
   status       TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REVOKED')),
   paired_at    INTEGER NOT NULL,
   last_seen_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS lan_pairing_codes (
-  id           INTEGER PRIMARY KEY CHECK (id = 1),
-  pairing_code TEXT NOT NULL,
-  expires_at   INTEGER NOT NULL
 );
 
 -- =====================================================================

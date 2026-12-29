@@ -5,7 +5,7 @@ import { HStack } from '@astryxdesign/core/Layout';
 import { NavIcon } from '@astryxdesign/core/NavIcon';
 import { Section } from '@astryxdesign/core/Section';
 import { Text } from '@astryxdesign/core/Text';
-import { Copy, Minus, Square, X } from 'lucide-react';
+import { Copy, Minus, Square, X } from './icons.tsx';
 import { RasavaLogo } from '../icons.tsx';
 import { ThemeToggleButton } from '../lib/theme.tsx';
 

@@ -6,7 +6,7 @@ import { Icon } from '@astryxdesign/core/Icon';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { MoreMenu } from '@astryxdesign/core/MoreMenu';
 import { Heading, Text } from '@astryxdesign/core/Text';
-import { CreditCard, LogOut, PauseCircle, Receipt, UserPen, UserPlus, UtensilsCrossed } from 'lucide-react';
+import { CreditCard, LogOut, PauseCircle, Receipt, UserPen, UserPlus, UtensilsCrossed } from './icons.tsx';
 import { formatINR } from '../lib/pos-types.ts';
 import {
   formatDurationMinutes,

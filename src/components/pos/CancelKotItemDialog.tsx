@@ -7,7 +7,7 @@ import { IconButton } from '@astryxdesign/core/IconButton';
 import { HStack, Layout, LayoutContent, LayoutFooter, VStack } from '@astryxdesign/core/Layout';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { Minus, Plus } from 'lucide-react';
+import { Minus, Plus } from '../icons.tsx';
 
 export interface CancelItemTarget {
   orderId: string;

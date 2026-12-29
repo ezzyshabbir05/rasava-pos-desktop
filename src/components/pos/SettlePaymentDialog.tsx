@@ -14,7 +14,7 @@ import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Token } from '@astryxdesign/core/Token';
-import { CreditCard, Plus, Trash2 } from 'lucide-react';
+import { CreditCard, Plus, Trash2 } from '../icons.tsx';
 import { formatINR, type CustomerDto, type InvoiceRecord } from '../../lib/pos-types.ts';
 
 const METHODS = [

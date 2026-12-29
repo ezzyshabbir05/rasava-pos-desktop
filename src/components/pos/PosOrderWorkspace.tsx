@@ -40,7 +40,7 @@ import {
   ShoppingBag,
   SlidersHorizontal,
   Star,
-} from 'lucide-react';
+} from '../icons.tsx';
 import { DietaryIcon } from '../DietaryIcon.tsx';
 import {
   formatINR,

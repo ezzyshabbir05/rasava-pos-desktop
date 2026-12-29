@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Icon } from '@astryxdesign/core/Icon';
 import { IconButton } from '@astryxdesign/core/IconButton';
-import { Moon, Sun } from 'lucide-react';
+import { Moon, Sun } from '../components/icons.tsx';
 
 export type ColorMode = 'light' | 'dark';
 

@@ -6,7 +6,6 @@ pub const MIN_LAN_PROTOCOL_VERSION: u32 = 1;
 pub const PROTOCOL_HEADER: &str = "x-rasava-protocol";
 pub const APP_VERSION_HEADER: &str = "x-rasava-app-version";
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
-pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 
 pub const TERMINAL_CAPABILITIES: &[&str] = &[
     "delta_sync_v1",

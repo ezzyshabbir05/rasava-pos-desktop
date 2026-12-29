@@ -212,6 +212,20 @@ impl LocalDb {
         }
         let conn = Connection::open(db_path)?;
         migrate_legacy_menu_schema(&conn)?;
+        if (sqlite_table_exists(&conn, "staff_roles")?
+            && !sqlite_has_column(&conn, "staff_roles", "is_owner_role")?)
+            || (sqlite_table_exists(&conn, "staff_members")?
+                && !sqlite_has_column(&conn, "staff_members", "role_id")?)
+        {
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS staff_approvals;
+                 DROP TABLE IF EXISTS staff_sessions;
+                 DROP TABLE IF EXISTS staff_members;
+                 DROP TABLE IF EXISTS staff_role_permissions;
+                 DROP TABLE IF EXISTS staff_roles;",
+            )?;
+            let _ = conn.execute("UPDATE sync_cursors SET staff_version = 0 WHERE id = 1", []);
+        }
         conn.execute_batch(include_str!("schema.sql"))?;
         Ok(Self {
             path: db_path.to_string_lossy().to_string(),
@@ -415,7 +429,6 @@ impl LocalDb {
             "cash_shifts",
             "day_end_reports",
             "lan_clients",
-            "lan_pairing_codes",
         ] {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
         }

@@ -85,6 +85,13 @@ pub(crate) async fn local_staff_login(
             format!("Too many failed attempts. Try again in {wait}s."),
         ));
     }
+    if state.db.active_staff_count() == 0 {
+        return Err(json_err(
+            StatusCode::UNAUTHORIZED,
+            "NO_STAFF_SYNCED",
+            "No staff accounts are synced on this station yet. Re-sync or check your outlet staff list.",
+        ));
+    }
     match state.db.login_staff_password(username, &req.password, now) {
         Some(data) => {
             record_attempt(username, true, now);

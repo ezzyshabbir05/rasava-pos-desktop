@@ -9,7 +9,7 @@ import { Icon } from '@astryxdesign/core/Icon';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Heading, Text } from '@astryxdesign/core/Text';
-import { Flame } from 'lucide-react';
+import { Flame } from '../icons.tsx';
 import { formatQty, type KotRecord } from '../../lib/pos-types.ts';
 import { formatElapsedFromUnix, getChannelLabel, getKotStatusDisplay } from '../../lib/presenters.ts';
 

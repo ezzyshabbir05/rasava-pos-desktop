@@ -39,7 +39,7 @@ use crate::lease::{
     hardware_fingerprint_hash, is_pinned_server_key_valid, verify_license_lease,
     LeaseEvalInput, DEFAULT_API_BASE_URL,
 };
-use crate::lan_hub::{LanIdempotencyCache, LanPairRateLimiter};
+use crate::lan_hub::PendingLanRequests;
 use crate::mdns::MdnsManager;
 use crate::staff::{local_staff_login, local_staff_logout, local_staff_restore, local_staff_switch, local_staff_verify_approval};
 use crate::sync::{
@@ -69,8 +69,7 @@ pub(crate) struct AppState {
     pub lan_preferred_port: u16,
     pub lan_port: Arc<AtomicU16>,
     pub lan_hub_handle: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    pub lan_pair_limiter: Arc<LanPairRateLimiter>,
-    pub lan_idempotency: Arc<LanIdempotencyCache>,
+    pub lan_pair_requests: Arc<PendingLanRequests>,
     pub event_seq: Arc<AtomicU64>,
     pub mdns: Arc<MdnsManager>,
     pub backup_dir: PathBuf,
@@ -604,16 +603,18 @@ async fn local_sync(
         serde_json::from_slice(&body).unwrap_or_default()
     };
     let (online, msg) = perform_heartbeat(&state).await?;
+    let mut sync_msg = msg;
     if online && req.force_full {
-        let _ = perform_delta_pull(&state, true).await;
+        match perform_delta_pull(&state, true).await {
+            Ok(_) => sync_msg = "Full sync completed".to_string(),
+            Err((_st, Json(err))) => {
+                return Err((StatusCode::BAD_GATEWAY, Json(err)));
+            }
+        }
     }
     let mut payload = build_status_payload(&state);
     payload["online"] = serde_json::json!(online);
-    payload["sync_message"] = serde_json::json!(if req.force_full && online {
-        "Full sync completed".to_string()
-    } else {
-        msg
-    });
+    payload["sync_message"] = serde_json::json!(sync_msg);
     Ok(Json(payload))
 }
 
@@ -794,8 +795,7 @@ async fn main() -> Result<()> {
         lan_preferred_port,
         lan_port: Arc::new(AtomicU16::new(0)),
         lan_hub_handle: Arc::new(tokio::sync::Mutex::new(None)),
-        lan_pair_limiter: Arc::new(LanPairRateLimiter::default()),
-        lan_idempotency: Arc::new(LanIdempotencyCache::default()),
+        lan_pair_requests: Arc::new(PendingLanRequests::default()),
         event_seq: Arc::new(AtomicU64::new(0)),
         mdns: mdns.clone(),
         backup_dir,
@@ -820,6 +820,38 @@ async fn main() -> Result<()> {
 
     let app = Router::new()
         .route("/local/health", get(local_health))
+        .route("/local/printers/windows", get(ops::local_list_windows_printers))
+        .route("/local/lan/status", get(ops::local_lan_status))
+        .route("/local/lan/discover", get(ops::local_lan_discover))
+        .route("/local/lan/requests/{id}/approve", post(ops::local_lan_approve_request))
+        .route("/local/lan/requests/{id}/reject", post(ops::local_lan_reject_request))
+        .route("/local/lan/clients/{id}/revoke", post(ops::local_lan_revoke_client))
+        .route("/local/pairing/start", post(local_pairing_start))
+        .route("/local/pairing/poll", post(local_pairing_poll))
+        .route("/local/pairing/cancel", post(local_pairing_cancel))
+        .route("/local/backup", post(local_backup))
+        .route("/local/diagnostics", get(local_diagnostics))
+        .route("/local/unlink", post(local_unlink))
+        .route("/local/shutdown", post(local_shutdown))
+        .merge(shared_pos_routes())
+        .with_state(state);
+
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("rasava-pos-bridge listening on http://{addr}");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    db.checkpoint_wal();
+    Ok(())
+}
+
+/// Restaurant POS API routes shared verbatim between the Primary loopback listener
+/// (`X-Bridge-Token`) and the LAN listener (`X-Lan-Token` via `lan_device_auth_middleware`).
+pub(crate) fn shared_pos_routes() -> Router<AppState> {
+    Router::new()
         .route("/local/status", get(local_status))
         .route("/local/config", get(local_config))
         .route("/local/menu", get(catalog::local_menu))
@@ -868,16 +900,11 @@ async fn main() -> Result<()> {
         .route("/local/shifts/close", post(ops::local_close_shift))
         .route("/local/day-end", get(ops::local_list_day_end).post(ops::local_create_day_end))
         .route("/local/printers", get(ops::local_list_printers).post(ops::local_upsert_printer))
-        .route("/local/printers/windows", get(ops::local_list_windows_printers))
         .route("/local/printers/{id}/test", post(ops::local_test_printer))
         .route("/local/printers/{id}", axum::routing::delete(ops::local_delete_printer))
         .route("/local/print-jobs", get(ops::local_list_print_jobs).post(ops::local_enqueue_print_job))
         .route("/local/print-jobs/retry", post(ops::local_retry_print_jobs))
         .route("/local/print-jobs/dismiss", post(ops::local_dismiss_print_jobs))
-        .route("/local/lan/status", get(ops::local_lan_status))
-        .route("/local/lan/discover", get(ops::local_lan_discover))
-        .route("/local/lan/code", post(ops::local_lan_rotate_code))
-        .route("/local/lan/clients/{id}/revoke", post(ops::local_lan_revoke_client))
         .route("/local/inventory/materials", get(ops::local_inventory_materials))
         .route("/local/inventory/low-stock", get(ops::local_inventory_low_stock))
         .route("/local/inventory/wastage", post(ops::local_log_wastage))
@@ -886,26 +913,7 @@ async fn main() -> Result<()> {
         .route("/local/staff/restore", post(local_staff_restore))
         .route("/local/staff/verify-approval", post(local_staff_verify_approval))
         .route("/local/staff/logout", post(local_staff_logout))
-        .route("/local/events", get(local_events))
-        .route("/local/pairing/start", post(local_pairing_start))
-        .route("/local/pairing/poll", post(local_pairing_poll))
-        .route("/local/pairing/cancel", post(local_pairing_cancel))
         .route("/local/sync", post(local_sync))
         .route("/local/sync-logs", get(local_sync_logs))
-        .route("/local/backup", post(local_backup))
-        .route("/local/diagnostics", get(local_diagnostics))
-        .route("/local/unlink", post(local_unlink))
-        .route("/local/shutdown", post(local_shutdown))
-        .with_state(state);
-
-    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("rasava-pos-bridge listening on http://{addr}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
-    db.checkpoint_wal();
-    Ok(())
+        .route("/local/events", get(local_events))
 }

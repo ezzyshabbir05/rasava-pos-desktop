@@ -451,16 +451,27 @@ pub(crate) async fn perform_delta_pull(state: &AppState, force_full: bool) -> Re
     {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
-            tracing::warn!("delta pull returned HTTP {}", r.status());
-            return Ok(false);
+            let st = r.status();
+            let msg = format!("Cloud sync pull returned HTTP {st}");
+            tracing::warn!("{msg}");
+            let _ = state.db.add_sync_log("CONFIG_SYNC", "ERROR", &msg, now);
+            return Err(json_err(StatusCode::BAD_GATEWAY, "DELTA_PULL_FAILED", msg));
         }
         Err(e) => {
-            tracing::warn!("delta pull failed: {e}");
-            return Ok(false);
+            let msg = format!("Cloud sync pull failed: {e}");
+            tracing::warn!("{msg}");
+            let _ = state.db.add_sync_log("CONFIG_SYNC", "ERROR", &msg, now);
+            return Err(json_err(StatusCode::BAD_GATEWAY, "DELTA_PULL_FAILED", msg));
         }
     };
-    let Ok(payload) = resp.json::<serde_json::Value>().await else {
-        return Ok(false);
+    let payload = match resp.json::<serde_json::Value>().await {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("Invalid sync pull JSON: {e}");
+            tracing::warn!("{msg}");
+            let _ = state.db.add_sync_log("CONFIG_SYNC", "ERROR", &msg, now);
+            return Err(json_err(StatusCode::BAD_GATEWAY, "DELTA_PULL_FAILED", msg));
+        }
     };
 
     let mut next_s = local_s;
@@ -484,6 +495,7 @@ pub(crate) async fn perform_delta_pull(state: &AppState, force_full: bool) -> Re
             }
         }
     }
+    let mut staff_err: Option<String> = None;
     if let Some(stb) = payload.get("staff_bundle") {
         match state.db.save_staff_bundle(stb) {
             Ok(()) => {
@@ -493,8 +505,10 @@ pub(crate) async fn perform_delta_pull(state: &AppState, force_full: bool) -> Re
                 updated = true;
             }
             Err(e) => {
-                tracing::error!("failed to save staff_bundle locally: {e}");
-                let _ = state.db.add_sync_log("CONFIG_SYNC", "ERROR", &format!("Staff save failed: {e}"), now);
+                let msg = format!("Staff save failed: {e}");
+                tracing::error!("{msg}");
+                let _ = state.db.add_sync_log("CONFIG_SYNC", "ERROR", &msg, now);
+                staff_err = Some(msg);
             }
         }
     }
@@ -550,6 +564,9 @@ pub(crate) async fn perform_delta_pull(state: &AppState, force_full: bool) -> Re
         let label = if force_full { "Full config & staff resync completed" } else { "Synced outlet settings & staff profiles" };
         let _ = state.db.add_sync_log("CONFIG_SYNC", "SUCCESS", label, now);
         state.emit_local("CONFIG_UPDATED");
+    }
+    if let Some(msg) = staff_err {
+        return Err(json_err(StatusCode::INTERNAL_SERVER_ERROR, "STAFF_SYNC_FAILED", msg));
     }
     Ok(updated)
 }

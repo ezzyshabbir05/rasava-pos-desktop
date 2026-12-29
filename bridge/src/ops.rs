@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::db::ops::UpsertPrinterInput;
+use crate::json_err;
 use crate::lan_hub::detect_lan_ip;
 use crate::pos::{require_any_perm, require_perm, require_staff_session};
 use crate::{require_bridge_token, AppState, BridgeError};
@@ -327,12 +328,12 @@ pub(crate) async fn local_lan_status(State(state): State<AppState>, headers: Hea
     let actual_port = state.lan_port.load(std::sync::atomic::Ordering::Relaxed);
     let lan_active = actual_port > 0;
     let display_port = if lan_active { actual_port } else { state.lan_preferred_port };
-    let pairing = state.db.get_lan_pairing_code(Utc::now().timestamp());
+    let pending_requests = state.lan_pair_requests.list_pending(Utc::now().timestamp());
     Ok(Json(json!({
         "lan_active": lan_active,
         "lan_ip": ip,
         "lan_port": display_port,
-        "pairing": pairing,
+        "pending_requests": pending_requests,
         "mdns": state.mdns.status(),
         "clients": state.db.list_lan_clients(),
     })))
@@ -347,21 +348,49 @@ pub(crate) async fn local_lan_discover(State(state): State<AppState>, headers: H
     Ok(Json(json!({ "masters": masters })))
 }
 
-pub(crate) async fn local_lan_rotate_code(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
-    let actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
+pub(crate) async fn local_lan_approve_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiRes {
+    let now = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now)?;
     require_perm(&actor, "settings.manage")?;
-    let pairing = state.db.rotate_lan_pairing_code(Utc::now().timestamp()).map_err(bad_req)?;
-    let ip = detect_lan_ip();
-    let actual_port = state.lan_port.load(std::sync::atomic::Ordering::Relaxed);
-    let lan_active = actual_port > 0;
-    let display_port = if lan_active { actual_port } else { state.lan_preferred_port };
+    let Some(device_name) = state.lan_pair_requests.take_pending_device_name(&id, now) else {
+        return Err(json_err(
+            StatusCode::NOT_FOUND,
+            "PAIR_REQUEST_EXPIRED",
+            "Pairing request was not found or has expired.",
+        ));
+    };
+    let mut client = state.db.create_lan_client(&device_name, now).map_err(bad_req)?;
+    if let Some(outlet) = state.db.load_outlet().ok().flatten() {
+        client["outlet_code"] = json!(outlet.outlet_code);
+        client["outlet_name"] = json!(outlet.trade_name);
+    }
+    if let Some(ident) = state.db.load_identity().ok().flatten() {
+        client["station_code"] = json!(ident.device_code);
+    }
+    state.lan_pair_requests.mark_approved(&id, client.clone(), now);
+    state.emit_local("LAN_CLIENT_PAIRED");
     Ok(Json(json!({
-        "lan_active": lan_active,
-        "lan_ip": ip,
-        "lan_port": display_port,
-        "pairing": pairing,
-        "mdns": state.mdns.status(),
+        "ok": true,
+        "client_id": client["client_id"],
+        "device_name": client["device_name"],
     })))
+}
+
+pub(crate) async fn local_lan_reject_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiRes {
+    let now = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now)?;
+    require_perm(&actor, "settings.manage")?;
+    state.lan_pair_requests.mark_rejected(&id, now);
+    state.emit_local("LAN_PAIR_REQUESTED");
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub(crate) async fn local_lan_revoke_client(
@@ -372,6 +401,12 @@ pub(crate) async fn local_lan_revoke_client(
     let actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
     require_perm(&actor, "settings.manage")?;
     state.db.revoke_lan_client(&id);
+    let _ = state.local_events.send(json!({
+        "type": "LAN_CLIENT_REVOKED",
+        "client_id": id,
+        "seq": state.event_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+        "ts": Utc::now().timestamp(),
+    }));
     Ok(Json(json!({ "ok": true })))
 }
 

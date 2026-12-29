@@ -13,11 +13,6 @@ import { LoginBackground } from './components/LoginBackground.tsx';
 import { LogoLoading } from './components/LogoLoading.tsx';
 import { MenuPage } from './components/MenuPage.tsx';
 import { PairingGate } from './components/PairingGate.tsx';
-import {
-  isValidSecondarySession,
-  SecondaryTerminalView,
-  type SecondarySession,
-} from './components/SecondaryTerminalView.tsx';
 import { PosShell } from './components/PosShell.tsx';
 import { ReportsPage } from './components/ReportsPage.tsx';
 import { SeatTableDialog } from './components/SeatTableDialog.tsx';
@@ -56,7 +51,7 @@ import {
   type StaffSession,
   type WorkspaceRouteId,
 } from './lib/permissions.ts';
-import type { BridgeLifecycleState, DesktopSettings } from './vite-env.d.ts';
+import type { BridgeLifecycleState, DesktopSettings, SecondaryTerminalConfig } from './vite-env.d.ts';
 
 const ROUTE_TITLES: Record<WorkspaceRouteId, string> = {
   tables: 'Tables',
@@ -77,7 +72,6 @@ const EMPTY_POS_STATE: PosOverviewState = {
   outbox: { pending: 0, synced: 0, quarantined: 0 },
 };
 
-const SECONDARY_SESSION_KEY = 'rasava_secondary_terminal';
 // sessionStorage keeps the opaque token across in-window reloads (Ctrl+R)
 // while forcing a fresh staff login on every app restart.
 const STAFF_SESSION_TOKEN_KEY = 'rasava_staff_session_token';
@@ -122,18 +116,14 @@ export default function App() {
   const [unlinkBusy, setUnlinkBusy] = useState(false);
 
   const [pairingSession, setPairingSession] = useState<PairingSessionInfo | null>(null);
-  const [secondarySession, setSecondarySession] = useState<SecondarySession | null>(() => {
-    try {
-      const raw = localStorage.getItem(SECONDARY_SESSION_KEY);
-      if (!raw) return null;
-      const parsed: unknown = JSON.parse(raw);
-      if (isValidSecondarySession(parsed)) return parsed;
-      localStorage.removeItem(SECONDARY_SESSION_KEY);
-      return null;
-    } catch {
-      return null;
-    }
-  });
+  const [secondaryMaster, setSecondaryMaster] = useState<SecondaryTerminalConfig | null>(null);
+  const [pendingLanReq, setPendingLanReq] = useState<{
+    id: string;
+    device_name: string;
+    ip: string;
+    match_code: string;
+  } | null>(null);
+  const [lanApproveBusy, setLanApproveBusy] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
   const [pairingExpired, setPairingExpired] = useState(false);
@@ -174,15 +164,17 @@ export default function App() {
     (async () => {
       try {
         if (electron) {
-          const [meta, st, bs] = await Promise.all([
+          const [meta, st, bs, sec] = await Promise.all([
             electron.getMeta(),
             electron.getSettings(),
             electron.getBridgeState(),
+            electron.getSecondaryTerminal(),
           ]);
           setAppVersion(meta.appVersion);
           setOsInfo(meta.osInfo);
           setSettings(st);
           setBridgeState(bs);
+          setSecondaryMaster(sec);
           await loadAll();
           const savedToken = readStaffSessionToken();
           if (savedToken) {
@@ -219,6 +211,24 @@ export default function App() {
         setStaffSession(null);
         setActiveOrder(null);
         toast({ type: 'error', body: 'This Master Station was revoked or transferred.' });
+      }
+      if (ev.type === 'LAN_DEVICE_REVOKED') {
+        saveStaffSessionToken(null);
+        setStaffSession(null);
+        setActiveOrder(null);
+        setSecondaryMaster(null);
+        setStatus(null);
+        toast({ type: 'error', body: 'This terminal was disconnected by the Master Station.' });
+      }
+      if (ev.type === 'LAN_PAIR_REQUESTED' && !secondaryMaster) {
+        void electron
+          .bridge<{ pending_requests?: Array<{ id: string; device_name: string; ip: string; match_code: string }> }>(
+            '/local/lan/status',
+          )
+          .then((res) => {
+            const first = res.ok ? res.data?.pending_requests?.[0] ?? null : null;
+            setPendingLanReq(first);
+          });
       }
       if (ev.type === 'STAFF_UPDATED' || ev.type === 'CONFIG_UPDATED') {
         const tok = readStaffSessionToken();
@@ -339,31 +349,45 @@ export default function App() {
     }
   }, [electron, pairingSession, status?.paired, pairingExpired, loadAll, toast]);
 
-  function handleSecondaryPaired(sec: SecondarySession) {
-    setSecondarySession(sec);
-    try {
-      localStorage.setItem(SECONDARY_SESSION_KEY, JSON.stringify(sec));
-    } catch {
-      // ignore storage errors
-    }
+  function handleSecondaryPaired(sec: SecondaryTerminalConfig) {
+    setSecondaryMaster(sec);
+    saveStaffSessionToken(null);
+    setStaffSession(null);
+    setActiveOrder(null);
     toast({ type: 'info', body: `Connected to Master Station as ${sec.deviceName}.` });
+    void loadAll();
   }
 
-  const handleSecondaryUpdated = useCallback((sec: SecondarySession) => {
-    setSecondarySession(sec);
-    try {
-      localStorage.setItem(SECONDARY_SESSION_KEY, JSON.stringify(sec));
-    } catch {
-      // ignore storage errors
-    }
-  }, []);
+  async function handleSecondaryDisconnect() {
+    if (!electron) return;
+    await electron.lanDisconnect();
+    saveStaffSessionToken(null);
+    setStaffSession(null);
+    setActiveOrder(null);
+    setSecondaryMaster(null);
+    setStatus(null);
+    toast({ type: 'info', body: 'Disconnected from Master Station.' });
+  }
 
-  function handleSecondaryDisconnect() {
-    setSecondarySession(null);
+  async function handleApprovePendingLan(approve: boolean) {
+    if (!electron || !pendingLanReq) return;
+    setLanApproveBusy(true);
     try {
-      localStorage.removeItem(SECONDARY_SESSION_KEY);
-    } catch {
-      // ignore storage errors
+      const action = approve ? 'approve' : 'reject';
+      const res = await electron.bridge(`/local/lan/requests/${pendingLanReq.id}/${action}`, {
+        method: 'POST',
+      });
+      if (!res.ok) {
+        toast({ type: 'error', body: res.error?.message || `Could not ${action} terminal.` });
+      } else {
+        toast({
+          type: 'info',
+          body: approve ? `Approved ${pendingLanReq.device_name}.` : `Rejected ${pendingLanReq.device_name}.`,
+        });
+      }
+      setPendingLanReq(null);
+    } finally {
+      setLanApproveBusy(false);
     }
   }
 
@@ -537,16 +561,14 @@ export default function App() {
     );
   }
 
-  if (!status?.paired) {
-    if (secondarySession) {
-      return (
-        <SecondaryTerminalView
-          session={secondarySession}
-          onSessionUpdated={handleSecondaryUpdated}
-          onDisconnect={handleSecondaryDisconnect}
-        />
-      );
-    }
+  const isSecondary = Boolean(secondaryMaster);
+  const canApproveLan = Boolean(
+    !isSecondary &&
+      staffSession &&
+      (staffSession.is_owner_role || staffSession.permissions.includes('settings.manage')),
+  );
+
+  if (!status?.paired && !isSecondary) {
     return (
       <PairingGate
         session={pairingSession}
@@ -564,6 +586,26 @@ export default function App() {
         onRestartBridge={() => void electron.restartBridge()}
         onSecondaryPaired={handleSecondaryPaired}
       />
+    );
+  }
+
+  if (!status?.paired) {
+    return (
+      <LoginBackground>
+        <Center axis="both" height="100%">
+          <Card padding={6}>
+            <HStack gap={3} vAlign="center">
+              <LogoLoading label={`Connecting to ${secondaryMaster?.outletName || 'Master Station'}...`} />
+              <Button
+                label="Disconnect"
+                variant="secondary"
+                size="sm"
+                onClick={() => void handleSecondaryDisconnect()}
+              />
+            </HStack>
+          </Card>
+        </Center>
+      </LoginBackground>
     );
   }
 
@@ -761,6 +803,8 @@ export default function App() {
                 status={status}
                 config={config}
                 settings={settings}
+                isSecondary={isSecondary}
+                secondaryMaster={secondaryMaster}
                 syncBusy={syncBusy}
                 backupBusy={backupBusy}
                 onRefreshData={() => void handleSyncNow(true)}
@@ -770,6 +814,7 @@ export default function App() {
                     if (r.ok) toast({ type: 'info', body: 'Diagnostics exported.' });
                   });
                 }}
+                onDisconnectMaster={() => void handleSecondaryDisconnect()}
                 onSaveSettings={(next) => {
                   void electron.saveSettings(next).then(setSettings);
                 }}
@@ -868,7 +913,22 @@ export default function App() {
         }}
       />
 
-      {unlinkDialog}
+      {!isSecondary && unlinkDialog}
+
+      {canApproveLan && pendingLanReq && (
+        <AlertDialog
+          isOpen
+          onOpenChange={(open) => {
+            if (!open && !lanApproveBusy) void handleApprovePendingLan(false);
+          }}
+          title={`Approve "${pendingLanReq.device_name}"?`}
+          description={`A terminal at ${pendingLanReq.ip} is requesting access to this outlet. Confirm the match code on its screen is ${pendingLanReq.match_code}.`}
+          cancelLabel="Reject"
+          actionLabel="Approve Terminal"
+          isActionLoading={lanApproveBusy}
+          onAction={() => void handleApprovePendingLan(true)}
+        />
+      )}
     </PosShell>
   );
 }

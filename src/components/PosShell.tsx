@@ -40,7 +40,7 @@ import {
   Unlink,
   Users,
   UtensilsCrossed,
-} from 'lucide-react';
+} from './icons.tsx';
 import { WindowTitleBar } from './WindowTitleBar.tsx';
 import { useThemeMode } from '../lib/theme.tsx';
 import {
