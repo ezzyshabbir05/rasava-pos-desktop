@@ -71,11 +71,11 @@ impl LocalDb {
                       (id, category_id, category_name, name, short_code, description, image_url,
                        item_type, item_kind, dietary_type, tags, order_types, prep_time_minutes,
                        allow_decimals, unit_label, base_price_minor, packing_charge_minor,
-                       packing_charge_mode, tax_group_id, is_tax_inclusive, hsn_sac_code,
-                       kitchen_station, availability_schedule, external_code, has_variations, has_variation_addons, is_favorite,
+                       packing_charge_mode, gst_rate_bps, is_tax_inclusive, hsn_sac_code,
+                       kitchen_station, availability_schedule, has_variations, has_variation_addons, is_favorite,
                        is_discountable, is_open_price, is_available, auto_turn_on_at, display_order,
                        is_active, version)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)
                     "#,
                     params![
                         id,
@@ -98,12 +98,11 @@ impl LocalDb {
                         i.get("base_price_minor").and_then(|v| v.as_i64()).unwrap_or(0),
                         i.get("packing_charge_minor").and_then(|v| v.as_i64()).unwrap_or(0),
                         i.get("packing_charge_mode").and_then(|v| v.as_str()).unwrap_or("PER_ITEM"),
-                        i.get("tax_group_id").and_then(|v| v.as_str()),
+                        i.get("gst_rate_bps").and_then(|v| v.as_i64()).unwrap_or(500),
                         tax_inc,
                         i.get("hsn_sac_code").and_then(|v| v.as_str()),
                         i.get("kitchen_station").and_then(|v| v.as_str()).unwrap_or("KITCHEN"),
                         i.get("availability_schedule").filter(|v| !v.is_null()).map(|v| v.to_string()),
-                        i.get("external_code").and_then(|v| v.as_str()),
                         i64::from(i.get("has_variations").and_then(|v| v.as_bool()).unwrap_or(false)),
                         i64::from(i.get("has_variation_addons").and_then(|v| v.as_bool()).unwrap_or(false)),
                         i64::from(i.get("is_favorite").and_then(|v| v.as_bool()).unwrap_or(false)),
@@ -146,20 +145,19 @@ impl LocalDb {
                 tx.execute(
                     r#"
                     INSERT INTO menu_item_variations
-                      (id, menu_item_id, name, short_code, sku, price_minor,
-                       packing_charge_minor, tax_group_id, kitchen_station, is_default,
+                      (id, menu_item_id, name, short_code, price_minor,
+                       packing_charge_minor, gst_rate_bps, kitchen_station, is_default,
                        is_available, auto_turn_on_at, is_active, display_order, version)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                     "#,
                     params![
                         id,
                         v.get("menu_item_id").and_then(|x| x.as_str()).unwrap_or(""),
                         name,
                         v.get("short_code").and_then(|x| x.as_str()),
-                        v.get("sku").and_then(|x| x.as_str()),
                         v.get("price_minor").and_then(|x| x.as_i64()).unwrap_or(0),
                         packing_minor,
-                        v.get("tax_group_id").and_then(|x| x.as_str()),
+                        v.get("gst_rate_bps").and_then(|x| x.as_i64()),
                         v.get("kitchen_station").and_then(|x| x.as_str()),
                         i64::from(v.get("is_default").and_then(|x| x.as_bool()).unwrap_or(false)),
                         i64::from(v.get("is_available").and_then(|x| x.as_bool()).unwrap_or(true)),
@@ -372,14 +370,19 @@ impl LocalDb {
                 if id.is_empty() || code.is_empty() {
                     continue;
                 }
+                let section_id = t
+                    .get("section_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                let seat_capacity = t.get("seat_capacity").and_then(|v| v.as_i64());
                 tx.execute(
                     "INSERT INTO dining_tables (id, outlet_id, section_id, table_code, seat_capacity, display_order, is_active, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
                         id,
                         t.get("outlet_id").and_then(|v| v.as_str()).unwrap_or(""),
-                        t.get("section_id").and_then(|v| v.as_str()).unwrap_or(""),
+                        section_id,
                         code,
-                        t.get("seat_capacity").and_then(|v| v.as_i64()).unwrap_or(4),
+                        seat_capacity,
                         t.get("display_order").and_then(|v| v.as_i64()).unwrap_or(1),
                         i64::from(t.get("is_active").and_then(|v| v.as_bool()).unwrap_or(true)),
                         t.get("version").and_then(|v| v.as_i64()).unwrap_or(1),
@@ -522,8 +525,8 @@ impl LocalDb {
                 SELECT id, category_id, category_name, name, short_code, description, image_url,
                        item_type, item_kind, dietary_type, tags, order_types, prep_time_minutes,
                        allow_decimals, unit_label, base_price_minor, packing_charge_minor,
-                       packing_charge_mode, tax_group_id, is_tax_inclusive, hsn_sac_code,
-                       kitchen_station, availability_schedule, external_code, has_variations, has_variation_addons, is_favorite,
+                       packing_charge_mode, gst_rate_bps, is_tax_inclusive, hsn_sac_code,
+                       kitchen_station, availability_schedule, has_variations, has_variation_addons, is_favorite,
                        is_discountable, is_open_price, is_available, auto_turn_on_at, display_order,
                        is_active, version
                 FROM menu_items
@@ -557,22 +560,21 @@ impl LocalDb {
                         "base_price_minor": r.get::<_, i64>(15)?,
                         "packing_charge_minor": r.get::<_, i64>(16)?,
                         "packing_charge_mode": r.get::<_, String>(17)?,
-                        "tax_group_id": r.get::<_, Option<String>>(18)?,
+                        "gst_rate_bps": r.get::<_, i64>(18)?,
                         "is_tax_inclusive": tax_inc.map(|v| v != 0),
                         "hsn_sac_code": r.get::<_, Option<String>>(20)?,
                         "kitchen_station": r.get::<_, String>(21)?,
                         "availability_schedule": sched.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()),
-                        "external_code": r.get::<_, Option<String>>(23)?,
-                        "has_variations": r.get::<_, i64>(24)? != 0,
-                        "has_variation_addons": r.get::<_, i64>(25)? != 0,
-                        "is_favorite": r.get::<_, i64>(26)? != 0,
-                        "is_discountable": r.get::<_, i64>(27)? != 0,
-                        "is_open_price": r.get::<_, i64>(28)? != 0,
-                        "is_available": r.get::<_, i64>(29)? != 0,
-                        "auto_turn_on_at": r.get::<_, Option<String>>(30)?,
-                        "display_order": r.get::<_, i64>(31)?,
-                        "is_active": r.get::<_, i64>(32)? != 0,
-                        "version": r.get::<_, i64>(33)?,
+                        "has_variations": r.get::<_, i64>(23)? != 0,
+                        "has_variation_addons": r.get::<_, i64>(24)? != 0,
+                        "is_favorite": r.get::<_, i64>(25)? != 0,
+                        "is_discountable": r.get::<_, i64>(26)? != 0,
+                        "is_open_price": r.get::<_, i64>(27)? != 0,
+                        "is_available": r.get::<_, i64>(28)? != 0,
+                        "auto_turn_on_at": r.get::<_, Option<String>>(29)?,
+                        "display_order": r.get::<_, i64>(30)?,
+                        "is_active": r.get::<_, i64>(31)? != 0,
+                        "version": r.get::<_, i64>(32)?,
                     }))
                 })
                 .ok()
@@ -581,7 +583,7 @@ impl LocalDb {
             .unwrap_or_default();
 
         let menu_item_variations: Vec<Value> = conn
-            .prepare("SELECT id, menu_item_id, name, short_code, sku, price_minor, packing_charge_minor, tax_group_id, kitchen_station, is_default, is_available, auto_turn_on_at, is_active, display_order, version FROM menu_item_variations WHERE is_active = 1 ORDER BY display_order ASC, name ASC")
+            .prepare("SELECT id, menu_item_id, name, short_code, price_minor, packing_charge_minor, gst_rate_bps, kitchen_station, is_default, is_available, auto_turn_on_at, is_active, display_order, version FROM menu_item_variations WHERE is_active = 1 ORDER BY display_order ASC, name ASC")
             .ok()
             .and_then(|mut s| {
                 s.query_map([], |r| {
@@ -590,17 +592,16 @@ impl LocalDb {
                         "menu_item_id": r.get::<_, String>(1)?,
                         "name": r.get::<_, String>(2)?,
                         "short_code": r.get::<_, Option<String>>(3)?,
-                        "sku": r.get::<_, Option<String>>(4)?,
-                        "price_minor": r.get::<_, i64>(5)?,
-                        "packing_charge_minor": r.get::<_, Option<i64>>(6)?,
-                        "tax_group_id": r.get::<_, Option<String>>(7)?,
-                        "kitchen_station": r.get::<_, Option<String>>(8)?,
-                        "is_default": r.get::<_, i64>(9)? != 0,
-                        "is_available": r.get::<_, i64>(10)? != 0,
-                        "auto_turn_on_at": r.get::<_, Option<String>>(11)?,
-                        "is_active": r.get::<_, i64>(12)? != 0,
-                        "display_order": r.get::<_, i64>(13)?,
-                        "version": r.get::<_, i64>(14)?,
+                        "price_minor": r.get::<_, i64>(4)?,
+                        "packing_charge_minor": r.get::<_, Option<i64>>(5)?,
+                        "gst_rate_bps": r.get::<_, Option<i64>>(6)?,
+                        "kitchen_station": r.get::<_, Option<String>>(7)?,
+                        "is_default": r.get::<_, i64>(8)? != 0,
+                        "is_available": r.get::<_, i64>(9)? != 0,
+                        "auto_turn_on_at": r.get::<_, Option<String>>(10)?,
+                        "is_active": r.get::<_, i64>(11)? != 0,
+                        "display_order": r.get::<_, i64>(12)?,
+                        "version": r.get::<_, i64>(13)?,
                     }))
                 })
                 .ok()
@@ -710,9 +711,9 @@ impl LocalDb {
                     Ok(json!({
                         "id": r.get::<_, String>(0)?,
                         "outlet_id": r.get::<_, String>(1)?,
-                        "section_id": r.get::<_, String>(2)?,
+                        "section_id": r.get::<_, Option<String>>(2)?,
                         "table_code": r.get::<_, String>(3)?,
-                        "seat_capacity": r.get::<_, i64>(4)?,
+                        "seat_capacity": r.get::<_, Option<i64>>(4)?,
                         "display_order": r.get::<_, i64>(5)?,
                         "is_active": r.get::<_, i64>(6)? != 0,
                         "version": r.get::<_, i64>(7)?,
@@ -745,10 +746,6 @@ impl LocalDb {
         };
         let affected = conn.execute(sql, params![target_id, i64::from(is_available), next_auto])?;
         Ok(affected > 0)
-    }
-
-    pub fn set_item_availability(&self, item_id: &str, is_available: bool) -> Result<bool> {
-        self.set_target_availability("ITEM", item_id, is_available, None)
     }
 
     pub fn queue_pending_availability(

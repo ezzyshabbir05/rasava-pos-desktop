@@ -6,13 +6,114 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::db::pos::{
-    AddOrderItemInput, CompItemInput, CreateOrderInput, OrderGuestInput, SettleInvoiceInput,
-    TenderInput, UpsertBookingInput, UpsertCustomerInput, VoidItemInput,
+    AddOrderItemInput, CompItemInput, CreateOrderInput, OrderGuestInput, SeatTableInput,
+    SettleInvoiceInput, TenderInput, UpsertBookingInput, UpsertCustomerInput, VoidItemInput,
 };
+use crate::db::EffectiveStaff;
+use crate::error::json_err;
 use crate::sync::flush_sync_outbox;
 use crate::{require_bridge_token, AppState, BridgeError};
 
 type ApiRes = Result<Json<Value>, (StatusCode, Json<BridgeError>)>;
+
+pub(crate) fn require_staff_session(
+    headers: &HeaderMap,
+    state: &AppState,
+    now_ts: i64,
+) -> Result<EffectiveStaff, (StatusCode, Json<BridgeError>)> {
+    require_bridge_token(headers, &state.bridge_token)?;
+    let raw = headers
+        .get("x-staff-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    state.db.authenticate_staff_token(raw, now_ts).ok_or_else(|| {
+        json_err(
+            StatusCode::UNAUTHORIZED,
+            "STAFF_SESSION_REQUIRED",
+            "Sign in with a staff account to continue.",
+        )
+    })
+}
+
+pub(crate) fn require_perm(actor: &EffectiveStaff, perm: &str) -> Result<(), (StatusCode, Json<BridgeError>)> {
+    if actor.has_permission(perm) {
+        return Ok(());
+    }
+    Err(json_err(
+        StatusCode::FORBIDDEN,
+        "PERMISSION_DENIED",
+        format!("Your role does not have permission ({perm}) for this action."),
+    ))
+}
+
+pub(crate) fn require_any_perm(
+    actor: &EffectiveStaff,
+    perms: &[&str],
+) -> Result<(), (StatusCode, Json<BridgeError>)> {
+    if actor.has_any_permission(perms) {
+        return Ok(());
+    }
+    Err(json_err(
+        StatusCode::FORBIDDEN,
+        "PERMISSION_DENIED",
+        format!("Your role does not have permission ({}) for this action.", perms.join(" or ")),
+    ))
+}
+
+fn require_perm_or_approval(
+    state: &AppState,
+    actor: &EffectiveStaff,
+    approval_token: Option<&str>,
+    perm: &str,
+    amount_minor: Option<i64>,
+    bps: Option<i64>,
+    now_ts: i64,
+) -> Result<Option<String>, (StatusCode, Json<BridgeError>)> {
+    let within_caps = actor.is_owner_role
+        || (amount_minor.is_none_or(|a| a <= actor.max_void_minor)
+            && bps.is_none_or(|b| b <= actor.max_discount_bps));
+    if actor.has_permission(perm) && within_caps {
+        return Ok(None);
+    }
+    if let Some(tok) = approval_token.filter(|s| !s.trim().is_empty()) {
+        let consumed = state
+            .db
+            .consume_staff_approval(tok, perm, amount_minor, bps, now_ts)
+            .ok_or_else(|| {
+                json_err(
+                    StatusCode::FORBIDDEN,
+                    "INVALID_APPROVAL_TOKEN",
+                    "Manager approval is invalid, expired, or below the required limit.",
+                )
+            })?;
+        return Ok(Some(consumed.display_label()));
+    }
+    Err(json_err(
+        StatusCode::FORBIDDEN,
+        "APPROVAL_REQUIRED",
+        format!("Manager approval is required for {perm}."),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SeatTableReq {
+    pub customer_id: Option<String>,
+    #[serde(default)]
+    pub guest_name: String,
+    #[serde(default)]
+    pub guest_phone: String,
+    #[serde(default = "default_party")]
+    pub party_size: i64,
+    #[serde(default)]
+    pub waiter_name: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct MoveSessionReq {
+    pub target_table_id: String,
+}
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CreateOrderReq {
@@ -27,8 +128,6 @@ pub(crate) struct CreateOrderReq {
     pub delivery_address: String,
     #[serde(default)]
     pub hold: bool,
-    #[serde(default)]
-    pub actor_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,19 +156,16 @@ pub(crate) struct UpdateStagedReq {
     pub note: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 pub(crate) struct ActorReq {
-    #[serde(default)]
-    pub actor_name: String,
+    pub approval_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct VoidItemReq {
     pub cancel_qty_th: i64,
     pub reason: String,
-    #[serde(default)]
-    pub actor_name: String,
-    pub approved_by_name: Option<String>,
+    pub approval_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,17 +173,13 @@ pub(crate) struct CompItemReq {
     pub is_complimentary: bool,
     #[serde(default)]
     pub reason: String,
-    #[serde(default)]
-    pub actor_name: String,
-    pub approved_by_name: Option<String>,
+    pub approval_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct DiscountReq {
     pub discount_minor: i64,
-    #[serde(default)]
-    pub actor_name: String,
-    pub approved_by_name: Option<String>,
+    pub approval_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,8 +203,6 @@ pub(crate) struct HoldReq {
 #[derive(Debug, Deserialize)]
 pub(crate) struct MoveTableReq {
     pub target_table_id: String,
-    #[serde(default)]
-    pub actor_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,8 +215,6 @@ pub(crate) struct SplitLineReq {
 pub(crate) struct GenerateBillReq {
     pub split_items: Option<Vec<SplitLineReq>>,
     pub split_label: Option<String>,
-    #[serde(default)]
-    pub actor_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,10 +233,8 @@ pub(crate) struct SettleInvoiceReq {
     pub customer_id: Option<String>,
     #[serde(default = "default_b2c")]
     pub supply_type: String,
-    pub buyer_tax_id: Option<String>,
+    pub buyer_gstin: Option<String>,
     pub tenders: Vec<TenderDto>,
-    #[serde(default)]
-    pub actor_name: String,
 }
 
 fn default_b2c() -> String {
@@ -157,24 +243,18 @@ fn default_b2c() -> String {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReprintReq {
-    #[serde(default)]
-    pub actor_name: String,
-    pub approved_by_name: Option<String>,
+    pub approval_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CancelInvoiceReq {
     pub reason: String,
-    #[serde(default)]
-    pub actor_name: String,
-    pub approved_by_name: Option<String>,
+    pub approval_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct MergeOrderReq {
     pub target_order_id: String,
-    #[serde(default)]
-    pub actor_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -188,8 +268,6 @@ pub(crate) struct TransferItemsReq {
     pub target_order_id: Option<String>,
     pub target_table_id: Option<String>,
     pub items: Vec<TransferItemLine>,
-    #[serde(default)]
-    pub actor_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,9 +278,7 @@ pub(crate) struct RefundInvoiceReq {
     #[serde(default = "default_cash")]
     pub tender_type: String,
     pub reason: String,
-    #[serde(default)]
-    pub actor_name: String,
-    pub approved_by_name: Option<String>,
+    pub approval_token: Option<String>,
 }
 
 fn default_cash() -> String {
@@ -243,8 +319,6 @@ pub(crate) struct CustomerPaymentReq {
     pub amount_minor: i64,
     #[serde(default)]
     pub notes: String,
-    #[serde(default)]
-    pub actor_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,12 +350,75 @@ pub(crate) async fn local_pos_state(State(state): State<AppState>, headers: Head
     Ok(Json(state.db.pos_overview_state()))
 }
 
+pub(crate) async fn local_seat_table(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(table_id): Path<String>,
+    Json(req): Json<SeatTableReq>,
+) -> ApiRes {
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "pos.order")?;
+    let waiter = if req.waiter_name.trim().is_empty() {
+        actor.name.clone()
+    } else {
+        req.waiter_name.trim().to_string()
+    };
+    let out = state
+        .db
+        .seat_table(&SeatTableInput {
+            table_id: &table_id,
+            customer_id: req.customer_id.as_deref(),
+            guest_name: &req.guest_name,
+            guest_phone: &req.guest_phone,
+            party_size: req.party_size,
+            waiter_name: &waiter,
+            notes: &req.notes,
+            now_ts,
+        })
+        .map_err(bad_req)?;
+    state.emit_local("POS_UPDATED");
+    Ok(Json(out))
+}
+
+pub(crate) async fn local_release_table(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(table_id): Path<String>,
+) -> ApiRes {
+    let actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
+    require_perm(&actor, "pos.order")?;
+    state.db.release_table(&table_id).map_err(bad_req)?;
+    state.emit_local("POS_UPDATED");
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub(crate) async fn local_move_table_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(table_id): Path<String>,
+    Json(req): Json<MoveSessionReq>,
+) -> ApiRes {
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "pos.order")?;
+    state
+        .db
+        .move_table_session(&table_id, &req.target_table_id, now_ts)
+        .map_err(bad_req)?;
+    state.emit_local("POS_UPDATED");
+    Ok(Json(json!({ "ok": true })))
+}
+
 pub(crate) async fn local_create_order(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<CreateOrderReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "pos.order")?;
+    let actor_label = actor.display_label();
     let out = state
         .db
         .create_or_get_order(&CreateOrderInput {
@@ -292,8 +429,8 @@ pub(crate) async fn local_create_order(
             guest_phone: &req.guest_phone,
             delivery_address: &req.delivery_address,
             hold: req.hold,
-            actor_name: &req.actor_name,
-            now_ts: Utc::now().timestamp(),
+            actor_name: &actor_label,
+            now_ts,
         })
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
@@ -315,7 +452,9 @@ pub(crate) async fn local_add_order_item(
     Path(id): Path<String>,
     Json(req): Json<AddItemReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "pos.order")?;
     let out = state
         .db
         .add_order_item(&AddOrderItemInput {
@@ -326,7 +465,7 @@ pub(crate) async fn local_add_order_item(
             quantity_thousandths: req.quantity_thousandths,
             modifiers: &req.modifiers,
             note: &req.note,
-            now_ts: Utc::now().timestamp(),
+            now_ts,
         })
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
@@ -339,10 +478,12 @@ pub(crate) async fn local_update_staged_item(
     Path((order_id, item_id)): Path<(String, String)>,
     Json(req): Json<UpdateStagedReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "pos.order")?;
     let out = state
         .db
-        .update_staged_item(&order_id, &item_id, req.quantity_thousandths, req.note.as_deref(), Utc::now().timestamp())
+        .update_staged_item(&order_id, &item_id, req.quantity_thousandths, req.note.as_deref(), now_ts)
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
     Ok(Json(out))
@@ -352,10 +493,12 @@ pub(crate) async fn local_fire_kot(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<ActorReq>,
+    Json(_req): Json<ActorReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
-    let out = state.db.fire_kot(&id, &req.actor_name, Utc::now().timestamp()).map_err(bad_req)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "pos.order")?;
+    let out = state.db.fire_kot(&id, &actor.display_label(), now_ts).map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
     Ok(Json(out))
 }
@@ -366,7 +509,36 @@ pub(crate) async fn local_void_item(
     Path((order_id, item_id)): Path<(String, String)>,
     Json(req): Json<VoidItemReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    if req.cancel_qty_th <= 0 {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_QUANTITY",
+            "Void quantity must be greater than zero.",
+        ));
+    }
+    if req.reason.trim().is_empty() {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "REASON_REQUIRED",
+            "Enter a reason before voiding this item.",
+        ));
+    }
+    let void_amount_minor = state
+        .db
+        .order_item_void_amount_minor(&order_id, &item_id, req.cancel_qty_th)
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "ITEM_NOT_FOUND", "Order item not found."))?;
+    let approver = require_perm_or_approval(
+        &state,
+        &actor,
+        req.approval_token.as_deref(),
+        "pos.void_item",
+        Some(void_amount_minor),
+        None,
+        now_ts,
+    )?;
+    let actor_label = actor.display_label();
     let out = state
         .db
         .void_fired_item(&VoidItemInput {
@@ -374,9 +546,9 @@ pub(crate) async fn local_void_item(
             order_item_id: &item_id,
             cancel_qty_th: req.cancel_qty_th,
             reason: &req.reason,
-            actor_name: &req.actor_name,
-            approved_by_name: req.approved_by_name.as_deref(),
-            now_ts: Utc::now().timestamp(),
+            actor_name: &actor_label,
+            approved_by_name: approver.as_deref(),
+            now_ts,
         })
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
@@ -389,7 +561,18 @@ pub(crate) async fn local_comp_item(
     Path((order_id, item_id)): Path<(String, String)>,
     Json(req): Json<CompItemReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    let approver = require_perm_or_approval(
+        &state,
+        &actor,
+        req.approval_token.as_deref(),
+        "pos.comp",
+        None,
+        None,
+        now_ts,
+    )?;
+    let actor_label = actor.display_label();
     let out = state
         .db
         .toggle_item_comp(&CompItemInput {
@@ -397,9 +580,9 @@ pub(crate) async fn local_comp_item(
             order_item_id: &item_id,
             is_complimentary: req.is_complimentary,
             reason: &req.reason,
-            actor_name: &req.actor_name,
-            approved_by_name: req.approved_by_name.as_deref(),
-            now_ts: Utc::now().timestamp(),
+            actor_name: &actor_label,
+            approved_by_name: approver.as_deref(),
+            now_ts,
         })
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
@@ -412,15 +595,39 @@ pub(crate) async fn local_discount(
     Path(id): Path<String>,
     Json(req): Json<DiscountReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    let subtotal = state.db.order_subtotal_minor(&id);
+    if req.discount_minor < 0 || (subtotal > 0 && req.discount_minor > subtotal) || (subtotal == 0 && req.discount_minor > 0) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_DISCOUNT",
+            "Discount must be between ₹0 and the order subtotal.",
+        ));
+    }
+    let approver = if req.discount_minor == 0 {
+        require_any_perm(&actor, &["pos.discount", "pos.settle"])?;
+        None
+    } else {
+        let requested_bps = ((req.discount_minor.saturating_mul(10_000)) / subtotal).min(10_000);
+        require_perm_or_approval(
+            &state,
+            &actor,
+            req.approval_token.as_deref(),
+            "pos.discount",
+            None,
+            Some(requested_bps),
+            now_ts,
+        )?
+    };
     let out = state
         .db
         .apply_order_discount(
             &id,
             req.discount_minor,
-            &req.actor_name,
-            req.approved_by_name.as_deref(),
-            Utc::now().timestamp(),
+            &actor.display_label(),
+            approver.as_deref(),
+            now_ts,
         )
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
@@ -468,10 +675,12 @@ pub(crate) async fn local_move_table(
     Path(id): Path<String>,
     Json(req): Json<MoveTableReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "pos.order")?;
     let out = state
         .db
-        .move_order_table(&id, &req.target_table_id, &req.actor_name, Utc::now().timestamp())
+        .move_order_table(&id, &req.target_table_id, &actor.display_label(), now_ts)
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
     Ok(Json(out))
@@ -483,8 +692,18 @@ pub(crate) async fn local_reopen_order(
     Path(id): Path<String>,
     Json(req): Json<ActorReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
-    let out = state.db.reopen_order(&id, &req.actor_name, Utc::now().timestamp()).map_err(bad_req)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    let _approver = require_perm_or_approval(
+        &state,
+        &actor,
+        req.approval_token.as_deref(),
+        "pos.reopen",
+        None,
+        None,
+        now_ts,
+    )?;
+    let out = state.db.reopen_order(&id, &actor.display_label(), now_ts).map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
     Ok(Json(out))
 }
@@ -495,13 +714,15 @@ pub(crate) async fn local_generate_bill(
     Path(id): Path<String>,
     Json(req): Json<GenerateBillReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "pos.settle")?;
     let splits: Option<Vec<(String, i64)>> = req
         .split_items
         .map(|arr| arr.into_iter().map(|s| (s.order_item_id, s.quantity_thousandths)).collect());
     let out = state
         .db
-        .generate_bill(&id, splits.as_deref(), req.split_label.as_deref(), &req.actor_name, Utc::now().timestamp())
+        .generate_bill(&id, splits.as_deref(), req.split_label.as_deref(), &actor.display_label(), now_ts)
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
     Ok(Json(out))
@@ -518,8 +739,10 @@ pub(crate) async fn local_update_kot_status(
     Path(id): Path<String>,
     Json(req): Json<StatusReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
-    let out = state.db.update_kot_status(&id, &req.status, Utc::now().timestamp()).map_err(bad_req)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "kds.manage")?;
+    let out = state.db.update_kot_status(&id, &req.status, now_ts).map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
     Ok(Json(out))
 }
@@ -535,7 +758,9 @@ pub(crate) async fn local_settle_invoice(
     Path(id): Path<String>,
     Json(req): Json<SettleInvoiceReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "pos.settle")?;
     let tenders: Vec<TenderInput> = req
         .tenders
         .into_iter()
@@ -548,16 +773,17 @@ pub(crate) async fn local_settle_invoice(
             customer_id: t.customer_id,
         })
         .collect();
+    let actor_label = actor.display_label();
     let out = state
         .db
         .settle_invoice(&SettleInvoiceInput {
             invoice_id: &id,
             customer_id: req.customer_id.as_deref(),
             supply_type: &req.supply_type,
-            buyer_tax_id: req.buyer_tax_id.as_deref(),
+            buyer_gstin: req.buyer_gstin.as_deref(),
             tenders: &tenders,
-            actor_name: &req.actor_name,
-            now_ts: Utc::now().timestamp(),
+            actor_name: &actor_label,
+            now_ts,
         })
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
@@ -570,10 +796,28 @@ pub(crate) async fn local_reprint_invoice(
     Path(id): Path<String>,
     Json(req): Json<ReprintReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    let already_printed = state
+        .db
+        .invoice_has_been_printed(&id)
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "INVOICE_NOT_FOUND", "Invoice not found."))?;
+    let approver = if !already_printed && actor.has_permission("pos.settle") {
+        None
+    } else {
+        require_perm_or_approval(
+            &state,
+            &actor,
+            req.approval_token.as_deref(),
+            "pos.reprint",
+            None,
+            None,
+            now_ts,
+        )?
+    };
     let out = state
         .db
-        .increment_invoice_reprint(&id, &req.actor_name, req.approved_by_name.as_deref(), Utc::now().timestamp())
+        .increment_invoice_reprint(&id, &actor.display_label(), approver.as_deref(), now_ts)
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
     Ok(Json(out))
@@ -585,10 +829,27 @@ pub(crate) async fn local_cancel_invoice(
     Path(id): Path<String>,
     Json(req): Json<CancelInvoiceReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    if req.reason.trim().len() < 2 {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "REASON_REQUIRED",
+            "Enter a reason before cancelling this invoice.",
+        ));
+    }
+    let approver = require_perm_or_approval(
+        &state,
+        &actor,
+        req.approval_token.as_deref(),
+        "pos.cancel_bill",
+        None,
+        None,
+        now_ts,
+    )?;
     let out = state
         .db
-        .cancel_invoice(&id, &req.reason, &req.actor_name, req.approved_by_name.as_deref(), Utc::now().timestamp())
+        .cancel_invoice(&id, &req.reason, &actor.display_label(), approver.as_deref(), now_ts)
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
     Ok(Json(out))
@@ -604,7 +865,9 @@ pub(crate) async fn local_upsert_customer(
     headers: HeaderMap,
     Json(req): Json<UpsertCustomerReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "customers.manage")?;
     let out = state
         .db
         .upsert_customer(&UpsertCustomerInput {
@@ -617,7 +880,7 @@ pub(crate) async fn local_upsert_customer(
             is_credit_allowed: req.is_credit_allowed,
             is_blocked: req.is_blocked,
             notes: &req.notes,
-            now_ts: Utc::now().timestamp(),
+            now_ts,
         })
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
@@ -639,10 +902,12 @@ pub(crate) async fn local_customer_payment(
     Path(id): Path<String>,
     Json(req): Json<CustomerPaymentReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "customers.manage")?;
     let out = state
         .db
-        .add_customer_payment(&id, req.amount_minor, &req.notes, &req.actor_name, Utc::now().timestamp())
+        .add_customer_payment(&id, req.amount_minor, &req.notes, &actor.display_label(), now_ts)
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
     Ok(Json(out))
@@ -654,10 +919,12 @@ pub(crate) async fn local_merge_order(
     Path(id): Path<String>,
     Json(req): Json<MergeOrderReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "pos.order")?;
     let out = state
         .db
-        .merge_orders(&id, &req.target_order_id, &req.actor_name, Utc::now().timestamp())
+        .merge_orders(&id, &req.target_order_id, &actor.display_label(), now_ts)
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
     Ok(Json(out))
@@ -669,7 +936,9 @@ pub(crate) async fn local_transfer_order_items(
     Path(id): Path<String>,
     Json(req): Json<TransferItemsReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "pos.order")?;
     let pairs: Vec<(String, i64)> = req
         .items
         .into_iter()
@@ -682,8 +951,8 @@ pub(crate) async fn local_transfer_order_items(
             req.target_order_id.as_deref(),
             req.target_table_id.as_deref(),
             &pairs,
-            &req.actor_name,
-            Utc::now().timestamp(),
+            &actor.display_label(),
+            now_ts,
         )
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
@@ -696,7 +965,31 @@ pub(crate) async fn local_refund_invoice(
     Path(id): Path<String>,
     Json(req): Json<RefundInvoiceReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    if req.refund_amount_minor <= 0 {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_AMOUNT",
+            "Refund amount must be greater than zero.",
+        ));
+    }
+    if req.reason.trim().len() < 2 {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "REASON_REQUIRED",
+            "Enter a reason before issuing a refund.",
+        ));
+    }
+    let approver = require_perm_or_approval(
+        &state,
+        &actor,
+        req.approval_token.as_deref(),
+        "pos.refund",
+        None,
+        None,
+        now_ts,
+    )?;
     let out = state
         .db
         .issue_credit_note_refund(
@@ -705,9 +998,9 @@ pub(crate) async fn local_refund_invoice(
             req.refund_items.as_deref(),
             &req.tender_type,
             &req.reason,
-            &req.actor_name,
-            req.approved_by_name.as_deref(),
-            Utc::now().timestamp(),
+            &actor.display_label(),
+            approver.as_deref(),
+            now_ts,
         )
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
@@ -720,11 +1013,13 @@ pub(crate) async fn local_print_invoice_thermal(
     Path(id): Path<String>,
     body: Option<Json<PrintInvoiceReq>>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_any_perm(&actor, &["pos.settle", "pos.reprint"])?;
     let open_drawer = body.map(|b| b.open_drawer).unwrap_or(false);
     let out = state
         .db
-        .print_invoice_thermal(&id, open_drawer, Utc::now().timestamp())
+        .print_invoice_thermal(&id, open_drawer, now_ts)
         .map_err(bad_req)?;
     state.emit_local("PRINT_QUEUE_UPDATED");
     Ok(Json(out))
@@ -740,8 +1035,9 @@ pub(crate) async fn local_upsert_reservation(
     headers: HeaderMap,
     Json(req): Json<UpsertBookingReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
     let now = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now)?;
+    require_perm(&actor, "reservations.manage")?;
     let out = state
         .db
         .upsert_reservation(&UpsertBookingInput {
@@ -766,10 +1062,12 @@ pub(crate) async fn local_reservation_status(
     Path(id): Path<String>,
     Json(req): Json<StatusReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "reservations.manage")?;
     let out = state
         .db
-        .update_reservation_status(&id, &req.status, req.table_id.as_deref(), Utc::now().timestamp())
+        .update_reservation_status(&id, &req.status, req.table_id.as_deref(), now_ts)
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
     Ok(Json(out))
@@ -785,7 +1083,9 @@ pub(crate) async fn local_upsert_waitlist(
     headers: HeaderMap,
     Json(req): Json<UpsertBookingReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "reservations.manage")?;
     let out = state
         .db
         .upsert_waitlist(&UpsertBookingInput {
@@ -797,7 +1097,7 @@ pub(crate) async fn local_upsert_waitlist(
             table_id: req.table_id.as_deref(),
             status: req.status.as_deref(),
             notes: &req.notes,
-            now_ts: Utc::now().timestamp(),
+            now_ts,
         })
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
@@ -810,10 +1110,12 @@ pub(crate) async fn local_waitlist_status(
     Path(id): Path<String>,
     Json(req): Json<StatusReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "reservations.manage")?;
     let out = state
         .db
-        .update_waitlist_status(&id, &req.status, req.table_id.as_deref(), Utc::now().timestamp())
+        .update_waitlist_status(&id, &req.status, req.table_id.as_deref(), now_ts)
         .map_err(bad_req)?;
     state.emit_local("POS_UPDATED");
     Ok(Json(out))

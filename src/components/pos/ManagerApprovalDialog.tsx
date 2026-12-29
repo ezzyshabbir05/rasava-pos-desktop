@@ -5,14 +5,22 @@ import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { FormLayout } from '@astryxdesign/core/FormLayout';
 import { HStack, Layout, LayoutContent, LayoutFooter, VStack } from '@astryxdesign/core/Layout';
 import { TextInput } from '@astryxdesign/core/TextInput';
+import type { PermissionCode } from '../../lib/permissions';
+
+export interface ManagerApprovalResult {
+  approvalToken: string;
+  approverLabel: string;
+}
 
 export interface ManagerApprovalDialogProps {
   isOpen: boolean;
   title?: string;
   subtitle?: string;
-  requiredPermission?: string;
+  requiredPermission: PermissionCode;
+  requestedAmountMinor?: number;
+  requestedBps?: number;
   onClose: () => void;
-  onApproved: (approverName: string) => void;
+  onApproved: (result: ManagerApprovalResult) => void;
 }
 
 export function ManagerApprovalDialog({
@@ -20,6 +28,8 @@ export function ManagerApprovalDialog({
   title = 'Manager Approval Required',
   subtitle = 'Enter an authorized Manager or Owner username and password to continue.',
   requiredPermission,
+  requestedAmountMinor,
+  requestedBps,
   onClose,
   onApproved,
 }: ManagerApprovalDialogProps) {
@@ -36,24 +46,30 @@ export function ManagerApprovalDialog({
     setBusy(true);
     setError(null);
     try {
-      const res = await electron.bridge<{ name: string; role_name: string }>(
-        '/local/staff/verify-approval',
-        {
-          method: 'POST',
-          body: {
-            username: username.trim(),
-            password,
-            required_permission: requiredPermission,
-          },
+      const res = await electron.bridge<{
+        approval_token: string;
+        name: string;
+        role_name: string;
+      }>('/local/staff/verify-approval', {
+        method: 'POST',
+        body: {
+          username: username.trim(),
+          password,
+          required_permission: requiredPermission,
+          requested_amount_minor: requestedAmountMinor,
+          requested_bps: requestedBps,
         },
-      );
-      if (!res.ok || !res.data) {
+      });
+      if (!res.ok || !res.data?.approval_token) {
         setError(res.error?.message || 'Credentials not authorized for this action.');
         return;
       }
       setUsername('');
       setPassword('');
-      onApproved(`${res.data.name} (${res.data.role_name})`);
+      onApproved({
+        approvalToken: res.data.approval_token,
+        approverLabel: `${res.data.name} (${res.data.role_name})`,
+      });
     } finally {
       setBusy(false);
     }

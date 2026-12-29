@@ -33,6 +33,11 @@ import {
   type OrderSummary,
 } from '../../lib/pos-types.ts';
 import {
+  hasPermission,
+  type PermissionCode,
+  type StaffSession,
+} from '../../lib/permissions.ts';
+import {
   getChannelLabel,
   getInvoiceStatusDisplay,
   getOrderStatusDisplay,
@@ -54,8 +59,7 @@ export function OrdersBillingPage({
   actorName,
   outletName,
   gstin,
-  requirePinForReprint = false,
-  requirePinForCancel = false,
+  session,
   onOpenOrder,
   onNewChannelOrder,
   onRefresh,
@@ -73,8 +77,7 @@ export function OrdersBillingPage({
   actorName: string;
   outletName: string;
   gstin?: string | null;
-  requirePinForReprint?: boolean;
-  requirePinForCancel?: boolean;
+  session: StaffSession | null;
   onOpenOrder: (orderId: string) => void;
   onNewChannelOrder: (channel: 'TAKEAWAY' | 'DELIVERY') => void;
   onRefresh: () => void;
@@ -97,7 +100,11 @@ export function OrdersBillingPage({
   const [cancelInv, setCancelInv] = useState<InvoiceRecord | null>(null);
   const [cancelReason, setCancelReason] = useState('');
   const [cancelBusy, setCancelBusy] = useState(false);
-  const [pinAction, setPinAction] = useState<{ title: string; run: (approver: string) => Promise<void> } | null>(null);
+  const [pinAction, setPinAction] = useState<{
+    title: string;
+    requiredPermission: PermissionCode;
+    run: (approvalToken: string) => Promise<void>;
+  } | null>(null);
 
   const loadInvoices = useCallback(async () => {
     if (!electron) return;
@@ -118,7 +125,7 @@ export function OrdersBillingPage({
     [electron],
   );
 
-  async function runReprint(inv: InvoiceRecord, approver?: string) {
+  async function runReprint(inv: InvoiceRecord, approvalToken?: string) {
     if (!electron) return;
     const r = await electron.bridge<{
       is_reprint: boolean;
@@ -126,7 +133,7 @@ export function OrdersBillingPage({
       original_printed_at: number | null;
     }>(`/local/invoices/${inv.id}/reprint`, {
       method: 'POST',
-      body: { actor_name: actorName, approved_by_name: approver },
+      body: { approval_token: approvalToken },
     });
     if (!r.ok || !r.data) {
       toast({ type: 'error', body: r.error?.message || 'Reprint failed' });
@@ -141,13 +148,13 @@ export function OrdersBillingPage({
     if (drawerOrder) void openOrderDrawer(drawerOrder.id);
   }
 
-  async function runCancelInvoice(inv: InvoiceRecord, reason: string, approver?: string) {
+  async function runCancelInvoice(inv: InvoiceRecord, reason: string, approvalToken?: string) {
     if (!electron) return;
     setCancelBusy(true);
     try {
       const res = await electron.bridge(`/local/invoices/${inv.id}/cancel`, {
         method: 'POST',
-        body: { reason: reason.trim() || 'Cancelled by cashier', actor_name: actorName, approved_by_name: approver },
+        body: { reason: reason.trim() || 'Cancelled by cashier', approval_token: approvalToken },
       });
       if (!res.ok) {
         toast({ type: 'error', body: res.error?.message || 'Cancel failed' });
@@ -313,10 +320,14 @@ export function OrdersBillingPage({
             variant="ghost"
             icon={<Icon icon={Printer} size="sm" />}
             onClick={() => {
-              if (requirePinForReprint && Boolean(i.original_printed_at)) {
+              const canPrint = !i.original_printed_at
+                ? hasPermission(session, 'pos.settle') || hasPermission(session, 'pos.reprint')
+                : hasPermission(session, 'pos.reprint');
+              if (!canPrint) {
                 setPinAction({
                   title: `Authorize Reprint (${i.invoice_number})`,
-                  run: (approver) => runReprint(i, approver),
+                  requiredPermission: 'pos.reprint',
+                  run: (token) => runReprint(i, token),
                 });
               } else {
                 void runReprint(i);
@@ -554,10 +565,14 @@ export function OrdersBillingPage({
                               variant="ghost"
                               icon={<Icon icon={Printer} size="sm" />}
                               onClick={() => {
-                                if (requirePinForReprint && Boolean(inv.original_printed_at)) {
+                                const canPrint = !inv.original_printed_at
+                                  ? hasPermission(session, 'pos.settle') || hasPermission(session, 'pos.reprint')
+                                  : hasPermission(session, 'pos.reprint');
+                                if (!canPrint) {
                                   setPinAction({
                                     title: `Authorize Reprint (${inv.invoice_number})`,
-                                    run: (approver) => runReprint(inv, approver),
+                                    requiredPermission: 'pos.reprint',
+                                    run: (token) => runReprint(inv, token),
                                   });
                                 } else {
                                   void runReprint(inv);
@@ -634,13 +649,14 @@ export function OrdersBillingPage({
         isSubmitDisabled={cancelReason.trim().length < 2}
         onSubmit={() => {
           if (!cancelInv) return;
-          if (requirePinForCancel) {
+          if (!hasPermission(session, 'pos.cancel_bill')) {
             const target = cancelInv;
             const reason = cancelReason;
             setCancelInv(null);
             setPinAction({
               title: `Authorize Cancel (${target.invoice_number})`,
-              run: (approver) => runCancelInvoice(target, reason, approver),
+              requiredPermission: 'pos.cancel_bill',
+              run: (token) => runCancelInvoice(target, reason, token),
             });
             return;
           }
@@ -668,35 +684,49 @@ export function OrdersBillingPage({
         onClose={() => setRefundInv(null)}
         onConfirm={async (payload) => {
           if (!electron || !refundInv) return;
-          setRefundBusy(true);
-          try {
-            const res = await electron.bridge(`/local/invoices/${refundInv.id}/refund`, {
-              method: 'POST',
-              body: { ...payload, actor_name: actorName },
-            });
-            if (!res.ok) {
-              toast({ type: 'error', body: res.error?.message || 'Refund failed' });
-              return;
+          const target = refundInv;
+          const runRefund = async (approvalToken?: string) => {
+            setRefundBusy(true);
+            try {
+              const res = await electron.bridge(`/local/invoices/${target.id}/refund`, {
+                method: 'POST',
+                body: { ...payload, approval_token: approvalToken },
+              });
+              if (!res.ok) {
+                toast({ type: 'error', body: res.error?.message || 'Refund failed' });
+                return;
+              }
+              setRefundInv(null);
+              await loadInvoices();
+              if (drawerOrder) void openOrderDrawer(drawerOrder.id);
+              onRefresh();
+              toast({ type: 'info', body: 'Credit note issued & queued for Cloud sync.' });
+            } finally {
+              setRefundBusy(false);
             }
+          };
+          if (!hasPermission(session, 'pos.refund')) {
             setRefundInv(null);
-            await loadInvoices();
-            if (drawerOrder) void openOrderDrawer(drawerOrder.id);
-            onRefresh();
-            toast({ type: 'info', body: 'Credit note issued & queued for Cloud sync.' });
-          } finally {
-            setRefundBusy(false);
+            setPinAction({
+              title: `Authorize Refund (${target.invoice_number})`,
+              requiredPermission: 'pos.refund',
+              run: runRefund,
+            });
+            return;
           }
+          await runRefund();
         }}
       />
 
       <ManagerApprovalDialog
         isOpen={Boolean(pinAction)}
         title={pinAction?.title}
+        requiredPermission={pinAction?.requiredPermission ?? 'pos.reprint'}
         onClose={() => setPinAction(null)}
-        onApproved={(approver) => {
+        onApproved={(res) => {
           const fn = pinAction?.run;
           setPinAction(null);
-          if (fn) void fn(approver);
+          if (fn) void fn(res.approvalToken);
         }}
       />
     </VStack>

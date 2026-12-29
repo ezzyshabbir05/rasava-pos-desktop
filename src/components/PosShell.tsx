@@ -45,6 +45,7 @@ import { WindowTitleBar } from './WindowTitleBar.tsx';
 import { useThemeMode } from '../lib/theme.tsx';
 import {
   hasAnyPermission,
+  hasPermission,
   NAV_GROUP_LABELS,
   ROUTE_MANIFEST,
   type NavGroupId,
@@ -240,9 +241,13 @@ function UserFooterMenu({
           label={mode === 'dark' ? 'Light Mode' : 'Dark Mode'}
           onClick={toggleMode}
         />
-        <DropdownMenuItem icon={Settings} label="Settings" onClick={() => onSelectRoute('settings')} />
+        {hasPermission(session, 'settings.manage') && (
+          <DropdownMenuItem icon={Settings} label="Settings" onClick={() => onSelectRoute('settings')} />
+        )}
         <DropdownMenuDivider />
-        <DropdownMenuItem icon={Unlink} label="Unlink terminal" variant="destructive" onClick={onOpenUnlink} />
+        {hasPermission(session, 'settings.manage') && (
+          <DropdownMenuItem icon={Unlink} label="Unlink terminal" variant="destructive" onClick={onOpenUnlink} />
+        )}
         {session && (
           <DropdownMenuItem icon={LogOut} label="Sign out" onClick={onLoggedOut} />
         )}
@@ -418,14 +423,16 @@ export function PosShell({
                 title={`${failedPrintJobsCount} failed print job(s)`}
                 description="Check printer power or connection in Settings."
                 endContent={
-                  <HStack gap={1.5}>
-                    {onRetryPrintJobs && (
-                      <Button label="Retry All" size="sm" variant="secondary" clickAction={onRetryPrintJobs} />
-                    )}
-                    {onDismissPrintJobs && (
-                      <Button label="Dismiss" size="sm" variant="ghost" clickAction={onDismissPrintJobs} />
-                    )}
-                  </HStack>
+                  hasPermission(session, 'settings.manage') ? (
+                    <HStack gap={1.5}>
+                      {onRetryPrintJobs && (
+                        <Button label="Retry All" size="sm" variant="secondary" clickAction={onRetryPrintJobs} />
+                      )}
+                      {onDismissPrintJobs && (
+                        <Button label="Dismiss" size="sm" variant="ghost" clickAction={onDismissPrintJobs} />
+                      )}
+                    </HStack>
+                  ) : undefined
                 }
               />
             )}
@@ -443,7 +450,11 @@ export function PosShell({
       sideNav={
         <SideNav
           collapsible={{ defaultIsCollapsed: false }}
-          topContent={<CreateOrderButton onSelectRoute={onSelectRoute} onNewOrder={onNewOrder} />}
+          topContent={
+            hasPermission(session, 'pos.order') ? (
+              <CreateOrderButton onSelectRoute={onSelectRoute} onNewOrder={onNewOrder} />
+            ) : undefined
+          }
           footerIcons={
             <UserFooterMenu
               outletName={outletName}

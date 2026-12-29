@@ -20,9 +20,11 @@ import {
 } from './components/SecondaryTerminalView.tsx';
 import { PosShell } from './components/PosShell.tsx';
 import { ReportsPage } from './components/ReportsPage.tsx';
+import { SeatTableDialog } from './components/SeatTableDialog.tsx';
 import { SettingsPage } from './components/SettingsPage.tsx';
-import { SetupLinkedScreen, SetupRequiredScreen } from './components/SetupRequiredScreen.tsx';
+import { SetupLinkedScreen } from './components/SetupRequiredScreen.tsx';
 import { StaffLoginPage } from './components/StaffLoginPage.tsx';
+import type { LocalDiningTable } from './components/TableCard.tsx';
 import { TablesPage, type LocalFloorplanPayload } from './components/TablesPage.tsx';
 import { TerminalLockScreen } from './components/TerminalLockScreen.tsx';
 import { WorkspaceHeader } from './components/WorkspaceHeader.tsx';
@@ -40,13 +42,20 @@ import type {
 } from './lib/bridge-types.ts';
 import {
   EMPTY_LOCAL_MENU,
+  makeDraftOrder,
   type CustomerDto,
   type LocalMenuPayload,
   type OrderDetail,
   type PosOverviewState,
+  type TableSession,
 } from './lib/pos-types.ts';
 import { formatUnixIST } from './lib/format.ts';
-import type { StaffSession, WorkspaceRouteId } from './lib/permissions.ts';
+import {
+  firstAllowedRoute,
+  isRouteAllowed,
+  type StaffSession,
+  type WorkspaceRouteId,
+} from './lib/permissions.ts';
 import type { BridgeLifecycleState, DesktopSettings } from './vite-env.d.ts';
 
 const ROUTE_TITLES: Record<WorkspaceRouteId, string> = {
@@ -63,6 +72,7 @@ const ROUTE_TITLES: Record<WorkspaceRouteId, string> = {
 
 const EMPTY_POS_STATE: PosOverviewState = {
   orders: [],
+  table_sessions: [],
   running_kots_count: 0,
   outbox: { pending: 0, synced: 0, quarantined: 0 },
 };
@@ -101,6 +111,7 @@ export default function App() {
   const [posState, setPosState] = useState<PosOverviewState>(EMPTY_POS_STATE);
   const [customers, setCustomers] = useState<CustomerDto[]>([]);
   const [activeOrder, setActiveOrder] = useState<OrderDetail | null>(null);
+  const [seatDialogTable, setSeatDialogTable] = useState<LocalDiningTable | null>(null);
   const [failedPrintJobs, setFailedPrintJobs] = useState(0);
   const [staffSession, setStaffSession] = useState<StaffSession | null>(null);
   const [route, setRoute] = useState<WorkspaceRouteId>('tables');
@@ -128,7 +139,6 @@ export default function App() {
   const [pairingExpired, setPairingExpired] = useState(false);
   const [justLinked, setJustLinked] = useState(false);
   const pairReqSeqRef = useRef(0);
-  const autoCheckBusyRef = useRef(false);
   const [appVersion, setAppVersion] = useState('0.1.0');
   const [osInfo, setOsInfo] = useState('');
   const [confirmUnlink, setConfirmUnlink] = useState(false);
@@ -182,6 +192,9 @@ export default function App() {
             });
             if (restored.ok && restored.data) {
               setStaffSession(restored.data);
+              setRoute((prev) =>
+                isRouteAllowed(restored.data, prev) ? prev : firstAllowedRoute(restored.data) ?? 'tables',
+              );
             } else {
               saveStaffSessionToken(null);
             }
@@ -204,7 +217,30 @@ export default function App() {
       if (ev.type === 'STATION_REVOKED') {
         saveStaffSessionToken(null);
         setStaffSession(null);
+        setActiveOrder(null);
         toast({ type: 'error', body: 'This Master Station was revoked or transferred.' });
+      }
+      if (ev.type === 'STAFF_UPDATED' || ev.type === 'CONFIG_UPDATED') {
+        const tok = readStaffSessionToken();
+        if (tok) {
+          void electron
+            .bridge<StaffSession>('/local/staff/restore', { method: 'POST', body: { token: tok } })
+            .then((restored) => {
+              if (!restored.ok || !restored.data) {
+                saveStaffSessionToken(null);
+                setStaffSession(null);
+                setActiveOrder(null);
+                toast({ type: 'error', body: 'Your staff account was deactivated or updated. Sign in again.' });
+                return;
+              }
+              setStaffSession(restored.data);
+              setRoute((prev) => {
+                if (isRouteAllowed(restored.data, prev)) return prev;
+                setActiveOrder(null);
+                return firstAllowedRoute(restored.data) ?? 'tables';
+              });
+            });
+        }
       }
     });
     const handleOnline = () => {
@@ -341,22 +377,6 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [electron, pairingSession, status?.paired, pairingExpired, pollPairingOnce]);
 
-  const handleAutoCheckSetup = useCallback(() => {
-    if (!electron || autoCheckBusyRef.current) return;
-    autoCheckBusyRef.current = true;
-    void electron
-      .bridge<LocalStatus>('/local/sync', { method: 'POST' })
-      .then((res) => {
-        if (res.ok && res.data?.online !== false) {
-          return loadAll();
-        }
-        return undefined;
-      })
-      .finally(() => {
-        autoCheckBusyRef.current = false;
-      });
-  }, [electron, loadAll]);
-
   async function handleSyncNow(forceFull = false) {
     if (!electron) return;
     setSyncBusy(true);
@@ -429,22 +449,51 @@ export default function App() {
     }
   }
 
-  async function handleStartOrder(channel: 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY', tableId?: string) {
-    if (!electron) return;
-    const res = await electron.bridge<OrderDetail>('/local/orders', {
-      method: 'POST',
-      body: {
-        order_channel_code: channel,
-        table_id: tableId ?? null,
-        actor_name: staffSession?.name || status?.device?.device_name || 'Cashier',
-      },
-    });
-    if (!res.ok || !res.data) {
-      toast({ type: 'error', body: res.error?.message || 'Could not start order' });
+  async function handleStartOrder(
+    channel: 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY',
+    table?: LocalDiningTable | null,
+    session?: TableSession | null,
+  ) {
+    // Lazy order creation: open a local draft workspace; POST /local/orders fires on first item added.
+    setActiveOrder(
+      makeDraftOrder({
+        channel,
+        table: table ? { id: table.id, table_code: table.table_code } : null,
+        session: session ?? null,
+        actorName: staffSession?.name || status?.device?.device_name || 'Cashier',
+      }),
+    );
+    setRoute('orders');
+  }
+
+  async function handleSelectTable(table: LocalDiningTable) {
+    const activeOrd = posState.orders.find(
+      (o) => o.table_id === table.id && ['OPEN', 'BILLED', 'HOLD'].includes(o.status),
+    );
+    if (activeOrd) {
+      await handleOpenOrder(activeOrd.id);
       return;
     }
-    setActiveOrder(res.data);
-    setRoute('orders');
+    const existingSession = posState.table_sessions.find((s) => s.table_id === table.id);
+    if (existingSession) {
+      // Occupied (seated) table -> always open order punching screen directly.
+      await handleStartOrder('DINE_IN', table, existingSession);
+      return;
+    }
+    // Vacant table -> open optional guest name & mobile seating dialog.
+    setSeatDialogTable(table);
+  }
+
+  async function handleReleaseTable(table: LocalDiningTable) {
+    if (!electron) return;
+    const res = await electron.bridge<{ ok: boolean }>(`/local/tables/${table.id}/release`, {
+      method: 'POST',
+    });
+    if (!res.ok) {
+      toast({ type: 'error', body: res.error?.message || 'Could not release table' });
+      return;
+    }
+    toast({ type: 'info', body: `Table ${table.table_code} released.` });
     void loadAll();
   }
 
@@ -600,27 +649,8 @@ export default function App() {
     );
   }
 
-  // Never expose PosShell without at least one synced staff user AND an authenticated staff session.
-  // Menu items and floorplan tables are optional at pairing time (exact Petpooja behavior).
   const staffCount = status.staff_count ?? 0;
   const menuCount = status.menu_count ?? menu.items.length;
-  if (staffCount === 0) {
-    return (
-      <>
-        <SetupRequiredScreen
-          outletName={outlet.trade_name}
-          deviceCode={device.device_code}
-          staffCount={staffCount}
-          menuCount={menuCount}
-          syncBusy={syncBusy}
-          onSyncNow={() => void handleSyncNow(false)}
-          onAutoCheck={handleAutoCheckSetup}
-          onOpenUnlink={() => setConfirmUnlink(true)}
-        />
-        {unlinkDialog}
-      </>
-    );
-  }
 
   if (justLinked) {
     return (
@@ -642,7 +672,8 @@ export default function App() {
         onLoggedIn={(sess) => {
           saveStaffSessionToken(sess.token);
           setStaffSession(sess);
-          setRoute('tables');
+          setActiveOrder(null);
+          setRoute(firstAllowedRoute(sess) ?? 'tables');
         }}
       />
     );
@@ -688,6 +719,10 @@ export default function App() {
       onSessionChanged={(next) => {
         saveStaffSessionToken(next.token);
         setStaffSession(next);
+        if (!isRouteAllowed(next, route)) {
+          setActiveOrder(null);
+          setRoute(firstAllowedRoute(next) ?? 'tables');
+        }
       }}
       onLoggedOut={() => void handleLogoutStaff()}
     >
@@ -703,9 +738,7 @@ export default function App() {
           actorName={actorName}
           outletName={outlet.trade_name}
           gstin={outlet.gstin}
-          requirePinForCancel={Boolean(config?.outlet_settings?.require_approval_for_cancel)}
-          requirePinForReprint={Boolean(config?.outlet_settings?.require_approval_for_reprint)}
-          requirePinForDiscountBps={config?.outlet_settings?.max_self_discount_bps ?? 0}
+          session={staffSession}
           onOrderUpdated={(next) => {
             setActiveOrder(next);
             void loadAll();
@@ -748,7 +781,10 @@ export default function App() {
               <TablesPage
                 floorplan={floorplan}
                 orders={posState.orders}
-                onSelectTable={(t) => void handleStartOrder('DINE_IN', t.id)}
+                tableSessions={posState.table_sessions}
+                onSelectTable={(t) => void handleSelectTable(t)}
+                onEditGuest={(t) => setSeatDialogTable(t)}
+                onReleaseTable={(t) => void handleReleaseTable(t)}
               />
             )}
 
@@ -760,8 +796,7 @@ export default function App() {
                 actorName={actorName}
                 outletName={outlet.trade_name}
                 gstin={outlet.gstin}
-                requirePinForReprint={Boolean(config?.outlet_settings?.require_approval_for_reprint)}
-                requirePinForCancel={Boolean(config?.outlet_settings?.require_approval_for_cancel)}
+                session={staffSession}
                 onOpenOrder={(id) => void handleOpenOrder(id)}
                 onNewChannelOrder={(ch) => void handleStartOrder(ch)}
                 onRefresh={() => void loadAll()}
@@ -806,6 +841,32 @@ export default function App() {
         }
       />
       )}
+
+      <SeatTableDialog
+        table={seatDialogTable}
+        session={
+          seatDialogTable
+            ? posState.table_sessions.find((s) => s.table_id === seatDialogTable.id) ?? null
+            : null
+        }
+        customers={customers}
+        onClose={() => setSeatDialogTable(null)}
+        onSeated={() => {
+          setSeatDialogTable(null);
+          void loadAll();
+          toast({ type: 'info', body: 'Guests seated on table.' });
+        }}
+        onSeatAndOrder={(table, sess) => {
+          setSeatDialogTable(null);
+          void loadAll();
+          void handleStartOrder('DINE_IN', table, sess);
+        }}
+        onReleased={() => {
+          setSeatDialogTable(null);
+          void loadAll();
+          toast({ type: 'info', body: 'Table released.' });
+        }}
+      />
 
       {unlinkDialog}
     </PosShell>

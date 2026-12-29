@@ -4,13 +4,172 @@ use serde_json::{json, Value};
 
 use super::{
     load_kot_snapshot_tx, load_order_detail_tx, modifier_delta_sum, next_seq, record_pos_audit_tx,
-    resolve_item_price, resolve_outlet_tax_config, snapshot_order_to_outbox, total_tax_bps,
+    resolve_item_price, snapshot_order_to_outbox,
     AddOrderItemInput, AuditEventInput, CompItemInput, CreateOrderInput, OrderGuestInput,
-    VoidItemInput,
+    SeatTableInput, VoidItemInput,
 };
 use crate::db::{enqueue_outbox_tx, new_uuid, LocalDb};
 
 impl LocalDb {
+    pub fn list_table_sessions(&self) -> Vec<Value> {
+        let conn = self.conn();
+        conn.prepare(
+            "SELECT table_id, customer_id, guest_name, guest_phone, party_size, waiter_name, notes, active_order_id, seated_at, updated_at FROM table_sessions ORDER BY seated_at ASC",
+        )
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                Ok(json!({
+                    "table_id": r.get::<_, String>(0)?,
+                    "customer_id": r.get::<_, Option<String>>(1)?,
+                    "guest_name": r.get::<_, String>(2)?,
+                    "guest_phone": r.get::<_, String>(3)?,
+                    "party_size": r.get::<_, i64>(4)?,
+                    "waiter_name": r.get::<_, String>(5)?,
+                    "notes": r.get::<_, String>(6)?,
+                    "active_order_id": r.get::<_, Option<String>>(7)?,
+                    "seated_at": r.get::<_, i64>(8)?,
+                    "updated_at": r.get::<_, i64>(9)?,
+                }))
+            })
+            .ok()
+            .map(|rows| rows.filter_map(|x| x.ok()).collect())
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn seat_table(&self, input: &SeatTableInput<'_>) -> Result<Value> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let _exists: String = tx
+            .query_row(
+                "SELECT id FROM dining_tables WHERE id = ?1 AND is_active = 1",
+                params![input.table_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| anyhow!("Table not found"))?;
+
+        let active_order_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM orders WHERE table_id = ?1 AND status IN ('OPEN', 'BILLED', 'HOLD') ORDER BY updated_at DESC LIMIT 1",
+                params![input.table_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let party_size = input.party_size.clamp(1, 50);
+        let guest_name = input.guest_name.trim();
+        let guest_phone = input.guest_phone.trim();
+        let waiter_name = input.waiter_name.trim();
+        let notes = input.notes.trim();
+
+        tx.execute(
+            r#"
+            INSERT INTO table_sessions (table_id, customer_id, guest_name, guest_phone, party_size, waiter_name, notes, active_order_id, seated_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+            ON CONFLICT(table_id) DO UPDATE SET
+              customer_id = excluded.customer_id,
+              guest_name = excluded.guest_name,
+              guest_phone = excluded.guest_phone,
+              party_size = excluded.party_size,
+              waiter_name = excluded.waiter_name,
+              notes = excluded.notes,
+              active_order_id = COALESCE(excluded.active_order_id, table_sessions.active_order_id),
+              updated_at = excluded.updated_at
+            "#,
+            params![
+                input.table_id, input.customer_id, guest_name, guest_phone,
+                party_size, waiter_name, notes, active_order_id, input.now_ts,
+            ],
+        )?;
+
+        if let Some(ref oid) = active_order_id {
+            tx.execute(
+                "UPDATE orders SET customer_id = ?2, guest_name = ?3, guest_phone = ?4, notes = ?5, updated_at = ?6 WHERE id = ?1",
+                params![oid, input.customer_id, guest_name, guest_phone, notes, input.now_ts],
+            )?;
+            snapshot_order_to_outbox(&tx, oid, input.now_ts)?;
+        }
+
+        let out = tx.query_row(
+            "SELECT table_id, customer_id, guest_name, guest_phone, party_size, waiter_name, notes, active_order_id, seated_at, updated_at FROM table_sessions WHERE table_id = ?1",
+            params![input.table_id],
+            |r| {
+                Ok(json!({
+                    "table_id": r.get::<_, String>(0)?,
+                    "customer_id": r.get::<_, Option<String>>(1)?,
+                    "guest_name": r.get::<_, String>(2)?,
+                    "guest_phone": r.get::<_, String>(3)?,
+                    "party_size": r.get::<_, i64>(4)?,
+                    "waiter_name": r.get::<_, String>(5)?,
+                    "notes": r.get::<_, String>(6)?,
+                    "active_order_id": r.get::<_, Option<String>>(7)?,
+                    "seated_at": r.get::<_, i64>(8)?,
+                    "updated_at": r.get::<_, i64>(9)?,
+                }))
+            },
+        )?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub fn release_table(&self, table_id: &str) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let active_order: Option<String> = tx
+            .query_row(
+                "SELECT id FROM orders WHERE table_id = ?1 AND status IN ('OPEN', 'BILLED', 'HOLD') LIMIT 1",
+                params![table_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active_order.is_some() {
+            return Err(anyhow!("Cannot release a table with an active order. Cancel or settle the order first."));
+        }
+        tx.execute("DELETE FROM table_sessions WHERE table_id = ?1", params![table_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn move_table_session(&self, from_table_id: &str, to_table_id: &str, now_ts: i64) -> Result<()> {
+        if from_table_id == to_table_id {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let target_exists: Option<String> = tx
+            .query_row("SELECT id FROM dining_tables WHERE id = ?1 AND is_active = 1", params![to_table_id], |r| r.get(0))
+            .optional()?;
+        if target_exists.is_none() {
+            return Err(anyhow!("Target table not found"));
+        }
+        let target_order: Option<String> = tx
+            .query_row("SELECT id FROM orders WHERE table_id = ?1 AND status IN ('OPEN', 'BILLED', 'HOLD') LIMIT 1", params![to_table_id], |r| r.get(0))
+            .optional()?;
+        let target_session: Option<String> = tx
+            .query_row("SELECT table_id FROM table_sessions WHERE table_id = ?1", params![to_table_id], |r| r.get(0))
+            .optional()?;
+        if target_order.is_some() || target_session.is_some() {
+            return Err(anyhow!("Target table is already occupied"));
+        }
+        let src_order: Option<String> = tx
+            .query_row("SELECT active_order_id FROM table_sessions WHERE table_id = ?1", params![from_table_id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        if src_order.is_some() {
+            return Err(anyhow!("Table has an active order. Move the order instead."));
+        }
+        let changed = tx.execute(
+            "UPDATE table_sessions SET table_id = ?2, updated_at = ?3 WHERE table_id = ?1",
+            params![from_table_id, to_table_id, now_ts],
+        )?;
+        if changed == 0 {
+            return Err(anyhow!("No seated session on source table"));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn create_or_get_order(&self, input: &CreateOrderInput<'_>) -> Result<Value> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -35,18 +194,59 @@ impl LocalDb {
             None
         };
 
+        // Inherit guest details from table_sessions when opening an order on a seated table.
+        let mut eff_customer_id: Option<String> = input.customer_id.map(str::to_string);
+        let mut eff_guest_name = input.guest_name.trim().to_string();
+        let mut eff_guest_phone = input.guest_phone.trim().to_string();
+        let mut eff_notes = String::new();
+        if let Some(tid) = input.table_id
+            && let Some((scid, sname, sphone, snotes)) = tx
+                .query_row(
+                    "SELECT customer_id, guest_name, guest_phone, notes FROM table_sessions WHERE table_id = ?1",
+                    params![tid],
+                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+                )
+                .optional()?
+        {
+            if eff_customer_id.is_none() {
+                eff_customer_id = scid;
+            }
+            if eff_guest_name.is_empty() {
+                eff_guest_name = sname;
+            }
+            if eff_guest_phone.is_empty() {
+                eff_guest_phone = sphone;
+            }
+            eff_notes = snotes;
+        }
+
         let seq = next_seq(&tx, "order")?;
         let order_id = new_uuid();
         let order_number = format!("ORD-{seq:04}");
         let status = if input.hold { "HOLD" } else { "OPEN" };
         tx.execute(
-            "INSERT INTO orders (id, order_number, order_channel_code, table_id, table_code, customer_id, guest_name, guest_phone, delivery_address, status, created_by_name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+            "INSERT INTO orders (id, order_number, order_channel_code, table_id, table_code, customer_id, guest_name, guest_phone, delivery_address, notes, status, created_by_name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
             params![
                 order_id, order_number, input.order_channel_code.to_ascii_uppercase(), input.table_id,
-                table_code, input.customer_id, input.guest_name.trim(), input.guest_phone.trim(),
-                input.delivery_address.trim(), status, input.actor_name, input.now_ts,
+                table_code, eff_customer_id, eff_guest_name, eff_guest_phone,
+                input.delivery_address.trim(), eff_notes, status, input.actor_name, input.now_ts,
             ],
         )?;
+        if let Some(tid) = input.table_id {
+            tx.execute(
+                r#"
+                INSERT INTO table_sessions (table_id, customer_id, guest_name, guest_phone, party_size, waiter_name, notes, active_order_id, seated_at, updated_at)
+                VALUES (?1, ?2, ?3, ?4, 2, ?5, ?6, ?7, ?8, ?8)
+                ON CONFLICT(table_id) DO UPDATE SET
+                  active_order_id = excluded.active_order_id,
+                  customer_id = COALESCE(excluded.customer_id, table_sessions.customer_id),
+                  guest_name = CASE WHEN excluded.guest_name != '' THEN excluded.guest_name ELSE table_sessions.guest_name END,
+                  guest_phone = CASE WHEN excluded.guest_phone != '' THEN excluded.guest_phone ELSE table_sessions.guest_phone END,
+                  updated_at = excluded.updated_at
+                "#,
+                params![tid, eff_customer_id, eff_guest_name, eff_guest_phone, input.actor_name, eff_notes, order_id, input.now_ts],
+            )?;
+        }
         snapshot_order_to_outbox(&tx, &order_id, input.now_ts)?;
         let out = load_order_detail_tx(&tx, &order_id)?;
         tx.commit()?;
@@ -72,8 +272,9 @@ impl LocalDb {
         }
 
         let section_id: Option<String> = if let Some(tid) = table_id.as_deref() {
-            tx.query_row("SELECT section_id FROM dining_tables WHERE id = ?1", params![tid], |r| r.get(0))
+            tx.query_row("SELECT section_id FROM dining_tables WHERE id = ?1", params![tid], |r| r.get::<_, Option<String>>(0))
                 .optional()?
+                .flatten()
         } else {
             None
         };
@@ -87,7 +288,7 @@ impl LocalDb {
             base_price_minor: i64,
             packing_charge_minor: i64,
             packing_charge_mode: String,
-            tax_group_id: Option<String>,
+            gst_rate_bps: i64,
             is_tax_inclusive: Option<i64>,
             has_variations: i64,
             has_variation_addons: i64,
@@ -100,7 +301,7 @@ impl LocalDb {
             .query_row(
                 r#"
                 SELECT name, category_name, item_type, dietary_type, kitchen_station, base_price_minor,
-                       packing_charge_minor, packing_charge_mode, tax_group_id,
+                       packing_charge_minor, packing_charge_mode, gst_rate_bps,
                        is_tax_inclusive, has_variations, has_variation_addons, is_discountable, is_open_price,
                        is_available
                 FROM menu_items WHERE id = ?1
@@ -116,7 +317,7 @@ impl LocalDb {
                         base_price_minor: r.get(5)?,
                         packing_charge_minor: r.get(6)?,
                         packing_charge_mode: r.get(7)?,
-                        tax_group_id: r.get(8)?,
+                        gst_rate_bps: r.get(8)?,
                         is_tax_inclusive: r.get(9)?,
                         has_variations: r.get(10)?,
                         has_variation_addons: r.get(11)?,
@@ -135,7 +336,7 @@ impl LocalDb {
         let mut variation_name: Option<String> = None;
         let mut default_price = item.base_price_minor;
         let mut packing_charge = item.packing_charge_minor;
-        let mut eff_tax_group_id = item.tax_group_id.clone();
+        let mut eff_gst_rate_bps = item.gst_rate_bps;
         let mut eff_station = item.kitchen_station.clone();
 
         if item.has_variations != 0 {
@@ -152,9 +353,9 @@ impl LocalDb {
             let Some(vid) = chosen_vid else {
                 return Err(anyhow!("Please select a variation for {}", item.name));
             };
-            let vrow: (String, i64, Option<i64>, Option<String>, Option<String>, i64) = tx
+            let vrow: (String, i64, Option<i64>, Option<i64>, Option<String>, i64) = tx
                 .query_row(
-                    "SELECT name, price_minor, packing_charge_minor, tax_group_id, kitchen_station, is_available FROM menu_item_variations WHERE id = ?1 AND menu_item_id = ?2 AND is_active = 1",
+                    "SELECT name, price_minor, packing_charge_minor, gst_rate_bps, kitchen_station, is_available FROM menu_item_variations WHERE id = ?1 AND menu_item_id = ?2 AND is_active = 1",
                     params![vid, input.item_id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
@@ -168,8 +369,8 @@ impl LocalDb {
             if let Some(p) = vrow.2 {
                 packing_charge = p;
             }
-            if vrow.3.is_some() {
-                eff_tax_group_id = vrow.3;
+            if let Some(bps) = vrow.3 {
+                eff_gst_rate_bps = bps;
             }
             if let Some(st) = vrow.4.filter(|s| !s.trim().is_empty()) {
                 eff_station = st;
@@ -329,8 +530,7 @@ impl LocalDb {
             resolve_item_price(&tx, input.item_id, variation_id.as_deref(), default_price, section_id.as_deref(), &order_channel_code)
         };
         let unit_price = (base_price + modifier_delta_sum(&mods_val)).max(0);
-        let (_, _, _, tax_groups) = resolve_outlet_tax_config(&tx);
-        let (tax_bps, _) = total_tax_bps(&tax_groups, eff_tax_group_id.as_deref());
+        let tax_bps = eff_gst_rate_bps;
         let qty_th = input.quantity_thousandths.max(1);
         let mods_str = mods_val.to_string();
 
@@ -356,15 +556,15 @@ impl LocalDb {
                 INSERT INTO order_items
                   (id, order_id, menu_item_id, menu_item_variation_id, variation_name, item_name, category_name,
                    dietary_type, kitchen_station, unit_price_minor, packing_charge_minor,
-                   packing_charge_mode, quantity_thousandths, tax_group_id, tax_rate_bps,
+                   packing_charge_mode, quantity_thousandths, tax_rate_bps,
                    is_tax_inclusive, is_discountable, selected_modifiers, note, kitchen_status,
                    created_at, updated_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, 'STAGED', ?20, ?20)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 'STAGED', ?19, ?19)
                 "#,
                 params![
                     new_uuid(), input.order_id, input.item_id, variation_id, variation_name,
                     item.name, item.category_name, item.dietary_type, eff_station, unit_price,
-                    packing_charge, item.packing_charge_mode, qty_th, eff_tax_group_id, tax_bps,
+                    packing_charge, item.packing_charge_mode, qty_th, tax_bps,
                     item.is_tax_inclusive, item.is_discountable, mods_str, input.note.trim(),
                     input.now_ts,
                 ],
@@ -590,6 +790,16 @@ impl LocalDb {
             "UPDATE orders SET customer_id = ?2, guest_name = ?3, guest_phone = ?4, delivery_address = ?5, notes = ?6, updated_at = ?7 WHERE id = ?1",
             params![input.order_id, input.customer_id, input.guest_name.trim(), input.guest_phone.trim(), input.delivery_address.trim(), input.notes.trim(), input.now_ts],
         )?;
+        let table_id: Option<String> = tx
+            .query_row("SELECT table_id FROM orders WHERE id = ?1", params![input.order_id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        if let Some(tid) = table_id {
+            tx.execute(
+                "UPDATE table_sessions SET customer_id = ?2, guest_name = ?3, guest_phone = ?4, notes = ?5, updated_at = ?6 WHERE table_id = ?1",
+                params![tid, input.customer_id, input.guest_name.trim(), input.guest_phone.trim(), input.notes.trim(), input.now_ts],
+            )?;
+        }
         snapshot_order_to_outbox(&tx, input.order_id, input.now_ts)?;
         let out = load_order_detail_tx(&tx, input.order_id)?;
         tx.commit()?;
@@ -614,8 +824,8 @@ impl LocalDb {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
 
-        let (old_table, order_channel_code): (Option<String>, String) = tx
-            .query_row("SELECT table_code, order_channel_code FROM orders WHERE id = ?1", params![order_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        let (old_table_id, old_table, order_channel_code): (Option<String>, Option<String>, String) = tx
+            .query_row("SELECT table_id, table_code, order_channel_code FROM orders WHERE id = ?1", params![order_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(|_| anyhow!("Order not found"))?;
         let occupied: Option<String> = tx
             .query_row(
@@ -624,10 +834,17 @@ impl LocalDb {
                 |r| r.get(0),
             )
             .optional()?;
-        if occupied.is_some() {
+        let seated_target: Option<String> = tx
+            .query_row(
+                "SELECT table_id FROM table_sessions WHERE table_id = ?1 AND (active_order_id IS NULL OR active_order_id != ?2)",
+                params![target_table_id, order_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if occupied.is_some() || seated_target.is_some() {
             return Err(anyhow!("Target table is already occupied"));
         }
-        let (target_code, target_section): (String, String) = tx
+        let (target_code, target_section): (String, Option<String>) = tx
             .query_row("SELECT table_code, section_id FROM dining_tables WHERE id = ?1", params![target_table_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(|_| anyhow!("Target table not found"))?;
 
@@ -635,6 +852,20 @@ impl LocalDb {
             "UPDATE orders SET table_id = ?2, table_code = ?3, updated_at = ?4 WHERE id = ?1",
             params![order_id, target_table_id, target_code, now_ts],
         )?;
+        if let Some(ref src_tid) = old_table_id {
+            if src_tid != target_table_id {
+                let moved = tx.execute(
+                    "UPDATE table_sessions SET table_id = ?2, updated_at = ?3 WHERE table_id = ?1",
+                    params![src_tid, target_table_id, now_ts],
+                )?;
+                if moved == 0 {
+                    tx.execute(
+                        "DELETE FROM table_sessions WHERE active_order_id = ?1 AND table_id != ?2",
+                        params![order_id, target_table_id],
+                    )?;
+                }
+            }
+        }
 
         let mut stmt = tx.prepare(
             "SELECT oi.id, oi.menu_item_id, oi.menu_item_variation_id, oi.selected_modifiers, COALESCE(iv.price_minor, mi.base_price_minor), mi.is_open_price FROM order_items oi JOIN menu_items mi ON mi.id = oi.menu_item_id LEFT JOIN menu_item_variations iv ON iv.id = oi.menu_item_variation_id WHERE oi.order_id = ?1 AND oi.invoiced_quantity_thousandths = 0 AND oi.kitchen_status != 'VOID'",
@@ -649,7 +880,7 @@ impl LocalDb {
                 continue;
             }
             let mods: Value = serde_json::from_str(&mods_raw).unwrap_or_else(|_| json!([]));
-            let area_price = resolve_item_price(&tx, &item_id, vid.as_deref(), base_eff, Some(&target_section), &order_channel_code);
+            let area_price = resolve_item_price(&tx, &item_id, vid.as_deref(), base_eff, target_section.as_deref(), &order_channel_code);
             let unit_price = (area_price + modifier_delta_sum(&mods)).max(0);
             tx.execute(
                 "UPDATE order_items SET unit_price_minor = ?2, updated_at = ?3 WHERE id = ?1",
@@ -822,6 +1053,10 @@ impl LocalDb {
             "UPDATE orders SET status = 'CANCELLED', merged_into_order_id = ?2, discount_minor = 0, charges_minor = 0, table_id = NULL, updated_at = ?3 WHERE id = ?1",
             params![source_order_id, target_order_id, now_ts],
         )?;
+        tx.execute(
+            "DELETE FROM table_sessions WHERE active_order_id = ?1",
+            params![source_order_id],
+        )?;
 
         record_pos_audit_tx(
             &tx,
@@ -910,15 +1145,15 @@ impl LocalDb {
             if *move_qty_th <= 0 {
                 continue;
             }
-            let row: (String, Option<String>, Option<String>, Option<String>, String, String, String, String, i64, i64, String, i64, i64, Option<String>, i64, Option<i64>, i64, String, String, i64, String) = tx
+            let row: (String, Option<String>, Option<String>, Option<String>, String, String, String, String, i64, i64, String, i64, i64, i64, Option<i64>, i64, String, String, i64, String) = tx
                 .query_row(
-                    "SELECT id, menu_item_id, menu_item_variation_id, variation_name, item_name, category_name, dietary_type, kitchen_station, unit_price_minor, packing_charge_minor, packing_charge_mode, quantity_thousandths, invoiced_quantity_thousandths, tax_group_id, tax_rate_bps, is_tax_inclusive, is_discountable, selected_modifiers, note, is_complimentary, kitchen_status FROM order_items WHERE id = ?1 AND order_id = ?2",
+                    "SELECT id, menu_item_id, menu_item_variation_id, variation_name, item_name, category_name, dietary_type, kitchen_station, unit_price_minor, packing_charge_minor, packing_charge_mode, quantity_thousandths, invoiced_quantity_thousandths, tax_rate_bps, is_tax_inclusive, is_discountable, selected_modifiers, note, is_complimentary, kitchen_status FROM order_items WHERE id = ?1 AND order_id = ?2",
                     params![item_id, source_order_id],
                     |r| Ok((
                         r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
                         r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
                         r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?,
-                        r.get(18)?, r.get(19)?, r.get(20)?,
+                        r.get(18)?, r.get(19)?,
                     )),
                 )
                 .map_err(|_| anyhow!("Order item not found on source order."))?;
@@ -926,7 +1161,7 @@ impl LocalDb {
             if *move_qty_th > unbilled {
                 return Err(anyhow!("Cannot transfer more than unbilled quantity for '{}'.", row.4));
             }
-            if row.20 == "VOID" {
+            if row.19 == "VOID" {
                 continue;
             }
             if *move_qty_th == row.11 && row.12 == 0 {
@@ -946,14 +1181,14 @@ impl LocalDb {
                       id, order_id, menu_item_id, menu_item_variation_id, variation_name, item_name,
                       category_name, dietary_type, kitchen_station, unit_price_minor, packing_charge_minor,
                       packing_charge_mode, quantity_thousandths, invoiced_quantity_thousandths,
-                      tax_group_id, tax_rate_bps, is_tax_inclusive, is_discountable, selected_modifiers,
+                      tax_rate_bps, is_tax_inclusive, is_discountable, selected_modifiers,
                       note, is_complimentary, kitchen_status, created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?22)
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?21)
                     "#,
                     params![
                         split_id, resolved_target_order_id, row.1, row.2, row.3, row.4,
                         row.5, row.6, row.7, row.8, row.9, row.10, move_qty_th, row.13,
-                        row.14, row.15, row.16, row.17, row.18, row.19, row.20, now_ts
+                        row.14, row.15, row.16, row.17, row.18, row.19, now_ts
                     ],
                 )?;
             }

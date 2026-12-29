@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
-use crate::db::pos::{AddOrderItemInput, CreateOrderInput};
+use crate::db::pos::{AddOrderItemInput, CreateOrderInput, SeatTableInput};
 use crate::{json_err, AppState, BridgeError};
 
 const PAIR_MAX_FAILS_PER_IP: u32 = 5;
@@ -501,6 +501,61 @@ async fn lan_floorplan(State(state): State<AppState>, headers: HeaderMap) -> Res
     Ok(Json(state.db.load_floorplan_payload()))
 }
 
+#[derive(Debug, Deserialize)]
+struct LanSeatTableReq {
+    #[serde(default)]
+    guest_name: String,
+    #[serde(default)]
+    guest_phone: String,
+    #[serde(default = "lan_default_party")]
+    party_size: i64,
+    #[serde(default)]
+    waiter_name: String,
+    #[serde(default)]
+    notes: String,
+}
+
+fn lan_default_party() -> i64 {
+    2
+}
+
+async fn lan_seat_table(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(table_id): Path<String>,
+    Json(req): Json<LanSeatTableReq>,
+) -> Result<Json<Value>, (StatusCode, Json<BridgeError>)> {
+    let path = format!("/lan/tables/{table_id}/seat");
+    require_lan_role_signed(&headers, &state, Some(&["CAPTAIN", "SECONDARY_PC"]), Some("POST"), Some(&path))?;
+    let out = state
+        .db
+        .seat_table(&SeatTableInput {
+            table_id: &table_id,
+            customer_id: None,
+            guest_name: &req.guest_name,
+            guest_phone: &req.guest_phone,
+            party_size: req.party_size,
+            waiter_name: &req.waiter_name,
+            notes: &req.notes,
+            now_ts: Utc::now().timestamp(),
+        })
+        .map_err(bad_req)?;
+    state.emit_local("POS_UPDATED");
+    Ok(Json(out))
+}
+
+async fn lan_release_table(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(table_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<BridgeError>)> {
+    let path = format!("/lan/tables/{table_id}/release");
+    require_lan_role_signed(&headers, &state, Some(&["CAPTAIN", "SECONDARY_PC"]), Some("POST"), Some(&path))?;
+    state.db.release_table(&table_id).map_err(bad_req)?;
+    state.emit_local("POS_UPDATED");
+    Ok(Json(json!({ "ok": true })))
+}
+
 async fn lan_kots(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<BridgeError>)> {
     require_lan_role(&headers, &state, None)?;
     Ok(Json(json!({ "kitchen_order_tickets": state.db.list_kots() })))
@@ -738,6 +793,8 @@ pub(crate) async fn start_lan_hub(state: AppState) {
             .route("/lan/state", get(lan_state))
             .route("/lan/menu", get(lan_menu))
             .route("/lan/floorplan", get(lan_floorplan))
+            .route("/lan/tables/{id}/seat", post(lan_seat_table))
+            .route("/lan/tables/{id}/release", post(lan_release_table))
             .route("/lan/kitchen_order_tickets", get(lan_kots))
             .route("/lan/orders", post(lan_create_order))
             .route("/lan/orders/{id}", get(lan_get_order))

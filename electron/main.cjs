@@ -11,6 +11,7 @@ const isDev = !app.isPackaged;
 let bridgeProcess = null;
 let bridgePort = null;
 let bridgeToken = null;
+let staffToken = null;
 let mainWindow = null;
 let isQuitting = false;
 let bridgeRestartAttempts = 0;
@@ -518,7 +519,7 @@ ipcMain.handle('rasava:window-close', () => {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
 });
 
-ipcMain.handle('rasava:bridge', async (_event, { method = 'GET', route, body }) => {
+ipcMain.handle('rasava:bridge', async (_event, { method = 'GET', route, body, staffToken: explicitStaffToken }) => {
   if (!bridgePort || !bridgeToken) {
     return { ok: false, status: 503, error: { code: 'SERVICE_STARTING', message: 'POS service is starting. Please wait a moment.' } };
   }
@@ -527,16 +528,36 @@ ipcMain.handle('rasava:bridge', async (_event, { method = 'GET', route, body }) 
   }
 
   try {
+    const reqHeaders = {
+      'Content-Type': 'application/json',
+      'X-Bridge-Token': bridgeToken,
+    };
+    const activeStaffToken = explicitStaffToken || staffToken;
+    if (activeStaffToken) {
+      reqHeaders['X-Staff-Token'] = activeStaffToken;
+    }
     const res = await fetch(`http://127.0.0.1:${bridgePort}${route}`, {
       method,
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Bridge-Token': bridgeToken,
-      },
+      headers: reqHeaders,
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(15000),
     });
     const data = await res.json().catch(() => null);
+    if (
+      route === '/local/staff/login' ||
+      route === '/local/staff/switch' ||
+      route === '/local/staff/restore'
+    ) {
+      if (res.ok && data?.token) {
+        staffToken = data.token;
+      } else if (!res.ok && route === '/local/staff/restore') {
+        staffToken = null;
+      }
+    } else if (route === '/local/staff/logout') {
+      staffToken = null;
+    } else if (res.status === 401 && data?.error?.code === 'STAFF_SESSION_REQUIRED') {
+      staffToken = null;
+    }
     if (!res.ok) {
       return {
         ok: false,

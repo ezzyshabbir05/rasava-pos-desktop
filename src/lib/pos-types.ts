@@ -77,12 +77,11 @@ export interface LocalMenuItem extends Record<string, unknown> {
   base_price_minor: number;
   packing_charge_minor: number;
   packing_charge_mode: 'PER_ITEM' | 'FLAT';
-  tax_group_id: string | null;
+  gst_rate_bps: number;
   is_tax_inclusive: boolean | null;
   hsn_sac_code: string | null;
   kitchen_station: string;
   availability_schedule: MenuSchedule | null;
-  external_code: string | null;
   has_variations: boolean;
   has_variation_addons: boolean;
   is_favorite: boolean;
@@ -100,10 +99,9 @@ export interface ItemVariation {
   menu_item_id: string;
   name: string;
   short_code: string | null;
-  sku: string | null;
   price_minor: number;
   packing_charge_minor: number | null;
-  tax_group_id: string | null;
+  gst_rate_bps: number | null;
   kitchen_station: string | null;
   is_default: boolean;
   is_available: boolean;
@@ -198,7 +196,6 @@ export interface OrderItem {
   packing_charge_mode: string;
   quantity_thousandths: number;
   invoiced_quantity_thousandths: number;
-  tax_group_id: string | null;
   tax_rate_bps: number;
   is_tax_inclusive: boolean | null;
   is_discountable: boolean;
@@ -269,7 +266,7 @@ export interface InvoiceRecord {
   }>;
   status: 'UNPAID' | 'PARTIAL' | 'PAID' | 'CANCELLED';
   supply_type: 'B2C' | 'B2B';
-  buyer_tax_id?: string | null;
+  buyer_gstin?: string | null;
   customer_id?: string | null;
   original_invoice_id?: string | null;
   refund_reason?: string | null;
@@ -355,10 +352,54 @@ export interface OutboxStats {
   quarantined: number;
 }
 
+export interface TableSession {
+  table_id: string;
+  customer_id: string | null;
+  guest_name: string;
+  guest_phone: string;
+  party_size: number;
+  waiter_name: string;
+  notes: string;
+  active_order_id: string | null;
+  seated_at: number;
+  updated_at: number;
+}
+
 export interface PosOverviewState {
   orders: OrderSummary[];
+  table_sessions: TableSession[];
   running_kots_count: number;
   outbox: OutboxStats;
+}
+
+export function makeDraftOrder(opts: {
+  channel: 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY';
+  table?: { id: string; table_code: string } | null;
+  session?: TableSession | null;
+  actorName: string;
+}): OrderDetail {
+  const nowSec = Math.floor(Date.now() / 1000);
+  return {
+    id: '',
+    order_number: 'New Order',
+    order_channel_code: opts.channel,
+    table_id: opts.table?.id ?? null,
+    table_code: opts.table?.table_code ?? null,
+    customer_id: opts.session?.customer_id ?? null,
+    guest_name: opts.session?.guest_name ?? '',
+    guest_phone: opts.session?.guest_phone ?? '',
+    delivery_address: '',
+    status: 'OPEN',
+    discount_minor: 0,
+    charges_minor: 0,
+    notes: opts.session?.notes ?? '',
+    created_by_name: opts.actorName,
+    created_at: opts.session?.seated_at ?? nowSec,
+    updated_at: nowSec,
+    items: [],
+    kitchen_order_tickets: [],
+    invoices: [],
+  };
 }
 
 export function formatINR(paise: number | undefined | null): string {
@@ -374,17 +415,16 @@ export function formatQty(qtyTh: number): string {
   return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
 }
 
-/** Returns true when no schedule is set or when current local time in `timeZone` falls in any window. */
+/** Returns true when no schedule is set or when current local time in IST falls in any window. */
 export function isScheduleActiveNow(
   schedule: MenuSchedule | null | undefined,
-  timeZone = 'Asia/Kolkata',
 ): boolean {
   if (!schedule || !Array.isArray(schedule.windows) || schedule.windows.length === 0) {
     return true;
   }
   const now = new Date();
   const fmt = new Intl.DateTimeFormat('en-GB', {
-    timeZone,
+    timeZone: 'Asia/Kolkata',
     weekday: 'short',
     hour: '2-digit',
     minute: '2-digit',

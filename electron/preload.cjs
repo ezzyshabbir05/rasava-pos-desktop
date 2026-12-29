@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('rasavaElectron', {
       route,
       method: options.method || 'GET',
       body: options.body,
+      staffToken: options.staffToken,
     }),
   getWindowState: () => ipcRenderer.invoke('rasava:window-state'),
   minimizeWindow: () => ipcRenderer.invoke('rasava:window-minimize'),

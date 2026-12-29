@@ -5,8 +5,8 @@ export interface StaffSession {
   name: string;
   role_id: string;
   role_name: string;
-  is_super_role: boolean;
-  permissions: string[];
+  is_owner_role: boolean;
+  permissions: PermissionCode[];
   max_discount_bps: number;
   max_void_minor: number;
   logged_in_at: number;
@@ -15,18 +15,20 @@ export interface StaffSession {
 export type PermissionCode =
   | 'pos.order'
   | 'pos.settle'
-  | 'pos.refund'
-  | 'pos.void_item'
+  | 'pos.reprint'
   | 'pos.reopen'
   | 'pos.discount'
+  | 'pos.comp'
+  | 'pos.void_item'
+  | 'pos.cancel_bill'
+  | 'pos.refund'
   | 'kds.manage'
+  | 'customers.manage'
+  | 'reservations.manage'
   | 'menu.manage'
   | 'inventory.manage'
   | 'reports.view'
-  | 'settings.manage'
-  | 'staff.manage'
-  | 'customers.manage'
-  | 'reservations.manage';
+  | 'settings.manage';
 
 export type WorkspaceRouteId =
   | 'tables'
@@ -64,22 +66,57 @@ export const ROUTE_MANIFEST: RouteNavMeta[] = [
   { id: 'waitlist', title: 'Waitlist', group: 'guests', requiredAnyPermissions: ['reservations.manage'] },
   { id: 'menu', title: 'Menu', group: 'backoffice', requiredAnyPermissions: ['menu.manage', 'pos.order'] },
   { id: 'reports', title: 'Reports', group: 'backoffice', requiredAnyPermissions: ['reports.view'] },
-  { id: 'settings', title: 'Settings', group: 'system', requiredAnyPermissions: ['settings.manage', 'staff.manage'], showInSidebar: false },
+  { id: 'settings', title: 'Settings', group: 'system', requiredAnyPermissions: ['settings.manage'], showInSidebar: false },
 ];
 
 export function hasPermission(
-  session: Pick<StaffSession, 'is_super_role' | 'permissions'> | null | undefined,
+  session: Pick<StaffSession, 'is_owner_role' | 'permissions'> | null | undefined,
   perm: PermissionCode,
 ): boolean {
-  if (!session) return true; // Allows viewing setup/device shell before first staff profile is synced
-  if (session.is_super_role) return true;
-  return session.permissions.includes('*') || session.permissions.includes(perm);
+  if (!session) return false;
+  if (session.is_owner_role) return true;
+  return session.permissions.includes(perm);
 }
 
 export function hasAnyPermission(
-  session: Pick<StaffSession, 'is_super_role' | 'permissions'> | null | undefined,
+  session: Pick<StaffSession, 'is_owner_role' | 'permissions'> | null | undefined,
   perms: PermissionCode[],
 ): boolean {
-  if (!session || !perms.length) return true;
+  if (!session) return false;
+  if (!perms.length) return true;
   return perms.some((p) => hasPermission(session, p));
+}
+
+export function isRouteAllowed(
+  session: Pick<StaffSession, 'is_owner_role' | 'permissions'> | null | undefined,
+  route: WorkspaceRouteId,
+): boolean {
+  const meta = ROUTE_MANIFEST.find((r) => r.id === route);
+  if (!meta) return false;
+  return hasAnyPermission(session, meta.requiredAnyPermissions);
+}
+
+export function firstAllowedRoute(
+  session: Pick<StaffSession, 'is_owner_role' | 'permissions'> | null | undefined,
+): WorkspaceRouteId | null {
+  const found = ROUTE_MANIFEST.find((r) => hasAnyPermission(session, r.requiredAnyPermissions));
+  return found?.id ?? null;
+}
+
+export function canApplyDiscountBps(
+  session: Pick<StaffSession, 'is_owner_role' | 'permissions' | 'max_discount_bps'> | null | undefined,
+  bps: number,
+): boolean {
+  if (!session) return false;
+  if (session.is_owner_role) return true;
+  return hasPermission(session, 'pos.discount') && bps <= session.max_discount_bps;
+}
+
+export function canVoidAmountMinor(
+  session: Pick<StaffSession, 'is_owner_role' | 'permissions' | 'max_void_minor'> | null | undefined,
+  amountMinor: number,
+): boolean {
+  if (!session) return false;
+  if (session.is_owner_role) return true;
+  return hasPermission(session, 'pos.void_item') && amountMinor <= session.max_void_minor;
 }

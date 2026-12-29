@@ -15,6 +15,7 @@ use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
 pub use identity::{BackupInfo, LocalIdentity, LocalLicense, LocalOutlet, SyncLogEntry};
+pub use staff::EffectiveStaff;
 
 pub(crate) fn new_uuid() -> String {
     Uuid::now_v7().to_string()
@@ -140,10 +141,9 @@ fn migrate_legacy_menu_schema(conn: &Connection) -> Result<()> {
                   menu_item_id           TEXT NOT NULL REFERENCES menu_items(id) ON DELETE CASCADE,
                   name                   TEXT NOT NULL,
                   short_code             TEXT,
-                  sku                    TEXT,
                   price_minor            INTEGER NOT NULL DEFAULT 0 CHECK (price_minor >= 0),
                   packing_charge_minor   INTEGER CHECK (packing_charge_minor IS NULL OR packing_charge_minor >= 0),
-                  tax_group_id           TEXT,
+                  gst_rate_bps           INTEGER CHECK (gst_rate_bps IS NULL OR gst_rate_bps IN (0, 500, 1200, 1800, 2800)),
                   kitchen_station        TEXT,
                   is_default             INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
                   is_available           INTEGER NOT NULL DEFAULT 1 CHECK (is_available IN (0, 1)),
@@ -153,12 +153,12 @@ fn migrate_legacy_menu_schema(conn: &Connection) -> Result<()> {
                   version                INTEGER NOT NULL DEFAULT 1
                 );
                 INSERT INTO menu_item_variations_new
-                  (id, menu_item_id, name, short_code, sku, price_minor, packing_charge_minor,
-                   tax_group_id, kitchen_station, is_default, is_available,
+                  (id, menu_item_id, name, short_code, price_minor, packing_charge_minor,
+                   gst_rate_bps, kitchen_station, is_default, is_available,
                    auto_turn_on_at, is_active, display_order, version)
                 SELECT
-                  id, menu_item_id, name, NULLIF(trim(short_code), ''), sku, price_minor, packing_charge_minor,
-                  tax_group_id, kitchen_station, is_default, is_available,
+                  id, menu_item_id, name, NULLIF(trim(short_code), ''), price_minor, packing_charge_minor,
+                  NULL, kitchen_station, is_default, is_available,
                   auto_turn_on_at, is_active, display_order, version
                 FROM menu_item_variations;
                 DROP TABLE menu_item_variations;
@@ -288,6 +288,10 @@ impl LocalDb {
                 params![now_ts],
             )
             .unwrap_or(0);
+        let _ = conn.execute(
+            "DELETE FROM staff_approvals WHERE expires_at < ?1",
+            params![now_ts],
+        );
         (outbox, prints, sessions)
     }
 
@@ -378,8 +382,10 @@ impl LocalDb {
             "sync_cursors",
             "outlet_settings",
             "reference_bundles",
+            "staff_approvals",
             "staff_sessions",
             "staff_members",
+            "staff_role_permissions",
             "staff_roles",
             "menu_item_price_overrides",
             "menu_item_combo_options",
@@ -483,7 +489,7 @@ mod tests {
         }))
         .unwrap();
 
-        assert!(db.set_item_availability("i1", false).unwrap());
+        assert!(db.set_target_availability("ITEM", "i1", false, None).unwrap());
         assert!(db.set_target_availability("ADDON_ITEM", "ai1", false, None).unwrap());
         let menu = db.load_menu_payload();
         assert_eq!(menu["items"][0]["is_available"], false);
@@ -515,7 +521,7 @@ mod tests {
         });
 
         db.save_catalog_bundle(&bundle).unwrap();
-        assert!(db.set_item_availability("i1", false).unwrap());
+        assert!(db.set_target_availability("ITEM", "i1", false, None).unwrap());
         db.queue_pending_availability("ITEM", "i1", false, None, 1_800_000_000).unwrap();
 
         db.save_catalog_bundle(&bundle).unwrap();

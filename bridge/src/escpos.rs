@@ -322,15 +322,38 @@ pub(crate) fn format_invoice_escpos(ctx: &InvoicePrintContext<'_>) -> (String, V
     let grand = inv.get("grand_total_minor").and_then(|v| v.as_i64()).unwrap_or(0);
     let paid = inv.get("paid_minor").and_then(|v| v.as_i64()).unwrap_or(0);
     let due = (grand - paid).max(0);
-    let buyer_gstin = inv.get("buyer_tax_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let buyer_gstin = inv.get("buyer_gstin").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+
+    // Prefer seller_tax_snapshot captured at bill time so historical reprints remain exact across regime/ID changes.
+    let seller_snap = inv.get("seller_tax_snapshot").and_then(|v| v.as_object());
+    let trade_name = seller_snap
+        .and_then(|s| s.get("trade_name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ctx.trade_name);
+    let legal_name = seller_snap
+        .and_then(|s| s.get("legal_name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ctx.legal_name);
+    let gstin = seller_snap
+        .and_then(|s| s.get("gstin"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| ctx.gstin.filter(|s| !s.is_empty()));
+    let fssai = seller_snap
+        .and_then(|s| s.get("fssai_number"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| ctx.fssai.filter(|s| !s.is_empty()));
 
     let mut b = EscPosBuilder::new(ctx.paper_width_mm);
     let mut txt = String::new();
 
-    b.align(1).bold(true).size(1, 2).line(ctx.trade_name).reset_style().align(1);
-    txt.push_str(&format!("{}\n", ctx.trade_name));
-    if !ctx.legal_name.is_empty() && ctx.legal_name != ctx.trade_name {
-        b.line(ctx.legal_name);
+    b.align(1).bold(true).size(1, 2).line(trade_name).reset_style().align(1);
+    txt.push_str(&format!("{trade_name}\n"));
+    if !legal_name.is_empty() && legal_name != trade_name {
+        b.line(legal_name);
     }
     if !ctx.address_line1.is_empty() {
         b.line(&format!("{}, {}", ctx.address_line1, ctx.city));
@@ -338,10 +361,10 @@ pub(crate) fn format_invoice_escpos(ctx: &InvoicePrintContext<'_>) -> (String, V
     if !ctx.phone.is_empty() {
         b.line(&format!("Ph: {}", ctx.phone));
     }
-    if let Some(g) = ctx.gstin.filter(|s| !s.is_empty()) {
+    if let Some(g) = gstin {
         b.line(&format!("GSTIN: {g}"));
     }
-    if let Some(f) = ctx.fssai.filter(|s| !s.is_empty()) {
+    if let Some(f) = fssai {
         b.line(&format!("FSSAI: {f}"));
     }
     if !ctx.header.trim().is_empty() {

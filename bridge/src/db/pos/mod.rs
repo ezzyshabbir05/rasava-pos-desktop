@@ -10,6 +10,17 @@ use serde_json::{json, Value};
 
 use super::{enqueue_outbox_tx, new_uuid, LocalDb};
 
+pub struct SeatTableInput<'a> {
+    pub table_id: &'a str,
+    pub customer_id: Option<&'a str>,
+    pub guest_name: &'a str,
+    pub guest_phone: &'a str,
+    pub party_size: i64,
+    pub waiter_name: &'a str,
+    pub notes: &'a str,
+    pub now_ts: i64,
+}
+
 pub struct CreateOrderInput<'a> {
     pub order_channel_code: &'a str,
     pub table_id: Option<&'a str>,
@@ -87,7 +98,7 @@ pub struct SettleInvoiceInput<'a> {
     pub invoice_id: &'a str,
     pub customer_id: Option<&'a str>,
     pub supply_type: &'a str,
-    pub buyer_tax_id: Option<&'a str>,
+    pub buyer_gstin: Option<&'a str>,
     pub tenders: &'a [TenderInput],
     pub actor_name: &'a str,
     pub now_ts: i64,
@@ -161,7 +172,7 @@ pub(super) fn record_pos_audit_tx(conn: &Connection, ev: AuditEventInput<'_>) ->
     Ok(())
 }
 
-pub(super) fn resolve_outlet_tax_config(conn: &Connection) -> (String, String, String, Vec<Value>) {
+pub(super) fn resolve_outlet_tax_config(conn: &Connection) -> (String, String, String) {
     let settings: Value = conn
         .query_row("SELECT payload FROM outlet_settings WHERE id = 1", [], |r| r.get::<_, String>(0))
         .ok()
@@ -170,35 +181,210 @@ pub(super) fn resolve_outlet_tax_config(conn: &Connection) -> (String, String, S
     let gst_type = settings.get("gst_registration_type").and_then(|v| v.as_str()).unwrap_or("UNREGISTERED").to_string();
     let pricing_mode = settings.get("tax_pricing_mode").and_then(|v| v.as_str()).unwrap_or("EXCLUSIVE").to_string();
     let round_mode = settings.get("rounding_mode").and_then(|v| v.as_str()).unwrap_or("NEAREST_WHOLE").to_string();
-    let tax_groups: Vec<Value> = conn
-        .query_row("SELECT payload FROM reference_bundles WHERE bundle_key = 'tax_groups'", [], |r| r.get::<_, String>(0))
+    (gst_type, pricing_mode, round_mode)
+}
+
+/// Splits an integer GST tax amount (paise) 50/50 into `(cgst_minor, sgst_minor)` as fallback.
+pub(super) fn gst_cgst_sgst_split(tax_minor: i64) -> (i64, i64) {
+    let cgst = tax_minor / 2;
+    let sgst = tax_minor - cgst;
+    (cgst, sgst)
+}
+
+/// Loads synced `tax_slabs` and `platform_rules` from SQLite `reference_bundles`.
+pub(super) fn load_synced_tax_and_rules(conn: &Connection) -> (Vec<Value>, Value) {
+    let slabs: Vec<Value> = conn
+        .query_row("SELECT payload FROM reference_bundles WHERE bundle_key = 'tax_slabs'", [], |r| r.get::<_, String>(0))
         .ok()
         .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
         .unwrap_or_default();
-    (gst_type, pricing_mode, round_mode, tax_groups)
+    let rules: Value = conn
+        .query_row("SELECT payload FROM reference_bundles WHERE bundle_key = 'platform_rules'", [], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    (slabs, rules)
 }
 
-pub(super) fn total_tax_bps(tax_groups: &[Value], tax_group_id: Option<&str>) -> (i64, Vec<(String, String, i64)>) {
-    let Some(tid) = tax_group_id else {
-        return (0, Vec::new());
-    };
-    let Some(tg) = tax_groups.iter().find(|g| g.get("id").and_then(|v| v.as_str()) == Some(tid)) else {
-        return (0, Vec::new());
-    };
-    let mut total = 0i64;
-    let mut comps = Vec::new();
-    if let Some(arr) = tg.get("components").and_then(|v| v.as_array()) {
-        for c in arr {
-            let code = c.get("code").and_then(|v| v.as_str()).unwrap_or("TAX").to_string();
-            let name = c.get("name").and_then(|v| v.as_str()).unwrap_or(&code).to_string();
-            let bps = c.get("rate_bps").and_then(|v| v.as_i64()).unwrap_or(0);
-            if bps > 0 {
-                total += bps;
-                comps.push((code, name, bps));
+/// Resolves `(collects_tax, invoice_type, prefix)` from synced `tax.registration_rules`.
+/// Falls back cleanly to standard Indian GST rules if offline before first sync.
+pub(super) fn resolve_registration_rule(rules: &Value, gst_type: &str) -> (bool, String, String) {
+    if let Some(entry) = rules
+        .get("tax.registration_rules")
+        .and_then(|v| v.as_object())
+        .and_then(|m| m.get(gst_type))
+    {
+        let collects_tax = entry.get("collects_tax").and_then(|v| v.as_bool()).unwrap_or(gst_type == "REGULAR");
+        let doc_type = entry
+            .get("document_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or(if collects_tax { "TAX_INVOICE" } else { "BILL_OF_SUPPLY" })
+            .to_string();
+        let prefix = entry
+            .get("prefix")
+            .and_then(|v| v.as_str())
+            .unwrap_or(if collects_tax { "INV" } else { "BOS" })
+            .to_string();
+        return (collects_tax, doc_type, prefix);
+    }
+    let collects_tax = gst_type == "REGULAR";
+    (
+        collects_tax,
+        if collects_tax { "TAX_INVOICE" } else { "BILL_OF_SUPPLY" }.to_string(),
+        if collects_tax { "INV" } else { "BOS" }.to_string(),
+    )
+}
+
+/// Returns `YYYY-MM-DD` in IST (`+05:30`) for a Unix timestamp.
+pub(super) fn ist_date_string(ts: i64) -> String {
+    let ist = FixedOffset::east_opt(5 * 3600 + 1800).expect("valid IST offset");
+    chrono::DateTime::from_timestamp(ts, 0)
+        .unwrap_or_else(Utc::now)
+        .with_timezone(&ist)
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Captures seller registration identity at bill time so historical reprints remain accurate.
+pub(super) fn build_seller_tax_snapshot_tx(
+    conn: &Connection,
+    tax_regime: &str,
+    gst_registration_type: &str,
+) -> Value {
+    conn.query_row(
+        "SELECT trade_name, legal_name, gstin, gst_state_code, state_name, fssai_number FROM outlet_snapshot LIMIT 1",
+        [],
+        |r| {
+            Ok(json!({
+                "tax_regime": tax_regime,
+                "registration_type": gst_registration_type,
+                "trade_name": r.get::<_, String>(0)?,
+                "legal_name": r.get::<_, String>(1)?,
+                "gstin": r.get::<_, Option<String>>(2)?,
+                "state_code": r.get::<_, Option<String>>(3)?,
+                "state_name": r.get::<_, String>(4)?,
+                "fssai_number": r.get::<_, Option<String>>(5)?,
+            }))
+        },
+    )
+    .unwrap_or_else(|_| {
+        json!({
+            "tax_regime": tax_regime,
+            "registration_type": gst_registration_type,
+        })
+    })
+}
+
+/// Splits `line_tax` using the matching synced `tax_slabs` entry active on `bill_date_ist` (`YYYY-MM-DD`).
+/// Falls back to 50/50 CGST + SGST if no matching slab exists offline.
+pub(super) fn split_tax_with_slabs(
+    slabs: &[Value],
+    bps: i64,
+    line_tax: i64,
+    bill_date_ist: &str,
+) -> (String, Vec<(String, String, i64, i64)>) {
+    if line_tax == 0 || bps <= 0 {
+        return ("GST".to_string(), Vec::new());
+    }
+    if let Some(slab) = slabs.iter().find(|s| {
+        if !s.get("is_active").and_then(|v| v.as_bool()).unwrap_or(true) {
+            return false;
+        }
+        if s.get("rate_bps").and_then(|v| v.as_i64()) != Some(bps) {
+            return false;
+        }
+        if let Some(from) = s.get("effective_from").and_then(|v| v.as_str()).filter(|x| !x.is_empty())
+            && bill_date_ist < from
+        {
+            return false;
+        }
+        if let Some(to) = s.get("effective_to").and_then(|v| v.as_str()).filter(|x| !x.is_empty())
+            && bill_date_ist > to
+        {
+            return false;
+        }
+        true
+    }) {
+        let regime = slab
+            .get("tax_regime")
+            .and_then(|v| v.as_str())
+            .filter(|x| !x.trim().is_empty())
+            .unwrap_or("GST")
+            .to_string();
+        if let Some(comps) = slab
+            .get("components")
+            .and_then(|v| v.as_array())
+            .filter(|arr| !arr.is_empty())
+        {
+            let total_share: i128 = comps
+                .iter()
+                .map(|c| c.get("share_bps").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as i128)
+                .sum();
+            if total_share > 0 {
+                let mut out = Vec::with_capacity(comps.len());
+                let mut remaining = line_tax;
+                let last_idx = comps.len() - 1;
+                for (idx, c) in comps.iter().enumerate() {
+                    let code = c.get("code").and_then(|v| v.as_str()).unwrap_or("TAX").to_string();
+                    let name = c.get("name").and_then(|v| v.as_str()).unwrap_or(&code).to_string();
+                    let share_bps = c.get("share_bps").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as i128;
+                    let amt = if idx == last_idx {
+                        remaining
+                    } else {
+                        let s = ((line_tax as i128 * share_bps) / total_share) as i64;
+                        remaining -= s;
+                        s
+                    };
+                    let comp_bps = ((bps as i128 * share_bps) / total_share) as i64;
+                    out.push((code, name, comp_bps, amt));
+                }
+                return (regime, out);
             }
         }
+        let (cgst, sgst) = gst_cgst_sgst_split(line_tax);
+        let half_bps = bps / 2;
+        return (
+            regime,
+            vec![
+                ("CGST".to_string(), "CGST".to_string(), half_bps, cgst),
+                ("SGST".to_string(), "SGST".to_string(), half_bps, sgst),
+            ],
+        );
     }
-    (total, comps)
+    let (cgst, sgst) = gst_cgst_sgst_split(line_tax);
+    let half_bps = bps / 2;
+    (
+        "GST".to_string(),
+        vec![
+            ("CGST".to_string(), "CGST".to_string(), half_bps, cgst),
+            ("SGST".to_string(), "SGST".to_string(), half_bps, sgst),
+        ],
+    )
+}
+
+/// Resolves rounding step in paise from synced `billing.rounding_modes`.
+pub(super) fn resolve_rounding_step_minor(rules: &Value, round_mode: &str) -> i64 {
+    if let Some(modes) = rules.get("billing.rounding_modes").and_then(|v| v.as_array())
+        && let Some(m) = modes.iter().find(|x| {
+            x.get("code")
+                .and_then(|v| v.as_str())
+                .is_some_and(|c| c.eq_ignore_ascii_case(round_mode))
+        })
+    {
+        return m.get("step_minor").and_then(|v| v.as_i64()).unwrap_or(0);
+    }
+    match round_mode {
+        "NEAREST_WHOLE" => 100,
+        "NEAREST_HALF" => 50,
+        _ => 0,
+    }
+}
+
+pub(super) fn round_grand_total_step(pre_round: i64, step_minor: i64) -> i64 {
+    if step_minor <= 1 {
+        return pre_round;
+    }
+    ((pre_round + step_minor / 2) / step_minor) * step_minor
 }
 
 pub(super) fn resolve_item_price(
@@ -254,11 +440,8 @@ pub(super) fn calc_line_minor(unit_price_minor: i64, qty_th: i64, is_comp: bool)
 }
 
 pub(super) fn round_grand_total(pre_round: i64, round_mode: &str) -> i64 {
-    match round_mode {
-        "NEAREST_WHOLE" => ((pre_round + 50) / 100) * 100,
-        "NEAREST_HALF" => ((pre_round + 25) / 50) * 50,
-        _ => pre_round,
-    }
+    let step = resolve_rounding_step_minor(&json!({}), round_mode);
+    round_grand_total_step(pre_round, step)
 }
 
 pub(super) fn modifier_delta_sum(modifiers: &Value) -> i64 {
@@ -281,7 +464,7 @@ pub(super) fn load_invoice_snapshot_tx(conn: &Connection, invoice_id: &str) -> R
         SELECT id, order_id, invoice_number, invoice_type, split_group_id, split_label,
                subtotal_minor, discount_minor, charges_minor, tax_minor, round_off_minor,
                grand_total_minor, paid_minor, refunded_minor, tax_breakdown, line_items,
-               status, supply_type, buyer_tax_id, customer_id, original_invoice_id,
+               status, tax_regime, seller_tax_snapshot, supply_type, buyer_gstin, customer_id, original_invoice_id,
                refund_reason, reprint_count, original_printed_at, created_by_name, created_at
         FROM invoices WHERE id = ?1
         "#,
@@ -289,6 +472,7 @@ pub(super) fn load_invoice_snapshot_tx(conn: &Connection, invoice_id: &str) -> R
         |r| {
             let tb_raw: String = r.get(14)?;
             let ln_raw: String = r.get(15)?;
+            let seller_snap_raw: String = r.get(18)?;
             Ok(json!({
                 "id": r.get::<_, String>(0)?,
                 "order_id": r.get::<_, String>(1)?,
@@ -307,15 +491,17 @@ pub(super) fn load_invoice_snapshot_tx(conn: &Connection, invoice_id: &str) -> R
                 "tax_breakdown": serde_json::from_str::<Value>(&tb_raw).unwrap_or_else(|_| json!([])),
                 "line_items": serde_json::from_str::<Value>(&ln_raw).unwrap_or_else(|_| json!([])),
                 "status": r.get::<_, String>(16)?,
-                "supply_type": r.get::<_, String>(17)?,
-                "buyer_tax_id": r.get::<_, Option<String>>(18)?,
-                "customer_id": r.get::<_, Option<String>>(19)?,
-                "original_invoice_id": r.get::<_, Option<String>>(20)?,
-                "refund_reason": r.get::<_, Option<String>>(21)?,
-                "reprint_count": r.get::<_, i64>(22)?,
-                "original_printed_at": r.get::<_, Option<i64>>(23)?,
-                "created_by_name": r.get::<_, String>(24)?,
-                "created_at": r.get::<_, i64>(25)?,
+                "tax_regime": r.get::<_, String>(17)?,
+                "seller_tax_snapshot": serde_json::from_str::<Value>(&seller_snap_raw).unwrap_or_else(|_| json!({})),
+                "supply_type": r.get::<_, String>(19)?,
+                "buyer_gstin": r.get::<_, Option<String>>(20)?,
+                "customer_id": r.get::<_, Option<String>>(21)?,
+                "original_invoice_id": r.get::<_, Option<String>>(22)?,
+                "refund_reason": r.get::<_, Option<String>>(23)?,
+                "reprint_count": r.get::<_, i64>(24)?,
+                "original_printed_at": r.get::<_, Option<i64>>(25)?,
+                "created_by_name": r.get::<_, String>(26)?,
+                "created_at": r.get::<_, i64>(27)?,
             }))
         },
     )
@@ -399,12 +585,12 @@ pub(super) fn load_order_detail_tx(conn: &Connection, order_id: &str) -> Result<
         .map_err(|_| anyhow!("Order not found"))?;
 
     let mut items_stmt = conn.prepare(
-        "SELECT id, menu_item_id, menu_item_variation_id, variation_name, item_name, category_name, dietary_type, kitchen_station, unit_price_minor, packing_charge_minor, packing_charge_mode, quantity_thousandths, invoiced_quantity_thousandths, tax_group_id, tax_rate_bps, is_tax_inclusive, is_discountable, selected_modifiers, note, is_complimentary, kitchen_status, void_reason, approved_by_name FROM order_items WHERE order_id = ?1 ORDER BY created_at ASC",
+        "SELECT id, menu_item_id, menu_item_variation_id, variation_name, item_name, category_name, dietary_type, kitchen_station, unit_price_minor, packing_charge_minor, packing_charge_mode, quantity_thousandths, invoiced_quantity_thousandths, tax_rate_bps, is_tax_inclusive, is_discountable, selected_modifiers, note, is_complimentary, kitchen_status, void_reason, approved_by_name FROM order_items WHERE order_id = ?1 ORDER BY created_at ASC",
     )?;
     let items: Vec<Value> = items_stmt
         .query_map(params![order_id], |r| {
-            let mods_raw: String = r.get(17)?;
-            let tax_inc: Option<i64> = r.get(15)?;
+            let mods_raw: String = r.get(16)?;
+            let tax_inc: Option<i64> = r.get(14)?;
             Ok(json!({
                 "id": r.get::<_, String>(0)?,
                 "menu_item_id": r.get::<_, Option<String>>(1)?,
@@ -419,16 +605,15 @@ pub(super) fn load_order_detail_tx(conn: &Connection, order_id: &str) -> Result<
                 "packing_charge_mode": r.get::<_, String>(10)?,
                 "quantity_thousandths": r.get::<_, i64>(11)?,
                 "invoiced_quantity_thousandths": r.get::<_, i64>(12)?,
-                "tax_group_id": r.get::<_, Option<String>>(13)?,
-                "tax_rate_bps": r.get::<_, i64>(14)?,
+                "tax_rate_bps": r.get::<_, i64>(13)?,
                 "is_tax_inclusive": tax_inc.map(|v| v != 0),
-                "is_discountable": r.get::<_, i64>(16)? != 0,
+                "is_discountable": r.get::<_, i64>(15)? != 0,
                 "selected_modifiers": serde_json::from_str::<Value>(&mods_raw).unwrap_or_else(|_| json!([])),
-                "note": r.get::<_, String>(18)?,
-                "is_complimentary": r.get::<_, i64>(19)? != 0,
-                "kitchen_status": r.get::<_, String>(20)?,
-                "void_reason": r.get::<_, Option<String>>(21)?,
-                "approved_by_name": r.get::<_, Option<String>>(22)?,
+                "note": r.get::<_, String>(17)?,
+                "is_complimentary": r.get::<_, i64>(18)? != 0,
+                "kitchen_status": r.get::<_, String>(19)?,
+                "void_reason": r.get::<_, Option<String>>(20)?,
+                "approved_by_name": r.get::<_, Option<String>>(21)?,
             }))
         })?
         .filter_map(|r| r.ok())
@@ -458,7 +643,7 @@ pub(super) fn load_order_detail_tx(conn: &Connection, order_id: &str) -> Result<
     drop(kot_stmt);
 
     let mut inv_stmt = conn.prepare(
-        "SELECT id, invoice_number, invoice_type, split_group_id, split_label, subtotal_minor, discount_minor, charges_minor, tax_minor, round_off_minor, grand_total_minor, paid_minor, refunded_minor, tax_breakdown, line_items, status, supply_type, buyer_tax_id, customer_id, reprint_count, original_printed_at, created_by_name, created_at FROM invoices WHERE order_id = ?1 ORDER BY created_at DESC",
+        "SELECT id, invoice_number, invoice_type, split_group_id, split_label, subtotal_minor, discount_minor, charges_minor, tax_minor, round_off_minor, grand_total_minor, paid_minor, refunded_minor, tax_breakdown, line_items, status, supply_type, buyer_gstin, customer_id, reprint_count, original_printed_at, created_by_name, created_at FROM invoices WHERE order_id = ?1 ORDER BY created_at DESC",
     )?;
     let invoices: Vec<Value> = inv_stmt
         .query_map(params![order_id], |r| {
@@ -483,7 +668,7 @@ pub(super) fn load_order_detail_tx(conn: &Connection, order_id: &str) -> Result<
                 "line_items": serde_json::from_str::<Value>(&ln_raw).unwrap_or_else(|_| json!([])),
                 "status": r.get::<_, String>(15)?,
                 "supply_type": r.get::<_, String>(16)?,
-                "buyer_tax_id": r.get::<_, Option<String>>(17)?,
+                "buyer_gstin": r.get::<_, Option<String>>(17)?,
                 "customer_id": r.get::<_, Option<String>>(18)?,
                 "reprint_count": r.get::<_, i64>(19)?,
                 "original_printed_at": r.get::<_, Option<i64>>(20)?,
@@ -565,8 +750,34 @@ impl LocalDb {
             )
             .unwrap_or(0);
 
+        let table_sessions: Vec<Value> = conn
+            .prepare(
+                "SELECT table_id, customer_id, guest_name, guest_phone, party_size, waiter_name, notes, active_order_id, seated_at, updated_at FROM table_sessions ORDER BY seated_at ASC",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok(json!({
+                        "table_id": r.get::<_, String>(0)?,
+                        "customer_id": r.get::<_, Option<String>>(1)?,
+                        "guest_name": r.get::<_, String>(2)?,
+                        "guest_phone": r.get::<_, String>(3)?,
+                        "party_size": r.get::<_, i64>(4)?,
+                        "waiter_name": r.get::<_, String>(5)?,
+                        "notes": r.get::<_, String>(6)?,
+                        "active_order_id": r.get::<_, Option<String>>(7)?,
+                        "seated_at": r.get::<_, i64>(8)?,
+                        "updated_at": r.get::<_, i64>(9)?,
+                    }))
+                })
+                .ok()
+                .map(|rows| rows.filter_map(|x| x.ok()).collect())
+            })
+            .unwrap_or_default();
+
         json!({
             "orders": orders,
+            "table_sessions": table_sessions,
             "running_kots_count": running_kots_count,
             "outbox": self.outbox_stats_inner(&conn),
         })
@@ -641,7 +852,7 @@ mod tests {
 
         // Settle Split 1 via Khata (₹250 + 5% AC service charge = ₹263 rounded)
         db.settle_invoice(&SettleInvoiceInput {
-            invoice_id: inv1_id, customer_id: Some(cust_id), supply_type: "B2C", buyer_tax_id: None,
+            invoice_id: inv1_id, customer_id: Some(cust_id), supply_type: "B2C", buyer_gstin: None,
             tenders: &[TenderInput { tender_type: "CREDIT".into(), amount_minor: 26300, tendered_minor: None, tip_minor: 0, psp_ref: None, customer_id: Some(cust_id.into()) }],
             actor_name: "Cashier", now_ts: now,
         }).unwrap();
@@ -678,11 +889,55 @@ mod tests {
     fn rounding_modes_and_split_discount_and_pruning() {
         assert_eq!(round_grand_total(10_049, "NEAREST_WHOLE"), 10_000);
         assert_eq!(round_grand_total(10_050, "NEAREST_WHOLE"), 10_100);
-        assert_eq!(round_grand_total(10_024, "NEAREST_HALF"), 10_000);
-        assert_eq!(round_grand_total(10_025, "NEAREST_HALF"), 10_050);
-        assert_eq!(round_grand_total(10_074, "NEAREST_HALF"), 10_050);
-        assert_eq!(round_grand_total(10_075, "NEAREST_HALF"), 10_100);
         assert_eq!(round_grand_total(10_037, "NONE"), 10_037);
+        assert_eq!(round_grand_total_step(10_024, 50), 10_000);
+        assert_eq!(round_grand_total_step(10_025, 50), 10_050);
+        assert_eq!(round_grand_total_step(10_249, 500), 10_000);
+        assert_eq!(round_grand_total_step(10_250, 500), 10_500);
+        let regime_slabs = vec![
+            json!({
+                "code": "VAT_5",
+                "tax_regime": "VAT",
+                "rate_bps": 500,
+                "is_active": true,
+                "effective_to": "2027-03-31",
+                "components": [{ "code": "VAT", "name": "VAT", "share_bps": 10000 }]
+            }),
+            json!({
+                "code": "GST_5",
+                "tax_regime": "GST",
+                "rate_bps": 500,
+                "is_active": true,
+                "effective_from": "2027-04-01",
+                "components": [
+                    { "code": "CGST", "name": "CGST", "share_bps": 5000 },
+                    { "code": "SGST", "name": "SGST", "share_bps": 5000 }
+                ]
+            }),
+        ];
+        assert_eq!(
+            split_tax_with_slabs(&regime_slabs, 500, 100, "2027-03-31"),
+            ("VAT".into(), vec![("VAT".into(), "VAT".into(), 500, 100)])
+        );
+        assert_eq!(
+            split_tax_with_slabs(&regime_slabs, 500, 101, "2027-04-01"),
+            (
+                "GST".into(),
+                vec![
+                    ("CGST".into(), "CGST".into(), 250, 50),
+                    ("SGST".into(), "SGST".into(), 250, 51),
+                ]
+            )
+        );
+        let rules = json!({
+            "tax.registration_rules": {
+                "SPECIAL": { "collects_tax": true, "document_type": "TAX_INVOICE", "prefix": "SP" }
+            }
+        });
+        assert_eq!(
+            resolve_registration_rule(&rules, "SPECIAL"),
+            (true, "TAX_INVOICE".into(), "SP".into())
+        );
 
         let tmp_dir = std::env::temp_dir().join(format!("rasava-round-test-{}", Uuid::now_v7()));
         let db = LocalDb::open(&tmp_dir.join("local.sqlite")).unwrap();
@@ -691,22 +946,14 @@ mod tests {
             "outlet_settings": {
                 "gst_registration_type": "REGULAR",
                 "tax_pricing_mode": "EXCLUSIVE",
-                "rounding_mode": "NEAREST_HALF"
-            },
-            "tax_groups": [{
-                "id": "tg5",
-                "name": "GST 5%",
-                "components": [
-                    { "code": "CGST", "name": "CGST", "rate_bps": 250 },
-                    { "code": "SGST", "name": "SGST", "rate_bps": 250 }
-                ]
-            }]
+                "rounding_mode": "NEAREST_WHOLE"
+            }
         }), now).unwrap();
         db.save_catalog_bundle(&json!({
             "categories": [{ "id": "c1", "name": "Mains", "display_order": 1, "is_active": true, "version": 1 }],
             "items": [
-                { "id": "i_excl", "category_id": "c1", "category_name": "Mains", "name": "Curry", "dietary_type": "VEG", "base_price_minor": 10000, "tax_group_id": "tg5", "is_tax_inclusive": false, "is_discountable": true, "kitchen_station": "KITCHEN", "is_available": true, "is_active": true, "version": 1 },
-                { "id": "i_incl", "category_id": "c1", "category_name": "Mains", "name": "Water", "dietary_type": "VEG", "base_price_minor": 10500, "tax_group_id": "tg5", "is_tax_inclusive": true, "is_discountable": false, "kitchen_station": "BAR", "is_available": true, "is_active": true, "version": 1 }
+                { "id": "i_excl", "category_id": "c1", "category_name": "Mains", "name": "Curry", "dietary_type": "VEG", "base_price_minor": 10000, "gst_rate_bps": 500, "is_tax_inclusive": false, "is_discountable": true, "kitchen_station": "KITCHEN", "is_available": true, "is_active": true, "version": 1 },
+                { "id": "i_incl", "category_id": "c1", "category_name": "Mains", "name": "Water", "dietary_type": "VEG", "base_price_minor": 10500, "gst_rate_bps": 500, "is_tax_inclusive": true, "is_discountable": false, "kitchen_station": "BAR", "is_available": true, "is_active": true, "version": 1 }
             ],
             "price_overrides": []
         })).unwrap();
@@ -726,9 +973,10 @@ mod tests {
         // Half of ₹20 order discount (₹10) allocated to Split 1; non-discountable incl Water stays untouched
         let inv1 = b1["order"]["invoices"].as_array().unwrap().iter().find(|i| i["id"] == b1["invoice_id"]).unwrap();
         assert_eq!(inv1["discount_minor"], 1000);
-        // ₹100 - ₹10 = ₹90 + 5% (₹4.50) = ₹94.50
+        // ₹100 - ₹10 = ₹90 + 5% (₹4.50) = ₹94.50 -> rounded NEAREST_WHOLE = ₹95.00
         assert_eq!(inv1["tax_minor"], 450);
-        assert_eq!(inv1["grand_total_minor"], 9450);
+        assert_eq!(inv1["grand_total_minor"], 9500);
+        assert_eq!(inv1["round_off_minor"], 50);
 
         // Remaining bill gets remaining ₹10 discount; Water tax (₹5) stays unscaled
         let b2 = db.generate_bill(oid, None, Some("Split 2"), "Cashier", now).unwrap();
@@ -803,6 +1051,105 @@ mod tests {
             quantity_thousandths: 1000, modifiers: &json!([]), note: "", now_ts: now,
         }).unwrap();
         assert_eq!(updated["items"][1]["unit_price_minor"], 45000);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn table_sessions_decoupled_from_orders_and_survive_floorplan_sync() {
+        let tmp_dir = std::env::temp_dir().join(format!("rasava_ts_{}", new_uuid()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db = LocalDb::open(&tmp_dir.join("pos.sqlite")).unwrap();
+        let now = 1_750_000_000_i64;
+
+        db.conn().execute(
+            "INSERT INTO floor_sections (id, outlet_id, name, display_order) VALUES ('s1', 'o1', 'Main', 1)",
+            [],
+        ).unwrap();
+        db.conn().execute(
+            "INSERT INTO dining_tables (id, outlet_id, section_id, table_code, seat_capacity, display_order) VALUES ('t1', 'o1', 's1', 'T1', 4, 1), ('t2', 'o1', 's1', 'T2', 4, 2)",
+            [],
+        ).unwrap();
+        db.conn().execute("INSERT INTO menu_categories (id, name, display_order) VALUES ('c1', 'Food', 1)", []).unwrap();
+        db.conn().execute(
+            "INSERT INTO menu_items (id, category_id, category_name, name, base_price_minor) VALUES ('i1', 'c1', 'Food', 'Masala Dosa', 12000)",
+            [],
+        ).unwrap();
+
+        // 1. Seat guest on T1 -> table_sessions created, NO order row created!
+        let seated = db.seat_table(&SeatTableInput {
+            table_id: "t1",
+            customer_id: None,
+            guest_name: "Meera Shah",
+            guest_phone: "9876500001",
+            party_size: 3,
+            waiter_name: "Kiran",
+            notes: "Window seat",
+            now_ts: now,
+        }).unwrap();
+        assert_eq!(seated["guest_name"], "Meera Shah");
+        assert!(seated["active_order_id"].is_null());
+        let state = db.pos_overview_state();
+        assert_eq!(state["orders"].as_array().unwrap().len(), 0);
+        assert_eq!(state["table_sessions"].as_array().unwrap().len(), 1);
+
+        // 2. Simulate cloud floorplan refresh deleting & re-inserting dining_tables -> session survives!
+        db.conn().execute("DELETE FROM dining_tables", []).unwrap();
+        db.conn().execute(
+            "INSERT INTO dining_tables (id, outlet_id, section_id, table_code, seat_capacity, display_order) VALUES ('t1', 'o1', 's1', 'T1', 4, 1), ('t2', 'o1', 's1', 'T2', 4, 2)",
+            [],
+        ).unwrap();
+        assert_eq!(db.list_table_sessions().len(), 1);
+
+        // 3. Move seated-only session T1 -> T2
+        db.move_table_session("t1", "t2", now + 10).unwrap();
+        let sessions = db.list_table_sessions();
+        assert_eq!(sessions[0]["table_id"], "t2");
+
+        // 4. Lazy order creation inherits guest info & links active_order_id
+        let ord = db.create_or_get_order(&CreateOrderInput {
+            order_channel_code: "DINE_IN",
+            table_id: Some("t2"),
+            customer_id: None,
+            guest_name: "",
+            guest_phone: "",
+            delivery_address: "",
+            hold: false,
+            actor_name: "Cashier",
+            now_ts: now + 20,
+        }).unwrap();
+        assert_eq!(ord["guest_name"], "Meera Shah");
+        assert_eq!(ord["guest_phone"], "9876500001");
+        assert_eq!(ord["notes"], "Window seat");
+        let ord_id = ord["id"].as_str().unwrap().to_string();
+        assert_eq!(db.list_table_sessions()[0]["active_order_id"], ord_id);
+
+        // 5. Cannot release a table that now has an active order
+        assert!(db.release_table("t2").is_err());
+
+        // 6. Add item, bill, settle -> session is automatically cleared!
+        db.add_order_item(&AddOrderItemInput {
+            order_id: &ord_id, item_id: "i1", variation_id: None, open_price_minor: None,
+            quantity_thousandths: 1000, modifiers: &json!([]), note: "", now_ts: now + 30,
+        }).unwrap();
+        let bill = db.generate_bill(&ord_id, None, None, "Cashier", now + 40).unwrap();
+        let inv_id = bill["invoice_id"].as_str().unwrap();
+        let total = bill["order"]["invoices"][0]["grand_total_minor"].as_i64().unwrap();
+        db.settle_invoice(&SettleInvoiceInput {
+            invoice_id: inv_id, customer_id: None, supply_type: "B2C", buyer_gstin: None,
+            tenders: &[TenderInput { tender_type: "CASH".into(), amount_minor: total, tendered_minor: Some(total), tip_minor: 0, psp_ref: None, customer_id: None }],
+            actor_name: "Cashier", now_ts: now + 50,
+        }).unwrap();
+        assert!(db.list_table_sessions().is_empty());
+
+        // 7. Seat & release without ever creating an order
+        db.seat_table(&SeatTableInput {
+            table_id: "t1", customer_id: None, guest_name: "Walk-in", guest_phone: "",
+            party_size: 2, waiter_name: "", notes: "", now_ts: now + 60,
+        }).unwrap();
+        assert!(db.release_table("t1").is_ok());
+        assert!(db.list_table_sessions().is_empty());
+        assert_eq!(db.pos_overview_state()["orders"].as_array().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

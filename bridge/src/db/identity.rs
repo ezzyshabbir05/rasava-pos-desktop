@@ -37,8 +37,6 @@ pub struct LocalOutlet {
     pub state_name: String,
     pub pincode: String,
     pub phone: String,
-    pub timezone: String,
-    pub fiscal_year_start_month: i64,
     pub day_cutoff_hour: i64,
     pub synced_at: i64,
 }
@@ -103,13 +101,13 @@ impl LocalDb {
             r#"
             INSERT INTO outlet_snapshot
               (outlet_id, tenant_id, outlet_code, trade_name, legal_name, gstin, gst_state_code, fssai_number,
-               address_line1, city, state_name, pincode, phone, timezone, fiscal_year_start_month, day_cutoff_hour, synced_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+               address_line1, city, state_name, pincode, phone, day_cutoff_hour, synced_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             "#,
             params![
                 outlet.outlet_id, outlet.tenant_id, outlet.outlet_code, outlet.trade_name, outlet.legal_name,
                 outlet.gstin, outlet.gst_state_code, outlet.fssai_number, outlet.address_line1, outlet.city,
-                outlet.state_name, outlet.pincode, outlet.phone, outlet.timezone, outlet.fiscal_year_start_month,
+                outlet.state_name, outlet.pincode, outlet.phone,
                 outlet.day_cutoff_hour, outlet.synced_at,
             ],
         )?;
@@ -144,13 +142,13 @@ impl LocalDb {
             r#"
             INSERT INTO outlet_snapshot
               (outlet_id, tenant_id, outlet_code, trade_name, legal_name, gstin, gst_state_code, fssai_number,
-               address_line1, city, state_name, pincode, phone, timezone, fiscal_year_start_month, day_cutoff_hour, synced_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+               address_line1, city, state_name, pincode, phone, day_cutoff_hour, synced_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             "#,
             params![
                 outlet.outlet_id, outlet.tenant_id, outlet.outlet_code, outlet.trade_name, outlet.legal_name,
                 outlet.gstin, outlet.gst_state_code, outlet.fssai_number, outlet.address_line1, outlet.city,
-                outlet.state_name, outlet.pincode, outlet.phone, outlet.timezone, outlet.fiscal_year_start_month,
+                outlet.state_name, outlet.pincode, outlet.phone,
                 outlet.day_cutoff_hour, outlet.synced_at,
             ],
         )?;
@@ -219,14 +217,13 @@ impl LocalDb {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT outlet_id, tenant_id, outlet_code, trade_name, legal_name, gstin, gst_state_code, fssai_number, address_line1, city, state_name, pincode, phone, timezone, fiscal_year_start_month, day_cutoff_hour, synced_at FROM outlet_snapshot LIMIT 1",
+                "SELECT outlet_id, tenant_id, outlet_code, trade_name, legal_name, gstin, gst_state_code, fssai_number, address_line1, city, state_name, pincode, phone, day_cutoff_hour, synced_at FROM outlet_snapshot LIMIT 1",
                 [],
                 |r| Ok(LocalOutlet {
                     outlet_id: r.get(0)?, tenant_id: r.get(1)?, outlet_code: r.get(2)?, trade_name: r.get(3)?,
                     legal_name: r.get(4)?, gstin: r.get(5)?, gst_state_code: r.get(6)?, fssai_number: r.get(7)?,
                     address_line1: r.get(8)?, city: r.get(9)?, state_name: r.get(10)?, pincode: r.get(11)?,
-                    phone: r.get(12)?, timezone: r.get(13)?, fiscal_year_start_month: r.get(14)?,
-                    day_cutoff_hour: r.get(15)?, synced_at: r.get(16)?,
+                    phone: r.get(12)?, day_cutoff_hour: r.get(13)?, synced_at: r.get(14)?,
                 }),
             )
             .optional()?)
@@ -298,7 +295,8 @@ impl LocalDb {
             )?;
         }
         for key in [
-            "tax_groups",
+            "tax_slabs",
+            "platform_rules",
             "order_channels",
             "payment_methods",
             "kitchen_stations",
@@ -331,7 +329,8 @@ impl LocalDb {
             .unwrap_or(serde_json::Value::Null);
         let mut out = serde_json::json!({ "outlet_settings": settings });
         for key in [
-            "tax_groups",
+            "tax_slabs",
+            "platform_rules",
             "order_channels",
             "payment_methods",
             "kitchen_stations",

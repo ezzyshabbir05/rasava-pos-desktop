@@ -3,9 +3,11 @@ use rusqlite::params;
 use serde_json::{json, Value};
 
 use super::{
-    calc_line_minor, india_fy_code, load_customer_snapshot_tx, load_invoice_snapshot_tx,
-    load_order_detail_tx, next_seq, record_pos_audit_tx, resolve_outlet_tax_config,
-    snapshot_order_to_outbox, total_tax_bps, AuditEventInput, SettleInvoiceInput,
+    build_seller_tax_snapshot_tx, calc_line_minor, india_fy_code, ist_date_string,
+    load_customer_snapshot_tx, load_invoice_snapshot_tx, load_order_detail_tx,
+    load_synced_tax_and_rules, next_seq, record_pos_audit_tx, resolve_outlet_tax_config,
+    resolve_registration_rule, resolve_rounding_step_minor, round_grand_total_step,
+    snapshot_order_to_outbox, split_tax_with_slabs, AuditEventInput, SettleInvoiceInput,
 };
 use crate::db::{enqueue_outbox_tx, new_uuid, LocalDb};
 
@@ -18,7 +20,7 @@ struct UnbilledLineRow {
     packing_charge_mode: String,
     quantity_thousandths: i64,
     invoiced_quantity_thousandths: i64,
-    tax_group_id: Option<String>,
+    tax_rate_bps: i64,
     is_tax_inclusive: Option<bool>,
     is_discountable: bool,
     is_complimentary: bool,
@@ -33,7 +35,7 @@ struct ChosenBillLine {
     packing_charge_minor: i64,
     packing_charge_mode: String,
     quantity_thousandths: i64,
-    tax_group_id: Option<String>,
+    tax_rate_bps: i64,
     is_tax_inclusive: Option<bool>,
     is_discountable: bool,
     is_complimentary: bool,
@@ -58,10 +60,11 @@ impl LocalDb {
             })
             .map_err(|_| anyhow!("Order not found"))?;
 
-        let (gst_type, pricing_mode, round_mode, tax_groups) = resolve_outlet_tax_config(&tx);
-        let is_gst = gst_type != "UNREGISTERED";
-        let inv_type = if is_gst { "TAX_INVOICE" } else { "BILL_OF_SUPPLY" };
-        let prefix = if is_gst { "INV" } else { "BOS" };
+        let (gst_type, pricing_mode, round_mode) = resolve_outlet_tax_config(&tx);
+        let (tax_slabs, platform_rules) = load_synced_tax_and_rules(&tx);
+        let (is_gst, inv_type_s, prefix_s) = resolve_registration_rule(&platform_rules, &gst_type);
+        let inv_type = inv_type_s.as_str();
+        let prefix = prefix_s.as_str();
 
         let sc_bps: i64 = if let Some(tid) = table_id.as_deref() {
             tx.query_row(
@@ -75,7 +78,7 @@ impl LocalDb {
         };
 
         let mut stmt = tx.prepare(
-            "SELECT id, item_name, variation_name, unit_price_minor, packing_charge_minor, packing_charge_mode, quantity_thousandths, invoiced_quantity_thousandths, tax_group_id, is_tax_inclusive, is_discountable, is_complimentary, selected_modifiers FROM order_items WHERE order_id = ?1 AND kitchen_status != 'VOID' AND quantity_thousandths > invoiced_quantity_thousandths ORDER BY created_at ASC",
+            "SELECT id, item_name, variation_name, unit_price_minor, packing_charge_minor, packing_charge_mode, quantity_thousandths, invoiced_quantity_thousandths, tax_rate_bps, is_tax_inclusive, is_discountable, is_complimentary, selected_modifiers FROM order_items WHERE order_id = ?1 AND kitchen_status != 'VOID' AND quantity_thousandths > invoiced_quantity_thousandths ORDER BY created_at ASC",
         )?;
         let unbilled: Vec<UnbilledLineRow> = stmt
             .query_map(params![order_id], |r| {
@@ -89,7 +92,7 @@ impl LocalDb {
                     packing_charge_mode: r.get(5)?,
                     quantity_thousandths: r.get(6)?,
                     invoiced_quantity_thousandths: r.get(7)?,
-                    tax_group_id: r.get(8)?,
+                    tax_rate_bps: r.get(8)?,
                     is_tax_inclusive: tax_inc.map(|v| v != 0),
                     is_discountable: r.get::<_, i64>(10)? != 0,
                     is_complimentary: r.get::<_, i64>(11)? != 0,
@@ -118,7 +121,7 @@ impl LocalDb {
                             packing_charge_minor: row.packing_charge_minor,
                             packing_charge_mode: row.packing_charge_mode.clone(),
                             quantity_thousandths: take,
-                            tax_group_id: row.tax_group_id.clone(),
+                            tax_rate_bps: row.tax_rate_bps,
                             is_tax_inclusive: row.is_tax_inclusive,
                             is_discountable: row.is_discountable,
                             is_complimentary: row.is_complimentary,
@@ -137,7 +140,7 @@ impl LocalDb {
                     packing_charge_minor: row.packing_charge_minor,
                     packing_charge_mode: row.packing_charge_mode.clone(),
                     quantity_thousandths: row.quantity_thousandths - row.invoiced_quantity_thousandths,
-                    tax_group_id: row.tax_group_id.clone(),
+                    tax_rate_bps: row.tax_rate_bps,
                     is_tax_inclusive: row.is_tax_inclusive,
                     is_discountable: row.is_discountable,
                     is_complimentary: row.is_complimentary,
@@ -153,7 +156,7 @@ impl LocalDb {
         let mut discountable_subtotal = 0i64;
         let mut packing_total = 0i64;
         let mut lines = Vec::new();
-        let mut taxable_lines: Vec<(bool, bool, i64, i64, Vec<(String, String, i64)>)> = Vec::new();
+        let mut taxable_lines: Vec<(bool, bool, i64, i64)> = Vec::new();
         let charge_packing = !order_channel_code.eq_ignore_ascii_case("DINE_IN");
 
         for line in &chosen {
@@ -172,7 +175,7 @@ impl LocalDb {
                     calc_line_minor(line.packing_charge_minor, line.quantity_thousandths, false)
                 };
             }
-            let (bps, comps) = total_tax_bps(&tax_groups, line.tax_group_id.as_deref());
+            let bps = if is_gst { line.tax_rate_bps } else { 0 };
             let display_name = match &line.variation_name {
                 Some(v) if !v.is_empty() => format!("{} ({v})", line.item_name),
                 _ => line.item_name.clone(),
@@ -192,7 +195,7 @@ impl LocalDb {
                 "selected_modifiers": serde_json::from_str::<Value>(&line.selected_modifiers).unwrap_or_else(|_| json!([])),
             }));
             if is_gst && !line.is_complimentary && bps > 0 && line_amt > 0 {
-                taxable_lines.push((line_inclusive, line.is_discountable, line_amt, bps, comps));
+                taxable_lines.push((line_inclusive, line.is_discountable, line_amt, bps));
             }
         }
 
@@ -222,11 +225,13 @@ impl LocalDb {
             remaining_discount.min(discountable_subtotal)
         };
 
-        // Compute per-line tax after discount allocation so inclusive/exclusive mixes and tax_breakdown stay exact.
+        // Compute per-line tax after discount allocation using effective-dated synced slabs.
+        let bill_date_ist = ist_date_string(now_ts);
+        let mut tax_regime = "GST".to_string();
         let mut tax_buckets: std::collections::BTreeMap<(String, String, i64), i64> = std::collections::BTreeMap::new();
         let mut excl_tax_total = 0i64;
         let mut tax_minor = 0i64;
-        for (line_inclusive, is_disc, line_amt, bps, comps) in taxable_lines {
+        for (line_inclusive, is_disc, line_amt, bps) in taxable_lines {
             let taxable_base = if is_disc && applied_discount > 0 && discountable_subtotal > 0 {
                 let line_disc = (applied_discount * line_amt + discountable_subtotal / 2) / discountable_subtotal;
                 (line_amt - line_disc).max(0)
@@ -244,8 +249,9 @@ impl LocalDb {
                 t
             };
             tax_minor += line_tax;
-            for (code, cname, cbps) in comps {
-                let share = (line_tax * cbps + bps / 2) / bps;
+            let (slab_regime, splits) = split_tax_with_slabs(&tax_slabs, bps, line_tax, &bill_date_ist);
+            tax_regime = slab_regime;
+            for (code, cname, cbps, share) in splits {
                 *tax_buckets.entry((code, cname, cbps)).or_insert(0) += share;
             }
         }
@@ -254,7 +260,8 @@ impl LocalDb {
         let service_charge_minor = if sc_bps > 0 { (after_disc * sc_bps + 5_000) / 10_000 } else { 0 };
         let charges_minor = service_charge_minor + packing_total;
         let pre_round = after_disc + charges_minor + excl_tax_total;
-        let grand_total = super::round_grand_total(pre_round, &round_mode);
+        let round_step = resolve_rounding_step_minor(&platform_rules, &round_mode);
+        let grand_total = round_grand_total_step(pre_round, round_step);
         let round_off = grand_total - pre_round;
         let tax_breakdown: Vec<Value> = tax_buckets
             .into_iter()
@@ -267,12 +274,14 @@ impl LocalDb {
         let inv_id = new_uuid();
         let split_group_id = if split_items.is_some() { Some(order_id.to_string()) } else { None };
 
+        let seller_snapshot = build_seller_tax_snapshot_tx(&tx, &tax_regime, &gst_type);
         tx.execute(
-            "INSERT INTO invoices (id, order_id, invoice_number, invoice_type, split_group_id, split_label, subtotal_minor, discount_minor, charges_minor, tax_minor, round_off_minor, grand_total_minor, paid_minor, refunded_minor, tax_breakdown, line_items, status, supply_type, customer_id, reprint_count, original_printed_at, created_by_name, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, ?13, ?14, 'UNPAID', 'B2C', ?15, 0, NULL, ?16, ?17)",
+            "INSERT INTO invoices (id, order_id, invoice_number, invoice_type, split_group_id, split_label, subtotal_minor, discount_minor, charges_minor, tax_minor, round_off_minor, grand_total_minor, paid_minor, refunded_minor, tax_breakdown, line_items, status, tax_regime, seller_tax_snapshot, supply_type, customer_id, reprint_count, original_printed_at, created_by_name, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, ?13, ?14, 'UNPAID', ?15, ?16, 'B2C', ?17, 0, NULL, ?18, ?19)",
             params![
                 inv_id, order_id, inv_number, inv_type, split_group_id, split_label,
                 subtotal, applied_discount, charges_minor, tax_minor, round_off, grand_total,
                 Value::Array(tax_breakdown).to_string(), Value::Array(lines).to_string(),
+                tax_regime, seller_snapshot.to_string(),
                 customer_id, actor_name, now_ts,
             ],
         )?;
@@ -390,8 +399,8 @@ impl LocalDb {
         let new_paid = already_paid + added_paid;
         let next_status = if new_paid >= grand_total { "PAID" } else if new_paid > 0 { "PARTIAL" } else { "UNPAID" };
         tx.execute(
-            "UPDATE invoices SET paid_minor = ?2, status = ?3, supply_type = ?4, buyer_tax_id = COALESCE(?5, buyer_tax_id), customer_id = COALESCE(?6, customer_id) WHERE id = ?1",
-            params![input.invoice_id, new_paid, next_status, input.supply_type, input.buyer_tax_id, input.customer_id],
+            "UPDATE invoices SET paid_minor = ?2, status = ?3, supply_type = ?4, buyer_gstin = COALESCE(?5, buyer_gstin), customer_id = COALESCE(?6, customer_id) WHERE id = ?1",
+            params![input.invoice_id, new_paid, next_status, input.supply_type, input.buyer_gstin, input.customer_id],
         )?;
         // Petpooja model: auto-deduct mapped recipes ONCE when the invoice is finalized/PAID.
         if next_status == "PAID" {
@@ -412,6 +421,7 @@ impl LocalDb {
         )?;
         if unpaid_invs == 0 && unbilled_items == 0 {
             tx.execute("UPDATE orders SET status = 'CLOSED', updated_at = ?2 WHERE id = ?1", params![order_id, input.now_ts])?;
+            tx.execute("DELETE FROM table_sessions WHERE active_order_id = ?1", params![order_id])?;
         }
 
         let inv_snap = load_invoice_snapshot_tx(&tx, input.invoice_id)?;
@@ -616,15 +626,16 @@ impl LocalDb {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
 
-        let (order_id, orig_no, inv_type, grand_total, paid_minor, prev_refunded, tax_minor, tax_raw, supply_type, buyer_tax_id, customer_id, status): (
-            String, String, String, i64, i64, i64, i64, String, String, Option<String>, Option<String>, String,
+        let (order_id, orig_no, inv_type, grand_total, paid_minor, prev_refunded, tax_minor, tax_raw, tax_regime, seller_snap_raw, supply_type, buyer_gstin, customer_id, status): (
+            String, String, String, i64, i64, i64, i64, String, String, String, String, Option<String>, Option<String>, String,
         ) = tx
             .query_row(
-                "SELECT order_id, invoice_number, invoice_type, grand_total_minor, paid_minor, refunded_minor, tax_minor, tax_breakdown, supply_type, buyer_tax_id, customer_id, status FROM invoices WHERE id = ?1",
+                "SELECT order_id, invoice_number, invoice_type, grand_total_minor, paid_minor, refunded_minor, tax_minor, tax_breakdown, tax_regime, seller_tax_snapshot, supply_type, buyer_gstin, customer_id, status FROM invoices WHERE id = ?1",
                 params![invoice_id],
                 |r| Ok((
                     r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
                     r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
+                    r.get(12)?, r.get(13)?,
                 )),
             )
             .map_err(|_| anyhow!("Invoice not found."))?;
@@ -686,14 +697,15 @@ impl LocalDb {
             INSERT INTO invoices (
               id, order_id, invoice_number, invoice_type, subtotal_minor, discount_minor, charges_minor,
               tax_minor, round_off_minor, grand_total_minor, paid_minor, refunded_minor,
-              tax_breakdown, line_items, status, supply_type, buyer_tax_id, customer_id,
+              tax_breakdown, line_items, status, tax_regime, seller_tax_snapshot, supply_type, buyer_gstin, customer_id,
               original_invoice_id, refund_reason, created_by_name, created_at
-            ) VALUES (?1, ?2, ?3, 'CREDIT_NOTE', ?4, 0, 0, ?5, 0, ?6, ?6, 0, ?7, ?8, 'PAID', ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            ) VALUES (?1, ?2, ?3, 'CREDIT_NOTE', ?4, 0, 0, ?5, 0, ?6, ?6, 0, ?7, ?8, 'PAID', ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
             "#,
             params![
                 cn_id, order_id, cn_number, cn_subtotal, cn_tax_minor, refund_amount_minor,
                 Value::Array(cn_tbs).to_string(), line_items_val.to_string(),
-                supply_type, buyer_tax_id, customer_id, invoice_id, reason.trim(), actor, now_ts
+                tax_regime, seller_snap_raw,
+                supply_type, buyer_gstin, customer_id, invoice_id, reason.trim(), actor, now_ts
             ],
         )?;
 
@@ -837,7 +849,7 @@ impl LocalDb {
     pub fn list_invoices(&self) -> Vec<Value> {
         let conn = self.conn();
         conn.prepare(
-            "SELECT i.id, i.order_id, o.order_number, o.table_code, o.order_channel_code, i.invoice_number, i.invoice_type, i.split_label, i.subtotal_minor, i.discount_minor, i.charges_minor, i.tax_minor, i.round_off_minor, i.grand_total_minor, i.paid_minor, i.refunded_minor, i.tax_breakdown, i.line_items, i.status, i.supply_type, i.buyer_tax_id, i.original_invoice_id, i.refund_reason, i.reprint_count, i.original_printed_at, i.created_by_name, i.created_at FROM invoices i JOIN orders o ON o.id = i.order_id ORDER BY i.created_at DESC LIMIT 200",
+            "SELECT i.id, i.order_id, o.order_number, o.table_code, o.order_channel_code, i.invoice_number, i.invoice_type, i.split_label, i.subtotal_minor, i.discount_minor, i.charges_minor, i.tax_minor, i.round_off_minor, i.grand_total_minor, i.paid_minor, i.refunded_minor, i.tax_breakdown, i.line_items, i.status, i.supply_type, i.buyer_gstin, i.original_invoice_id, i.refund_reason, i.reprint_count, i.original_printed_at, i.created_by_name, i.created_at FROM invoices i JOIN orders o ON o.id = i.order_id ORDER BY i.created_at DESC LIMIT 200",
         )
         .ok()
         .and_then(|mut s| {
@@ -865,7 +877,7 @@ impl LocalDb {
                     "line_items": serde_json::from_str::<Value>(&ln).unwrap_or_else(|_| json!([])),
                     "status": r.get::<_, String>(18)?,
                     "supply_type": r.get::<_, String>(19)?,
-                    "buyer_tax_id": r.get::<_, Option<String>>(20)?,
+                    "buyer_gstin": r.get::<_, Option<String>>(20)?,
                     "original_invoice_id": r.get::<_, Option<String>>(21)?,
                     "refund_reason": r.get::<_, Option<String>>(22)?,
                     "reprint_count": r.get::<_, i64>(23)?,

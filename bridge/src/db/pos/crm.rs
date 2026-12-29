@@ -183,6 +183,30 @@ impl LocalDb {
             params![id],
             |r| Ok(json!({ "id": id, "guest_name": r.get::<_, String>(0)?, "guest_phone": r.get::<_, String>(1)?, "party_size": r.get::<_, i64>(2)?, "reserved_for": r.get::<_, i64>(3)?, "table_id": r.get::<_, Option<String>>(4)?, "status": r.get::<_, String>(5)?, "notes": r.get::<_, String>(6)? })),
         )?;
+        if next == "SEATED"
+            && let Some(tid) = out.get("table_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+        {
+            tx.execute(
+                r#"
+                INSERT INTO table_sessions (table_id, guest_name, guest_phone, party_size, notes, seated_at, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                ON CONFLICT(table_id) DO UPDATE SET
+                  guest_name = excluded.guest_name,
+                  guest_phone = excluded.guest_phone,
+                  party_size = excluded.party_size,
+                  notes = excluded.notes,
+                  updated_at = excluded.updated_at
+                "#,
+                params![
+                    tid,
+                    out.get("guest_name").and_then(|v| v.as_str()).unwrap_or(""),
+                    out.get("guest_phone").and_then(|v| v.as_str()).unwrap_or(""),
+                    out.get("party_size").and_then(|v| v.as_i64()).unwrap_or(2).clamp(1, 50),
+                    out.get("notes").and_then(|v| v.as_str()).unwrap_or(""),
+                    now_ts,
+                ],
+            )?;
+        }
         enqueue_outbox_tx(&tx, "RESERVATION_UPSERT", &out, now_ts)?;
         tx.commit()?;
         Ok(out)
@@ -253,6 +277,30 @@ impl LocalDb {
             params![id],
             |r| Ok(json!({ "id": id, "guest_name": r.get::<_, String>(0)?, "guest_phone": r.get::<_, String>(1)?, "party_size": r.get::<_, i64>(2)?, "quoted_wait_minutes": r.get::<_, i64>(3)?, "table_id": r.get::<_, Option<String>>(4)?, "status": r.get::<_, String>(5)?, "notes": r.get::<_, String>(6)? })),
         )?;
+        if next == "SEATED"
+            && let Some(tid) = out.get("table_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+        {
+            tx.execute(
+                r#"
+                INSERT INTO table_sessions (table_id, guest_name, guest_phone, party_size, notes, seated_at, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                ON CONFLICT(table_id) DO UPDATE SET
+                  guest_name = excluded.guest_name,
+                  guest_phone = excluded.guest_phone,
+                  party_size = excluded.party_size,
+                  notes = excluded.notes,
+                  updated_at = excluded.updated_at
+                "#,
+                params![
+                    tid,
+                    out.get("guest_name").and_then(|v| v.as_str()).unwrap_or(""),
+                    out.get("guest_phone").and_then(|v| v.as_str()).unwrap_or(""),
+                    out.get("party_size").and_then(|v| v.as_i64()).unwrap_or(2).clamp(1, 50),
+                    out.get("notes").and_then(|v| v.as_str()).unwrap_or(""),
+                    now_ts,
+                ],
+            )?;
+        }
         enqueue_outbox_tx(&tx, "WAITLIST_UPSERT", &out, now_ts)?;
         tx.commit()?;
         Ok(out)

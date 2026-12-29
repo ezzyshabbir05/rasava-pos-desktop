@@ -53,7 +53,9 @@ pub(crate) struct StaffLoginRequest {
 pub(crate) struct StaffApprovalRequest {
     username: String,
     password: String,
-    required_permission: Option<String>,
+    required_permission: String,
+    requested_amount_minor: Option<i64>,
+    requested_bps: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +101,23 @@ pub(crate) async fn local_staff_login(
     }
 }
 
+pub(crate) async fn local_staff_switch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<StaffLoginRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<BridgeError>)> {
+    require_bridge_token(&headers, &state.bridge_token)?;
+    let old_tok = headers
+        .get("x-staff-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let resp = local_staff_login(State(state.clone()), headers, Json(req)).await?;
+    if let Some(tok) = old_tok.filter(|s| !s.trim().is_empty()) {
+        state.db.logout_staff_session(&tok);
+    }
+    Ok(resp)
+}
+
 pub(crate) async fn local_staff_verify_approval(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -121,22 +140,60 @@ pub(crate) async fn local_staff_verify_approval(
             format!("Too many failed attempts. Try again in {wait}s."),
         ));
     }
-    match state
-        .db
-        .verify_staff_approval(username, &req.password, req.required_permission.as_deref())
+    let req_perm = req.required_permission.trim();
+    if !crate::permissions::is_valid_permission(req_perm) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_PERMISSION",
+            format!("Unknown permission '{req_perm}'."),
+        ));
+    }
+    if let Some(amt) = req.requested_amount_minor
+        && amt < 0
     {
-        Some(approver) => {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_AMOUNT",
+            "Approval amount cannot be negative.",
+        ));
+    }
+    if let Some(bps) = req.requested_bps
+        && !(0..=10_000).contains(&bps)
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_DISCOUNT",
+            "Approval discount percentage must be between 0% and 100%.",
+        ));
+    }
+    let requester_id = headers
+        .get("x-staff-token")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|tok| state.db.authenticate_staff_token(tok, now))
+        .map(|s| s.staff_member_id);
+
+    match state.db.create_staff_approval(
+        requester_id.as_deref(),
+        username,
+        &req.password,
+        req_perm,
+        req.requested_amount_minor,
+        req.requested_bps,
+        now,
+    ) {
+        Ok(Some(approver)) => {
             record_attempt(username, true, now);
             Ok(Json(approver))
         }
-        None => {
+        Ok(None) => {
             record_attempt(username, false, now);
             Err(json_err(
                 StatusCode::FORBIDDEN,
                 "INVALID_OVERRIDE_CREDENTIALS",
-                "Credentials are invalid or lack required approval permission.",
+                "Credentials are invalid or lack required permission / limit for this action.",
             ))
         }
+        Err(e) => Err(crate::error::db_err("staff_approval", e)),
     }
 }
 

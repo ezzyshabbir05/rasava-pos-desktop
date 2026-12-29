@@ -139,7 +139,8 @@ pub(crate) async fn local_set_item_availability(
     Path(item_id): Path<String>,
     Json(req): Json<AvailabilityRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<BridgeError>)> {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let actor = crate::pos::require_staff_session(&headers, &state, Utc::now().timestamp())?;
+    crate::pos::require_perm(&actor, "menu.manage")?;
     apply_availability(
         &state,
         "ITEM",
@@ -156,7 +157,8 @@ pub(crate) async fn local_set_catalog_availability(
     headers: HeaderMap,
     Json(req): Json<CatalogAvailabilityRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<BridgeError>)> {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let actor = crate::pos::require_staff_session(&headers, &state, Utc::now().timestamp())?;
+    crate::pos::require_perm(&actor, "menu.manage")?;
     apply_availability(
         &state,
         req.target_type.as_deref().unwrap_or("ITEM"),

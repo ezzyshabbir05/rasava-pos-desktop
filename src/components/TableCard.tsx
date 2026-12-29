@@ -6,7 +6,7 @@ import { Icon } from '@astryxdesign/core/Icon';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { MoreMenu } from '@astryxdesign/core/MoreMenu';
 import { Heading, Text } from '@astryxdesign/core/Text';
-import { CreditCard, PauseCircle, Receipt, UserPlus, UtensilsCrossed } from 'lucide-react';
+import { CreditCard, LogOut, PauseCircle, Receipt, UserPen, UserPlus, UtensilsCrossed } from 'lucide-react';
 import { formatINR } from '../lib/pos-types.ts';
 import {
   formatDurationMinutes,
@@ -17,9 +17,9 @@ import {
 export interface LocalDiningTable {
   id: string;
   outlet_id: string;
-  section_id: string;
+  section_id: string | null;
   table_code: string;
-  seat_capacity: number;
+  seat_capacity: number | null;
   display_order: number;
   is_active: boolean;
   version: number;
@@ -27,6 +27,8 @@ export interface LocalDiningTable {
   running_total_minor?: number;
   order_number?: string | null;
   guest_name?: string | null;
+  guest_phone?: string | null;
+  party_size?: number | null;
   opened_at?: number | null;
   is_hold?: boolean;
 }
@@ -34,9 +36,16 @@ export interface LocalDiningTable {
 export interface TableCardProps {
   table: LocalDiningTable;
   onSelect: (table: LocalDiningTable) => void;
+  onEditGuest?: (table: LocalDiningTable) => void;
+  onReleaseTable?: (table: LocalDiningTable) => void;
 }
 
-export function TableCard({ table, onSelect }: TableCardProps) {
+export function TableCard({
+  table,
+  onSelect,
+  onEditGuest,
+  onReleaseTable,
+}: TableCardProps) {
   const statusKey: NormalizedTableStatus = table.status ?? 'vacant';
   const config = TABLE_STATUS_CONFIG[statusKey];
 
@@ -64,10 +73,40 @@ export function TableCard({ table, onSelect }: TableCardProps) {
       return [
         {
           id: 'seat',
-          label: 'Seat Walk-in Party',
+          label: 'Seat Guests',
           icon: <Icon icon={UserPlus} size="sm" />,
           onClick: () => onSelect(table),
         },
+      ];
+    }
+    if (!table.order_number) {
+      return [
+        {
+          id: 'open-order',
+          label: 'Open in POS Order Punch',
+          icon: <Icon icon={UtensilsCrossed} size="sm" />,
+          onClick: () => onSelect(table),
+        },
+        ...(onEditGuest
+          ? [
+              {
+                id: 'edit-guest',
+                label: 'Edit Guest Details',
+                icon: <Icon icon={UserPen} size="sm" />,
+                onClick: () => onEditGuest(table),
+              },
+            ]
+          : []),
+        ...(onReleaseTable
+          ? [
+              {
+                id: 'release',
+                label: 'Release Table',
+                icon: <Icon icon={LogOut} size="sm" />,
+                onClick: () => onReleaseTable(table),
+              },
+            ]
+          : []),
       ];
     }
     const items: DropdownMenuOption[] = [
@@ -85,7 +124,7 @@ export function TableCard({ table, onSelect }: TableCardProps) {
       },
     ];
     return items;
-  }, [onSelect, statusKey, table]);
+  }, [onEditGuest, onReleaseTable, onSelect, statusKey, table]);
 
   const contextItems = useMemo<ContextMenuOption[]>(
     () => menuItems.map((item) => item as ContextMenuOption),
@@ -156,7 +195,7 @@ export function TableCard({ table, onSelect }: TableCardProps) {
           {statusKey === 'vacant' ? (
             <>
               <Text type="supporting" color="secondary" size="xsm">
-                {table.seat_capacity} seats
+                {table.seat_capacity ? `${table.seat_capacity} seats` : ''}
               </Text>
               <Text type="supporting" color="secondary" size="xsm" weight="medium">
                 Tap to seat
@@ -185,11 +224,21 @@ export function TableCard({ table, onSelect }: TableCardProps) {
           ) : (
             <>
               <Text type="supporting" color="secondary" size="xsm" maxLines={1}>
-                {table.guest_name ? table.guest_name : `${table.seat_capacity} pax`}
+                {table.guest_name
+                  ? table.guest_name
+                  : table.seat_capacity
+                    ? `${table.seat_capacity} pax`
+                    : ''}
               </Text>
-              <Text type="body" weight="bold" size="sm" hasTabularNumbers>
-                {formatINR(table.running_total_minor)}
-              </Text>
+              {table.order_number ? (
+                <Text type="body" weight="bold" size="sm" hasTabularNumbers>
+                  {formatINR(table.running_total_minor)}
+                </Text>
+              ) : (
+                <Text type="supporting" color="secondary" size="xsm" weight="medium">
+                  No order yet
+                </Text>
+              )}
             </>
           )}
         </HStack>

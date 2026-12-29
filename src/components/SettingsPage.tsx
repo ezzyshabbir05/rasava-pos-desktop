@@ -93,7 +93,7 @@ export function SettingsPage({
                   {config.staff_count} staff · {config.roles_count} roles
                 </MetadataListItem>
                 <MetadataListItem label="Taxes & stations">
-                  {config.tax_groups.length} taxes · {config.kitchen_stations.length} stations
+                  {config.tax_slabs?.length ?? 0} slabs · {config.kitchen_stations.length} stations
                 </MetadataListItem>
               </MetadataList>
             ) : (

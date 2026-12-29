@@ -89,9 +89,9 @@ export function isValidSecondarySession(value: unknown): value is SecondarySessi
 
 interface LanTable {
   id: string;
-  section_id?: string;
+  section_id?: string | null;
   table_code: string;
-  seat_capacity: number;
+  seat_capacity?: number | null;
 }
 
 interface LanOrderSummary {
@@ -100,6 +100,14 @@ interface LanOrderSummary {
   table_id: string | null;
   table_code: string | null;
   status: string;
+}
+
+interface LanTableSession {
+  table_id: string;
+  guest_name: string;
+  guest_phone: string;
+  party_size: number;
+  active_order_id: string | null;
 }
 
 interface LanOrderDetail {
@@ -146,6 +154,7 @@ export function SecondaryTerminalView({
 
   const [tables, setTables] = useState<LanTable[]>([]);
   const [orders, setOrders] = useState<LanOrderSummary[]>([]);
+  const [tableSessions, setTableSessions] = useState<LanTableSession[]>([]);
   const [menuPayload, setMenuPayload] = useState<LocalMenuPayload>(EMPTY_LOCAL_MENU);
   const [customItem, setCustomItem] = useState<LocalMenuItem | null>(null);
   const [kots, setKots] = useState<LanKot[]>([]);
@@ -216,11 +225,12 @@ export function SecondaryTerminalView({
     try {
       const [kotRes, stateRes, floorRes] = await Promise.all([
         lanFetch<{ kitchen_order_tickets: LanKot[] }>('/lan/kitchen_order_tickets'),
-        lanFetch<{ orders: LanOrderSummary[] }>('/lan/state'),
+        lanFetch<{ orders: LanOrderSummary[]; table_sessions?: LanTableSession[] }>('/lan/state'),
         isKdsOnly ? Promise.resolve({ tables: [] }) : lanFetch<{ tables: LanTable[] }>('/lan/floorplan'),
       ]);
       setKots((kotRes.kitchen_order_tickets ?? []).filter((k) => ['PENDING', 'PREPARING', 'READY'].includes(k.kitchen_status)));
       setOrders(stateRes.orders ?? []);
+      setTableSessions(stateRes.table_sessions ?? []);
       if (!isKdsOnly) setTables(floorRes.tables ?? []);
       if (activeOrderIdRef.current) {
         try {
@@ -725,18 +735,26 @@ export function SecondaryTerminalView({
               <Grid columns={{ minWidth: 160, max: 6, repeat: 'fit' }} gap={3}>
                 {tables.map((t) => {
                   const occupied = occupiedTables.has(t.id);
+                  const sess = tableSessions.find((s) => s.table_id === t.id);
+                  const stateLabel = occupied || sess ? 'Occupied' : 'Free';
                   return (
                     <Card key={t.id} padding={4}>
                       <VStack gap={2}>
                         <HStack justify="between" vAlign="center" width="100%">
                           <Heading level={5}>{t.table_code}</Heading>
-                          <Text type="supporting" color="secondary">{occupied ? 'Active' : 'Free'}</Text>
+                          <Text type="supporting" color="secondary">{stateLabel}</Text>
                         </HStack>
-                        <Text type="supporting" color="secondary">{t.seat_capacity} seats</Text>
+                        <Text type="supporting" color="secondary">
+                          {sess?.guest_name
+                            ? sess.guest_name
+                            : t.seat_capacity
+                              ? `${t.seat_capacity} seats`
+                              : ''}
+                        </Text>
                         <Button
-                          label={occupied ? 'Open Order' : 'Start Order'}
+                          label={occupied ? 'Open Order' : sess ? 'Take Order' : 'Start Order'}
                           size="sm"
-                          variant={occupied ? 'primary' : 'secondary'}
+                          variant={occupied || sess ? 'primary' : 'secondary'}
                           width="100%"
                           isLoading={busy}
                           clickAction={() => openTable(t.id)}

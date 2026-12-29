@@ -28,6 +28,7 @@ export function CancelKotItemDialog({
   target,
   reasons,
   requireManagerApproval = false,
+  needsApprovalForQty,
   isLoading = false,
   onClose,
   onConfirm,
@@ -35,6 +36,7 @@ export function CancelKotItemDialog({
   target: CancelItemTarget | null;
   reasons?: string[];
   requireManagerApproval?: boolean;
+  needsApprovalForQty?: (qty: number) => boolean;
   isLoading?: boolean;
   onClose: () => void;
   onConfirm: (payload: {
@@ -66,6 +68,7 @@ export function CancelKotItemDialog({
   if (!target) return null;
 
   const isPostCook = ['READY', 'SERVED', 'PREPARING'].includes(target.kotStatus.toUpperCase());
+  const needsApproval = needsApprovalForQty ? needsApprovalForQty(cancelQty) : requireManagerApproval;
   const combinedReason = notes.trim() ? `${selectedReason} — ${notes.trim()}` : selectedReason;
 
   return (
@@ -131,7 +134,7 @@ export function CancelKotItemDialog({
 
             <TextInput label="Remarks" isOptional value={notes} onChange={setNotes} width="100%" />
 
-            {requireManagerApproval && (
+            {needsApproval && (
               <VStack gap={2} width="100%">
                 <TextInput
                   label="Manager Username"
@@ -163,13 +166,13 @@ export function CancelKotItemDialog({
               label={cancelQty < target.maxQty ? `Void ${cancelQty} of ${target.maxQty}` : 'Confirm Void'}
               variant="destructive"
               isLoading={isLoading}
-              isDisabled={requireManagerApproval && (!managerUsername.trim() || !managerPassword)}
+              isDisabled={needsApproval && (!managerUsername.trim() || !managerPassword)}
               onClick={() =>
                 onConfirm({
                   cancelQty,
                   reason: combinedReason,
-                  managerUsername: managerUsername.trim() || undefined,
-                  managerPassword: managerPassword || undefined,
+                  managerUsername: needsApproval ? managerUsername.trim() || undefined : undefined,
+                  managerPassword: needsApproval ? managerPassword || undefined : undefined,
                 })
               }
             />

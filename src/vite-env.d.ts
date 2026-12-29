@@ -30,7 +30,7 @@ declare global {
       getMeta: () => Promise<DesktopMeta>;
       bridge: <T = unknown>(
         route: string,
-        options?: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown },
+        options?: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown; staffToken?: string },
       ) => Promise<BridgeResult<T>>;
       getWindowState: () => Promise<WindowState>;
       minimizeWindow: () => Promise<void>;

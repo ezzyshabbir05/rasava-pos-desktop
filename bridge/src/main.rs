@@ -7,6 +7,7 @@ mod lan_hub;
 mod lease;
 mod mdns;
 mod ops;
+mod permissions;
 mod pos;
 mod printer;
 mod protocol;
@@ -40,7 +41,7 @@ use crate::lease::{
 };
 use crate::lan_hub::{LanIdempotencyCache, LanPairRateLimiter};
 use crate::mdns::MdnsManager;
-use crate::staff::{local_staff_login, local_staff_logout, local_staff_restore, local_staff_verify_approval};
+use crate::staff::{local_staff_login, local_staff_logout, local_staff_restore, local_staff_switch, local_staff_verify_approval};
 use crate::sync::{
     build_signed_station_request, perform_delta_pull, perform_heartbeat, spawn_background_daemon,
     spawn_realtime_sse_daemon, CloudErrorEnvelope, CloudOutletSnapshot,
@@ -547,8 +548,6 @@ async fn local_pairing_poll(
         state_name: outlet_snap.state_name,
         pincode: outlet_snap.pincode,
         phone: outlet_snap.phone,
-        timezone: outlet_snap.timezone,
-        fiscal_year_start_month: outlet_snap.fiscal_year_start_month,
         day_cutoff_hour: outlet_snap.day_cutoff_hour,
         synced_at: server_ts,
     };
@@ -827,6 +826,9 @@ async fn main() -> Result<()> {
         .route("/local/menu/{id}/availability", post(catalog::local_set_item_availability))
         .route("/local/catalog/availability", post(catalog::local_set_catalog_availability))
         .route("/local/floorplan", get(catalog::local_floorplan))
+        .route("/local/tables/{id}/seat", post(pos::local_seat_table))
+        .route("/local/tables/{id}/release", post(pos::local_release_table))
+        .route("/local/tables/{id}/move-session", post(pos::local_move_table_session))
         .route("/local/pos/state", get(pos::local_pos_state))
         .route("/local/orders", post(pos::local_create_order))
         .route("/local/orders/{id}", get(pos::local_get_order))
@@ -880,7 +882,7 @@ async fn main() -> Result<()> {
         .route("/local/inventory/low-stock", get(ops::local_inventory_low_stock))
         .route("/local/inventory/wastage", post(ops::local_log_wastage))
         .route("/local/staff/login", post(local_staff_login))
-        .route("/local/staff/switch", post(local_staff_login))
+        .route("/local/staff/switch", post(local_staff_switch))
         .route("/local/staff/restore", post(local_staff_restore))
         .route("/local/staff/verify-approval", post(local_staff_verify_approval))
         .route("/local/staff/logout", post(local_staff_logout))

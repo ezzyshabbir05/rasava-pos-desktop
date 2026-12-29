@@ -56,7 +56,7 @@ export function SettlePaymentDialog({
   onConfirm: (payload: {
     customer_id?: string | null;
     supply_type: 'B2C' | 'B2B';
-    buyer_tax_id?: string | null;
+    buyer_gstin?: string | null;
     tenders: Array<{
       tender_type: string;
       amount_minor: number;
@@ -87,7 +87,7 @@ export function SettlePaymentDialog({
     setCashTenderedRs(undefined);
     setCustomerId(invoice.customer_id || defaultCustomerId || '');
     setIsB2b(invoice.supply_type === 'B2B');
-    setBuyerGstin(invoice.buyer_tax_id || '');
+    setBuyerGstin(invoice.buyer_gstin || '');
     const half = Math.round(dueMinor / 2) / 100;
     const rest = Number(((dueMinor - Math.round(dueMinor / 2)) / 100).toFixed(2));
     setSplits([
@@ -314,7 +314,7 @@ export function SettlePaymentDialog({
                 onConfirm({
                   customer_id: customerId || null,
                   supply_type: isB2b ? 'B2B' : 'B2C',
-                  buyer_tax_id: isB2b ? buyerGstin.trim() || null : null,
+                  buyer_gstin: isB2b ? buyerGstin.trim().toUpperCase() || null : null,
                   tenders:
                     mode === 'single'
                       ? [

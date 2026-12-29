@@ -492,7 +492,7 @@ mod tests {
         let bill = db.generate_bill(oid, None, None, "Manager", now + 2).unwrap();
         let inv_id = bill["invoice_id"].as_str().unwrap();
         db.settle_invoice(&SettleInvoiceInput {
-            invoice_id: inv_id, customer_id: None, supply_type: "B2C", buyer_tax_id: None,
+            invoice_id: inv_id, customer_id: None, supply_type: "B2C", buyer_gstin: None,
             tenders: &[TenderInput { tender_type: "CASH".into(), amount_minor: 60_000, tendered_minor: Some(60_000), tip_minor: 0, psp_ref: None, customer_id: None }],
             actor_name: "Manager", now_ts: now + 3,
         }).unwrap();
@@ -588,7 +588,7 @@ mod tests {
         let inv_id = bill["invoice_id"].as_str().unwrap();
         let due = bill["order"]["invoices"][0]["grand_total_minor"].as_i64().unwrap();
         db.settle_invoice(&SettleInvoiceInput {
-            invoice_id: inv_id, customer_id: None, supply_type: "B2C", buyer_tax_id: None,
+            invoice_id: inv_id, customer_id: None, supply_type: "B2C", buyer_gstin: None,
             tenders: &[TenderInput { tender_type: "CASH".into(), amount_minor: due, tendered_minor: Some(due), tip_minor: 0, psp_ref: None, customer_id: None }],
             actor_name: "Manager", now_ts: now + 2,
         }).unwrap();

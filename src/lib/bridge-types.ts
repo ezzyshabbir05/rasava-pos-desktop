@@ -108,9 +108,6 @@ export interface LocalConfig {
     kot_prefix: string;
     kds_warning_minutes: number;
     kds_overdue_minutes: number;
-    require_approval_for_cancel: boolean;
-    require_approval_for_reprint: boolean;
-    max_self_discount_bps?: number;
     upi_vpa?: string | null;
     upi_payee_name?: string | null;
     receipt_header?: string;
@@ -119,7 +116,7 @@ export interface LocalConfig {
     auto_print_kot?: boolean;
     auto_print_bill?: boolean;
   } | null;
-  tax_groups: Array<{ id: string; name: string; tax_regime: string }>;
+  tax_slabs?: Array<{ code: string; label: string; rate_bps: number }>;
   payment_methods?: Array<{
     code: string;
     name: string;

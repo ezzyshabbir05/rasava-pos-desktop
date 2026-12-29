@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use crate::db::ops::UpsertPrinterInput;
 use crate::lan_hub::detect_lan_ip;
+use crate::pos::{require_any_perm, require_perm, require_staff_session};
 use crate::{require_bridge_token, AppState, BridgeError};
 
 type ApiRes = Result<Json<Value>, (StatusCode, Json<BridgeError>)>;
@@ -14,8 +15,6 @@ type ApiRes = Result<Json<Value>, (StatusCode, Json<BridgeError>)>;
 #[derive(Debug, Deserialize)]
 pub(crate) struct OpenShiftReq {
     pub opening_cash_minor: i64,
-    #[serde(default)]
-    pub actor_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -24,15 +23,11 @@ pub(crate) struct CashEventReq {
     pub amount_minor: i64,
     #[serde(default)]
     pub reason: String,
-    #[serde(default)]
-    pub actor_name: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CloseShiftReq {
     pub counted_cash_minor: i64,
-    #[serde(default)]
-    pub actor_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -40,8 +35,6 @@ pub(crate) struct DayEndReq {
     #[serde(default = "default_obj")]
     pub cash_denominations: Value,
     pub counted_cash_minor: i64,
-    #[serde(default)]
-    pub actor_name: String,
 }
 
 fn default_obj() -> Value {
@@ -112,10 +105,12 @@ pub(crate) async fn local_open_shift(
     headers: HeaderMap,
     Json(req): Json<OpenShiftReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_any_perm(&actor, &["pos.settle", "reports.view"])?;
     let out = state
         .db
-        .open_shift(req.opening_cash_minor, &req.actor_name, Utc::now().timestamp())
+        .open_shift(req.opening_cash_minor, &actor.display_label(), now_ts)
         .map_err(bad_req)?;
     state.emit_local("SHIFT_UPDATED");
     Ok(Json(out))
@@ -126,10 +121,12 @@ pub(crate) async fn local_cash_event(
     headers: HeaderMap,
     Json(req): Json<CashEventReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_any_perm(&actor, &["pos.settle", "reports.view"])?;
     let out = state
         .db
-        .add_cash_event(&req.kind, req.amount_minor, &req.reason, &req.actor_name, Utc::now().timestamp())
+        .add_cash_event(&req.kind, req.amount_minor, &req.reason, &actor.display_label(), now_ts)
         .map_err(bad_req)?;
     state.emit_local("SHIFT_UPDATED");
     Ok(Json(out))
@@ -140,17 +137,20 @@ pub(crate) async fn local_close_shift(
     headers: HeaderMap,
     Json(req): Json<CloseShiftReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_any_perm(&actor, &["pos.settle", "reports.view"])?;
     let out = state
         .db
-        .close_shift(req.counted_cash_minor, &req.actor_name, Utc::now().timestamp())
+        .close_shift(req.counted_cash_minor, &actor.display_label(), now_ts)
         .map_err(bad_req)?;
     state.emit_local("SHIFT_UPDATED");
     Ok(Json(out))
 }
 
 pub(crate) async fn local_list_day_end(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
+    require_perm(&actor, "reports.view")?;
     Ok(Json(json!({ "reports": state.db.list_day_end_reports() })))
 }
 
@@ -159,11 +159,12 @@ pub(crate) async fn local_create_day_end(
     headers: HeaderMap,
     Json(req): Json<DayEndReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
     let now = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now)?;
+    require_perm(&actor, "reports.view")?;
     let out = state
         .db
-        .generate_day_end_z_report(&req.cash_denominations, req.counted_cash_minor, &req.actor_name, now)
+        .generate_day_end_z_report(&req.cash_denominations, req.counted_cash_minor, &actor.display_label(), now)
         .map_err(bad_req)?;
     // Automatically queue formatted ESC/POS Z-Report slip to printers with Z_REPORT role.
     let outlet_name = state
@@ -213,7 +214,8 @@ pub(crate) async fn local_upsert_printer(
     headers: HeaderMap,
     Json(req): Json<PrinterReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
+    require_perm(&actor, "settings.manage")?;
     let out = state
         .db
         .upsert_printer(&UpsertPrinterInput {
@@ -250,7 +252,8 @@ pub(crate) async fn local_test_printer(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
+    require_perm(&actor, "settings.manage")?;
     let pr = state
         .db
         .get_printer(&id)
@@ -274,7 +277,8 @@ pub(crate) async fn local_delete_printer(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
+    require_perm(&actor, "settings.manage")?;
     state.db.delete_printer(&id);
     Ok(Json(json!({ "ok": true })))
 }
@@ -302,14 +306,16 @@ pub(crate) async fn local_enqueue_print_job(
 }
 
 pub(crate) async fn local_retry_print_jobs(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
+    require_perm(&actor, "settings.manage")?;
     let retried = state.db.retry_all_failed_print_jobs();
     state.emit_local("PRINT_QUEUE_UPDATED");
     Ok(Json(json!({ "retried": retried })))
 }
 
 pub(crate) async fn local_dismiss_print_jobs(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
+    require_perm(&actor, "settings.manage")?;
     let dismissed = state.db.dismiss_failed_print_jobs();
     state.emit_local("PRINT_QUEUE_UPDATED");
     Ok(Json(json!({ "dismissed": dismissed })))
@@ -342,7 +348,8 @@ pub(crate) async fn local_lan_discover(State(state): State<AppState>, headers: H
 }
 
 pub(crate) async fn local_lan_rotate_code(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
+    require_perm(&actor, "settings.manage")?;
     let pairing = state.db.rotate_lan_pairing_code(Utc::now().timestamp()).map_err(bad_req)?;
     let ip = detect_lan_ip();
     let actual_port = state.lan_port.load(std::sync::atomic::Ordering::Relaxed);
@@ -362,7 +369,8 @@ pub(crate) async fn local_lan_revoke_client(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
+    require_perm(&actor, "settings.manage")?;
     state.db.revoke_lan_client(&id);
     Ok(Json(json!({ "ok": true })))
 }
@@ -374,8 +382,6 @@ pub(crate) struct LocalWastageReq {
     pub reason: String,
     #[serde(default)]
     pub notes: String,
-    #[serde(default)]
-    pub actor_name: String,
 }
 
 pub(crate) async fn local_inventory_materials(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
@@ -393,7 +399,9 @@ pub(crate) async fn local_log_wastage(
     headers: HeaderMap,
     Json(req): Json<LocalWastageReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_perm(&actor, "inventory.manage")?;
     let out = state
         .db
         .log_local_wastage(
@@ -401,8 +409,8 @@ pub(crate) async fn local_log_wastage(
             req.quantity_thousandths,
             &req.reason,
             &req.notes,
-            &req.actor_name,
-            Utc::now().timestamp(),
+            &actor.display_label(),
+            now_ts,
         )
         .map_err(bad_req)?;
     state.emit_local("INVENTORY_UPDATED");

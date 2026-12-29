@@ -41,8 +41,6 @@ CREATE TABLE IF NOT EXISTS outlet_snapshot (
   state_name              TEXT NOT NULL,
   pincode                 TEXT NOT NULL,
   phone                   TEXT NOT NULL,
-  timezone                TEXT NOT NULL DEFAULT 'Asia/Kolkata',
-  fiscal_year_start_month INTEGER NOT NULL DEFAULT 4 CHECK (fiscal_year_start_month BETWEEN 1 AND 12),
   day_cutoff_hour         INTEGER NOT NULL DEFAULT 4 CHECK (day_cutoff_hour BETWEEN 0 AND 12),
   synced_at               INTEGER NOT NULL
 );
@@ -98,21 +96,25 @@ CREATE TABLE IF NOT EXISTS staff_roles (
   id               TEXT PRIMARY KEY,
   name             TEXT NOT NULL,
   description      TEXT NOT NULL DEFAULT '',
-  is_super_role    INTEGER NOT NULL DEFAULT 0 CHECK (is_super_role IN (0, 1)),
-  permissions      TEXT NOT NULL DEFAULT '[]',
+  is_owner_role    INTEGER NOT NULL DEFAULT 0 CHECK (is_owner_role IN (0, 1)),
   max_discount_bps INTEGER NOT NULL DEFAULT 0 CHECK (max_discount_bps BETWEEN 0 AND 10000),
   max_void_minor   INTEGER NOT NULL DEFAULT 0 CHECK (max_void_minor >= 0)
 );
 
+CREATE TABLE IF NOT EXISTS staff_role_permissions (
+  role_id         TEXT NOT NULL REFERENCES staff_roles(id) ON DELETE CASCADE,
+  permission_code TEXT NOT NULL,
+  PRIMARY KEY (role_id, permission_code)
+);
+
 CREATE TABLE IF NOT EXISTS staff_members (
-  id                   TEXT PRIMARY KEY,
-  username             TEXT NOT NULL UNIQUE,
-  full_name            TEXT NOT NULL,
-  role_id              TEXT NOT NULL REFERENCES staff_roles(id) ON DELETE RESTRICT,
-  password_hash        TEXT NOT NULL,
-  permission_overrides TEXT NOT NULL DEFAULT '[]',
-  is_active            INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-  version              INTEGER NOT NULL DEFAULT 1
+  id            TEXT PRIMARY KEY,
+  username      TEXT NOT NULL UNIQUE,
+  full_name     TEXT NOT NULL,
+  role_id       TEXT NOT NULL REFERENCES staff_roles(id) ON DELETE RESTRICT,
+  password_hash TEXT NOT NULL,
+  is_active     INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+  version       INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_staff_members_role ON staff_members(role_id);
 
@@ -124,6 +126,21 @@ CREATE TABLE IF NOT EXISTS staff_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_staff_sessions_member ON staff_sessions(staff_member_id);
 
+-- Single-use short-lived override tokens issued after manager credential verification.
+CREATE TABLE IF NOT EXISTS staff_approvals (
+  token_hash          TEXT PRIMARY KEY,
+  requester_staff_id  TEXT,
+  approver_staff_id   TEXT NOT NULL REFERENCES staff_members(id) ON DELETE CASCADE,
+  approver_name       TEXT NOT NULL,
+  approver_role_name  TEXT NOT NULL,
+  required_permission TEXT NOT NULL,
+  max_amount_minor    INTEGER NOT NULL DEFAULT 0,
+  max_bps             INTEGER NOT NULL DEFAULT 0,
+  expires_at          INTEGER NOT NULL,
+  used_at             INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_staff_approvals_expires ON staff_approvals(expires_at);
+
 -- =====================================================================
 -- Floorplan Mirror (Sections & Dining Tables)
 -- =====================================================================
@@ -133,7 +150,7 @@ CREATE TABLE IF NOT EXISTS floor_sections (
   outlet_id              TEXT NOT NULL,
   name                   TEXT NOT NULL,
   service_charge_enabled INTEGER NOT NULL DEFAULT 0 CHECK (service_charge_enabled IN (0, 1)),
-  service_charge_bps     INTEGER NOT NULL DEFAULT 0 CHECK (service_charge_bps BETWEEN 0 AND 2500),
+  service_charge_bps     INTEGER NOT NULL DEFAULT 0 CHECK (service_charge_bps BETWEEN 0 AND 10000),
   display_order          INTEGER NOT NULL DEFAULT 1,
   is_active              INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
   version                INTEGER NOT NULL DEFAULT 1
@@ -143,14 +160,31 @@ CREATE INDEX IF NOT EXISTS idx_floor_sections_order ON floor_sections(is_active,
 CREATE TABLE IF NOT EXISTS dining_tables (
   id            TEXT PRIMARY KEY,
   outlet_id     TEXT NOT NULL,
-  section_id    TEXT NOT NULL REFERENCES floor_sections(id) ON DELETE CASCADE,
+  section_id    TEXT REFERENCES floor_sections(id) ON DELETE RESTRICT,
   table_code    TEXT NOT NULL,
-  seat_capacity INTEGER NOT NULL DEFAULT 4 CHECK (seat_capacity BETWEEN 1 AND 50),
+  seat_capacity INTEGER CHECK (seat_capacity IS NULL OR seat_capacity BETWEEN 1 AND 500),
   display_order INTEGER NOT NULL DEFAULT 1,
   is_active     INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
   version       INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_dining_tables_section ON dining_tables(section_id, is_active, display_order);
+
+-- Live pre-order seating state (Petpooja-style).
+-- Kept separate from dining_tables so cloud floorplan sync (`DELETE FROM dining_tables`) never wipes seated guests.
+CREATE TABLE IF NOT EXISTS table_sessions (
+  table_id        TEXT PRIMARY KEY,
+  customer_id     TEXT,
+  guest_name      TEXT NOT NULL DEFAULT '',
+  guest_phone     TEXT NOT NULL DEFAULT '',
+  party_size      INTEGER NOT NULL DEFAULT 2 CHECK (party_size BETWEEN 1 AND 50),
+  waiter_name     TEXT NOT NULL DEFAULT '',
+  notes           TEXT NOT NULL DEFAULT '',
+  active_order_id TEXT,
+  seated_at       INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_table_sessions_order
+  ON table_sessions(active_order_id) WHERE active_order_id IS NOT NULL;
 
 -- =====================================================================
 -- Outlet-Owned Flat Menu Mirror (Inline Variations & Inline Add-ons)
@@ -187,12 +221,11 @@ CREATE TABLE IF NOT EXISTS menu_items (
   base_price_minor      INTEGER NOT NULL DEFAULT 0 CHECK (base_price_minor >= 0),
   packing_charge_minor  INTEGER NOT NULL DEFAULT 0 CHECK (packing_charge_minor >= 0),
   packing_charge_mode   TEXT NOT NULL DEFAULT 'PER_ITEM' CHECK (packing_charge_mode IN ('PER_ITEM', 'FLAT')),
-  tax_group_id          TEXT,
+  gst_rate_bps          INTEGER NOT NULL DEFAULT 500 CHECK (gst_rate_bps BETWEEN 0 AND 10000),
   is_tax_inclusive      INTEGER CHECK (is_tax_inclusive IS NULL OR is_tax_inclusive IN (0, 1)),
   hsn_sac_code          TEXT,
   kitchen_station       TEXT NOT NULL DEFAULT 'KITCHEN',
   availability_schedule TEXT,
-  external_code         TEXT,
   has_variations        INTEGER NOT NULL DEFAULT 0 CHECK (has_variations IN (0, 1)),
   has_variation_addons  INTEGER NOT NULL DEFAULT 0 CHECK (has_variation_addons IN (0, 1)),
   is_favorite           INTEGER NOT NULL DEFAULT 0 CHECK (is_favorite IN (0, 1)),
@@ -215,10 +248,9 @@ CREATE TABLE IF NOT EXISTS menu_item_variations (
   menu_item_id           TEXT NOT NULL REFERENCES menu_items(id) ON DELETE CASCADE,
   name                   TEXT NOT NULL,
   short_code             TEXT,
-  sku                    TEXT,
   price_minor            INTEGER NOT NULL DEFAULT 0 CHECK (price_minor >= 0),
   packing_charge_minor   INTEGER CHECK (packing_charge_minor IS NULL OR packing_charge_minor >= 0),
-  tax_group_id           TEXT,
+  gst_rate_bps           INTEGER CHECK (gst_rate_bps IS NULL OR gst_rate_bps BETWEEN 0 AND 10000),
   kitchen_station        TEXT,
   is_default             INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
   is_available           INTEGER NOT NULL DEFAULT 1 CHECK (is_available IN (0, 1)),
@@ -242,7 +274,7 @@ CREATE TABLE IF NOT EXISTS addon_groups (
   min_select                INTEGER NOT NULL DEFAULT 0 CHECK (min_select >= 0),
   max_select                INTEGER NOT NULL DEFAULT 0 CHECK (max_select = 0 OR max_select >= min_select),
   allow_multiple_per_option INTEGER NOT NULL DEFAULT 0 CHECK (allow_multiple_per_option IN (0, 1)),
-  max_quantity_per_option   INTEGER NOT NULL DEFAULT 1 CHECK (max_quantity_per_option BETWEEN 1 AND 20),
+  max_quantity_per_option   INTEGER NOT NULL DEFAULT 1 CHECK (max_quantity_per_option >= 1),
   display_order             INTEGER NOT NULL DEFAULT 1,
   is_active                 INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
   version                   INTEGER NOT NULL DEFAULT 1
@@ -416,7 +448,7 @@ CREATE TABLE IF NOT EXISTS order_items (
   packing_charge_mode           TEXT NOT NULL DEFAULT 'PER_ITEM' CHECK (packing_charge_mode IN ('PER_ITEM', 'FLAT')),
   quantity_thousandths          INTEGER NOT NULL CHECK (quantity_thousandths >= 0),
   invoiced_quantity_thousandths INTEGER NOT NULL DEFAULT 0 CHECK (invoiced_quantity_thousandths >= 0),
-  tax_group_id                  TEXT,
+  tax_regime                    TEXT NOT NULL DEFAULT 'GST',
   tax_rate_bps                  INTEGER NOT NULL DEFAULT 0 CHECK (tax_rate_bps BETWEEN 0 AND 10000),
   is_tax_inclusive              INTEGER CHECK (is_tax_inclusive IS NULL OR is_tax_inclusive IN (0, 1)),
   is_discountable               INTEGER NOT NULL DEFAULT 1 CHECK (is_discountable IN (0, 1)),
@@ -467,8 +499,10 @@ CREATE TABLE IF NOT EXISTS invoices (
   tax_breakdown       TEXT NOT NULL DEFAULT '[]',
   line_items          TEXT NOT NULL DEFAULT '[]',
   status              TEXT NOT NULL DEFAULT 'UNPAID' CHECK (status IN ('UNPAID', 'PARTIAL', 'PAID', 'CANCELLED')),
+  tax_regime          TEXT NOT NULL DEFAULT 'GST',
+  seller_tax_snapshot TEXT NOT NULL DEFAULT '{}',
   supply_type         TEXT NOT NULL DEFAULT 'B2C' CHECK (supply_type IN ('B2C', 'B2B')),
-  buyer_tax_id        TEXT,
+  buyer_gstin         TEXT,
   customer_id         TEXT,
   original_invoice_id TEXT,
   refund_reason       TEXT,
@@ -534,7 +568,7 @@ CREATE TABLE IF NOT EXISTS printers (
   connection_type     TEXT NOT NULL DEFAULT 'TCP_9100',
   address             TEXT NOT NULL DEFAULT '',
   port                INTEGER NOT NULL DEFAULT 9100 CHECK (port BETWEEN 1 AND 65535),
-  paper_width_mm      INTEGER NOT NULL DEFAULT 80 CHECK (paper_width_mm IN (58, 80)),
+  paper_width_mm      INTEGER NOT NULL DEFAULT 80 CHECK (paper_width_mm BETWEEN 40 AND 120),
   fallback_printer_id TEXT REFERENCES printers(id) ON DELETE SET NULL,
   opens_cash_drawer   INTEGER NOT NULL DEFAULT 0 CHECK (opens_cash_drawer IN (0, 1)),
   print_roles         TEXT NOT NULL DEFAULT '["RECEIPT","KOT","VOID_KOT","Z_REPORT"]',

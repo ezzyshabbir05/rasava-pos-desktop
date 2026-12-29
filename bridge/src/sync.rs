@@ -83,8 +83,6 @@ pub(crate) struct CloudOutletSnapshot {
     pub state_name: String,
     pub pincode: String,
     pub phone: String,
-    pub timezone: String,
-    pub fiscal_year_start_month: i64,
     pub day_cutoff_hour: i64,
 }
 
@@ -390,8 +388,7 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
             trade_name: hb.outlet.trade_name, legal_name: hb.outlet.legal_name, gstin: hb.outlet.gstin,
             gst_state_code: hb.outlet.gst_state_code, fssai_number: hb.outlet.fssai_number,
             address_line1: hb.outlet.address_line1, city: hb.outlet.city, state_name: hb.outlet.state_name,
-            pincode: hb.outlet.pincode, phone: hb.outlet.phone, timezone: hb.outlet.timezone,
-            fiscal_year_start_month: hb.outlet.fiscal_year_start_month, day_cutoff_hour: hb.outlet.day_cutoff_hour,
+            pincode: hb.outlet.pincode, phone: hb.outlet.phone, day_cutoff_hour: hb.outlet.day_cutoff_hour,
             synced_at: server_ts,
         };
         let lic = LocalLicense {

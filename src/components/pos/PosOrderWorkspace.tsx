@@ -55,6 +55,13 @@ import {
   type OrderSummary,
   type SelectedModifier,
 } from '../../lib/pos-types.ts';
+import {
+  canApplyDiscountBps,
+  canVoidAmountMinor,
+  hasPermission,
+  type PermissionCode,
+  type StaffSession,
+} from '../../lib/permissions.ts';
 import type { LocalFloorplanPayload } from '../TablesPage.tsx';
 import { FormDialog } from '../ui/FormDialog.tsx';
 import { WorkspaceHeader } from '../WorkspaceHeader.tsx';
@@ -246,9 +253,7 @@ export function PosOrderWorkspace({
   actorName,
   outletName,
   gstin,
-  requirePinForCancel,
-  requirePinForReprint,
-  requirePinForDiscountBps = 0,
+  session,
   onOrderUpdated,
   onMenuChanged,
   onBack,
@@ -270,9 +275,7 @@ export function PosOrderWorkspace({
   actorName: string;
   outletName: string;
   gstin?: string | null;
-  requirePinForCancel: boolean;
-  requirePinForReprint: boolean;
-  requirePinForDiscountBps?: number;
+  session: StaffSession | null;
   onOrderUpdated: (next: OrderDetail) => void;
   onMenuChanged?: () => void;
   onBack: () => void;
@@ -318,7 +321,13 @@ export function PosOrderWorkspace({
   const [cancelInvReason, setCancelInvReason] = useState('');
   const [settleInvoice, setSettleInvoice] = useState<InvoiceRecord | null>(null);
   const [previewInvoice, setPreviewInvoice] = useState<InvoiceRecord | null>(null);
-  const [pinAction, setPinAction] = useState<{ title: string; run: (approver: string) => Promise<void> } | null>(null);
+  const [pinAction, setPinAction] = useState<{
+    title: string;
+    requiredPermission: PermissionCode;
+    requestedAmountMinor?: number;
+    requestedBps?: number;
+    run: (approvalToken: string) => Promise<void>;
+  } | null>(null);
 
   const categoriesMaxSize =
     containerWidth > 0 ? Math.min(280, Math.max(150, Math.floor((containerWidth - 320) * 0.35))) : 280;
@@ -443,6 +452,29 @@ export function PosOrderWorkspace({
   const vacantTables = floorplan.tables.filter((t) => !occupiedTableIds.has(t.id));
   const isLockedForPunch = order.status === 'CLOSED' || order.status === 'CANCELLED' || order.status === 'BILLED';
 
+  const ensureOrderId = useCallback(async (): Promise<string | null> => {
+    if (order.id) return order.id;
+    if (!electron) return null;
+    const createRes = await electron.bridge<OrderDetail>('/local/orders', {
+      method: 'POST',
+      body: {
+        order_channel_code: order.order_channel_code,
+        table_id: order.table_id,
+        customer_id: order.customer_id,
+        guest_name: order.guest_name,
+        guest_phone: order.guest_phone,
+        delivery_address: order.delivery_address,
+        actor_name: actorName,
+      },
+    });
+    if (!createRes.ok || !createRes.data) {
+      toast({ type: 'error', body: createRes.error?.message || 'Failed to create order' });
+      return null;
+    }
+    onOrderUpdated(createRes.data);
+    return createRes.data.id;
+  }, [actorName, electron, onOrderUpdated, order.customer_id, order.delivery_address, order.guest_name, order.guest_phone, order.id, order.order_channel_code, order.table_id, toast]);
+
   const addItemToOrder = useCallback(
     async (
       itemId: string,
@@ -455,7 +487,9 @@ export function PosOrderWorkspace({
       if (!electron) return;
       setBusy(true);
       try {
-        const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/items`, {
+        const orderId = await ensureOrderId();
+        if (!orderId) return;
+        const res = await electron.bridge<OrderDetail>(`/local/orders/${orderId}/items`, {
           method: 'POST',
           body: {
             item_id: itemId,
@@ -475,7 +509,7 @@ export function PosOrderWorkspace({
         setBusy(false);
       }
     },
-    [electron, onOrderUpdated, order.id, toast],
+    [electron, ensureOrderId, onOrderUpdated, toast],
   );
 
   const handleSelectCard = useCallback(
@@ -580,7 +614,7 @@ export function PosOrderWorkspace({
     toast({ type: 'info', body: `Added ${parsed.qty} × ${match.name}` });
   }
 
-  async function runReprint(inv: InvoiceRecord, approver?: string) {
+  async function runReprint(inv: InvoiceRecord, approvalToken?: string) {
     if (!electron) return;
     const res = await electron.bridge<{
       is_reprint: boolean;
@@ -588,7 +622,7 @@ export function PosOrderWorkspace({
       original_printed_at: number | null;
     }>(`/local/invoices/${inv.id}/reprint`, {
       method: 'POST',
-      body: { actor_name: actorName, approved_by_name: approver },
+      body: { approval_token: approvalToken },
     });
     if (!res.ok || !res.data) {
       toast({ type: 'error', body: res.error?.message || 'Reprint failed' });
@@ -603,11 +637,11 @@ export function PosOrderWorkspace({
     onOrderUpdated({ ...order, invoices: order.invoices.map((x) => (x.id === inv.id ? updatedInv : x)) });
   }
 
-  async function applyDiscount(discountMinor: number, approver?: string) {
+  async function applyDiscount(discountMinor: number, approvalToken?: string) {
     if (!electron) return;
     const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/discount`, {
       method: 'POST',
-      body: { discount_minor: discountMinor, actor_name: actorName, approved_by_name: approver },
+      body: { discount_minor: discountMinor, approval_token: approvalToken },
     });
     if (!res.ok || !res.data) {
       toast({ type: 'error', body: res.error?.message || 'Could not apply discount' });
@@ -616,13 +650,13 @@ export function PosOrderWorkspace({
     onOrderUpdated(res.data);
   }
 
-  async function runCancelInvoice(inv: InvoiceRecord, reason: string, approver?: string) {
+  async function runCancelInvoice(inv: InvoiceRecord, reason: string, approvalToken?: string) {
     if (!electron) return;
     setBusy(true);
     try {
       const res = await electron.bridge<OrderDetail>(`/local/invoices/${inv.id}/cancel`, {
         method: 'POST',
-        body: { reason: reason.trim() || 'Cancelled by cashier', actor_name: actorName, approved_by_name: approver },
+        body: { reason: reason.trim() || 'Cancelled by cashier', approval_token: approvalToken },
       });
       if (!res.ok || !res.data) {
         toast({ type: 'error', body: res.error?.message || 'Cancel failed' });
@@ -770,6 +804,31 @@ export function PosOrderWorkspace({
       notes: string;
     }) => {
       if (!electron) return;
+      if (!order.id) {
+        if (order.table_id) {
+          await electron.bridge(`/local/tables/${order.table_id}/seat`, {
+            method: 'POST',
+            body: {
+              customer_id: payload.customer_id,
+              guest_name: payload.guest_name,
+              guest_phone: payload.guest_phone,
+              party_size: 2,
+              waiter_name: actorName,
+              notes: payload.notes,
+            },
+          });
+        }
+        onOrderUpdated({
+          ...order,
+          customer_id: payload.customer_id,
+          guest_name: payload.guest_name,
+          guest_phone: payload.guest_phone,
+          delivery_address: payload.delivery_address,
+          notes: payload.notes,
+        });
+        toast({ type: 'info', body: 'Guest details saved.' });
+        return;
+      }
       const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/guest`, {
         method: 'PATCH',
         body: payload,
@@ -780,18 +839,36 @@ export function PosOrderWorkspace({
       }
     },
     onApplyDiscount: (discountMinor: number) => {
+      if (discountMinor === 0) {
+        if (!hasPermission(session, 'pos.discount') && !hasPermission(session, 'pos.settle')) {
+          setPinAction({
+            title: 'Authorize Clearing Discount',
+            requiredPermission: 'pos.discount',
+            requestedBps: 0,
+            run: (token) => applyDiscount(0, token),
+          });
+          return;
+        }
+        void applyDiscount(0);
+        return;
+      }
       const discountBps = subtotalMinor > 0 ? Math.round((discountMinor * 10000) / subtotalMinor) : 0;
-      if (requirePinForDiscountBps > 0 && discountBps > requirePinForDiscountBps) {
+      if (!canApplyDiscountBps(session, discountBps)) {
         setPinAction({
           title: `Authorize ${(discountBps / 100).toFixed(1)}% Discount`,
-          run: (approver) => applyDiscount(discountMinor, approver),
+          requiredPermission: 'pos.discount',
+          requestedBps: discountBps,
+          run: (token) => applyDiscount(discountMinor, token),
         });
         return;
       }
       void applyDiscount(discountMinor);
     },
     onHoldToggle: async () => {
-      if (!electron) return;
+      if (!electron || !order.id) {
+        toast({ body: 'Add at least one item before putting an order on hold.' });
+        return;
+      }
       const nextHold = order.status !== 'HOLD';
       const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/hold`, {
         method: 'POST',
@@ -808,21 +885,32 @@ export function PosOrderWorkspace({
     },
     onReopenOrder: async () => {
       if (!electron) return;
-      setBusy(true);
-      try {
-        const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/reopen`, {
-          method: 'POST',
-          body: { actor_name: actorName },
-        });
-        if (res.ok && res.data) {
-          onOrderUpdated(res.data);
-          toast({ type: 'info', body: 'Order reopened for additional items.' });
-        } else {
-          toast({ type: 'error', body: res.error?.message || 'Could not reopen order' });
+      const runReopen = async (approvalToken?: string) => {
+        setBusy(true);
+        try {
+          const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/reopen`, {
+            method: 'POST',
+            body: { approval_token: approvalToken },
+          });
+          if (res.ok && res.data) {
+            onOrderUpdated(res.data);
+            toast({ type: 'info', body: 'Order reopened for additional items.' });
+          } else {
+            toast({ type: 'error', body: res.error?.message || 'Could not reopen order' });
+          }
+        } finally {
+          setBusy(false);
         }
-      } finally {
-        setBusy(false);
+      };
+      if (!hasPermission(session, 'pos.reopen')) {
+        setPinAction({
+          title: 'Authorize Reopen Order',
+          requiredPermission: 'pos.reopen',
+          run: runReopen,
+        });
+        return;
       }
+      await runReopen();
     },
     onUpdateStagedQty: async (item: OrderDetail['items'][number], nextQtyTh: number) => {
       if (!electron) return;
@@ -852,11 +940,23 @@ export function PosOrderWorkspace({
     },
     onToggleComp: async (it: OrderDetail['items'][number]) => {
       if (!electron) return;
-      const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/items/${it.id}/comp`, {
-        method: 'POST',
-        body: { is_complimentary: !it.is_complimentary, reason: 'Guest courtesy', actor_name: actorName },
-      });
-      if (res.ok && res.data) onOrderUpdated(res.data);
+      const runComp = async (approvalToken?: string) => {
+        const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/items/${it.id}/comp`, {
+          method: 'POST',
+          body: { is_complimentary: !it.is_complimentary, reason: 'Guest courtesy', approval_token: approvalToken },
+        });
+        if (res.ok && res.data) onOrderUpdated(res.data);
+        else toast({ type: 'error', body: res.error?.message || 'Could not update complimentary status' });
+      };
+      if (!hasPermission(session, 'pos.comp')) {
+        setPinAction({
+          title: `Authorize Complimentary (${it.item_name})`,
+          requiredPermission: 'pos.comp',
+          run: runComp,
+        });
+        return;
+      }
+      await runComp();
     },
     onVoidItem: (it: OrderDetail['items'][number]) => {
       setCancelTarget({
@@ -871,10 +971,14 @@ export function PosOrderWorkspace({
     onOpenMergeTransfer: () => setMergeOpen(true),
     onGenerateBill: () => void handleGenerateBill(),
     onPrintInvoice: (inv: InvoiceRecord) => {
-      if (requirePinForReprint && Boolean(inv.original_printed_at)) {
+      const canPrint = !inv.original_printed_at
+        ? hasPermission(session, 'pos.settle') || hasPermission(session, 'pos.reprint')
+        : hasPermission(session, 'pos.reprint');
+      if (!canPrint) {
         setPinAction({
           title: `Authorize Reprint (${inv.invoice_number})`,
-          run: (approver) => runReprint(inv, approver),
+          requiredPermission: 'pos.reprint',
+          run: (token) => runReprint(inv, token),
         });
       } else {
         void runReprint(inv);
@@ -1076,14 +1180,22 @@ export function PosOrderWorkspace({
 
       <CancelKotItemDialog
         target={cancelTarget}
-        requireManagerApproval={requirePinForCancel}
+        needsApprovalForQty={(qty) => {
+          const itemUnit =
+            cancelTarget
+              ? order.items.find((x) => x.id === cancelTarget.orderItemId)?.unit_price_minor ?? 0
+              : 0;
+          return !canVoidAmountMinor(session, itemUnit * qty);
+        }}
         isLoading={busy}
         onClose={() => setCancelTarget(null)}
         onConfirm={async ({ cancelQty, reason, managerUsername, managerPassword }) => {
           if (!electron || !cancelTarget) return;
-          let approver: string | undefined;
-          if (requirePinForCancel) {
-            const verify = await electron.bridge<{ name: string; role_name: string }>(
+          const itemUnit = order.items.find((x) => x.id === cancelTarget.orderItemId)?.unit_price_minor ?? 0;
+          const requestedMinor = itemUnit * cancelQty;
+          let approvalToken: string | undefined;
+          if (!canVoidAmountMinor(session, requestedMinor)) {
+            const verify = await electron.bridge<{ approval_token: string }>(
               '/local/staff/verify-approval',
               {
                 method: 'POST',
@@ -1091,20 +1203,21 @@ export function PosOrderWorkspace({
                   username: managerUsername,
                   password: managerPassword,
                   required_permission: 'pos.void_item',
+                  requested_amount_minor: requestedMinor,
                 },
               },
             );
-            if (!verify.ok || !verify.data) {
+            if (!verify.ok || !verify.data?.approval_token) {
               toast({ type: 'error', body: verify.error?.message || 'Manager approval denied' });
               return;
             }
-            approver = `${verify.data.name} (${verify.data.role_name})`;
+            approvalToken = verify.data.approval_token;
           }
           const res = await electron.bridge<OrderDetail>(
             `/local/orders/${cancelTarget.orderId}/items/${cancelTarget.orderItemId}/void`,
             {
               method: 'POST',
-              body: { cancel_qty_th: cancelQty * 1000, reason, actor_name: actorName, approved_by_name: approver },
+              body: { cancel_qty_th: cancelQty * 1000, reason, approval_token: approvalToken },
             },
           );
           if (!res.ok || !res.data) {
@@ -1217,6 +1330,28 @@ export function PosOrderWorkspace({
           if (!electron || !targetTableId) return;
           setBusy(true);
           try {
+            if (!order.id && order.table_id) {
+              const target = floorplan.tables.find((t) => t.id === targetTableId);
+              const moveRes = await electron.bridge<{ ok: boolean }>(
+                `/local/tables/${order.table_id}/move-session`,
+                {
+                  method: 'POST',
+                  body: { target_table_id: targetTableId },
+                },
+              );
+              if (!moveRes.ok) {
+                toast({ type: 'error', body: moveRes.error?.message || 'Move failed' });
+                return;
+              }
+              onOrderUpdated({
+                ...order,
+                table_id: targetTableId,
+                table_code: target?.table_code ?? order.table_code,
+              });
+              setMoveOpen(false);
+              toast({ type: 'info', body: `Moved to Table ${target?.table_code ?? ''}.` });
+              return;
+            }
             const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/move-table`, {
               method: 'POST',
               body: { target_table_id: targetTableId, actor_name: actorName },
@@ -1240,7 +1375,10 @@ export function PosOrderWorkspace({
         />
         <Selector
           label="Target Vacant Table"
-          options={vacantTables.map((t) => ({ value: t.id, label: `Table ${t.table_code} (${t.seat_capacity} seats)` }))}
+          options={vacantTables.map((t) => ({
+            value: t.id,
+            label: t.seat_capacity ? `Table ${t.table_code} (${t.seat_capacity} seats)` : `Table ${t.table_code}`,
+          }))}
           value={targetTableId}
           onChange={(v) => v && setTargetTableId(v)}
         />
@@ -1261,13 +1399,14 @@ export function PosOrderWorkspace({
         isSubmitDisabled={cancelInvReason.trim().length < 2}
         onSubmit={() => {
           if (!cancelInvTarget) return;
-          if (requirePinForCancel) {
+          if (!hasPermission(session, 'pos.cancel_bill')) {
             const target = cancelInvTarget;
             const reason = cancelInvReason;
             setCancelInvTarget(null);
             setPinAction({
               title: `Authorize Cancel (${target.invoice_number})`,
-              run: (approver) => runCancelInvoice(target, reason, approver),
+              requiredPermission: 'pos.cancel_bill',
+              run: (token) => runCancelInvoice(target, reason, token),
             });
             return;
           }
@@ -1291,11 +1430,14 @@ export function PosOrderWorkspace({
       <ManagerApprovalDialog
         isOpen={Boolean(pinAction)}
         title={pinAction?.title}
+        requiredPermission={pinAction?.requiredPermission ?? 'pos.discount'}
+        requestedAmountMinor={pinAction?.requestedAmountMinor}
+        requestedBps={pinAction?.requestedBps}
         onClose={() => setPinAction(null)}
-        onApproved={(approver) => {
+        onApproved={(res) => {
           const fn = pinAction?.run;
           setPinAction(null);
-          if (fn) void fn(approver);
+          if (fn) void fn(res.approvalToken);
         }}
       />
     </>
