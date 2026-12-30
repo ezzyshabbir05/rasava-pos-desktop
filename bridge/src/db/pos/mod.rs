@@ -1,4 +1,4 @@
-mod billing;
+pub(crate) mod billing;
 mod crm;
 mod orders;
 mod outbox;
@@ -275,6 +275,91 @@ pub(super) fn build_seller_tax_snapshot_tx(
     })
 }
 
+/// Validates basic 15-character Indian GSTIN structure (`NNAAAAANNNNAXZX`).
+pub(super) fn validate_indian_gstin(raw: &str) -> Result<String> {
+    let norm = raw.trim().to_ascii_uppercase();
+    if norm.len() != 15 {
+        return Err(anyhow!("Buyer GSTIN must be exactly 15 characters."));
+    }
+    let bytes = norm.as_bytes();
+    if !bytes[0].is_ascii_digit() || !bytes[1].is_ascii_digit() {
+        return Err(anyhow!("Buyer GSTIN must start with a 2-digit state code."));
+    }
+    if !bytes[2..7].iter().all(|b| b.is_ascii_uppercase())
+        || !bytes[7..11].iter().all(|b| b.is_ascii_digit())
+        || !bytes[11].is_ascii_uppercase()
+        || !bytes[12].is_ascii_alphanumeric()
+        || bytes[13] != b'Z'
+        || !bytes[14].is_ascii_alphanumeric()
+    {
+        return Err(anyhow!("Buyer GSTIN format is invalid (expected e.g. 29ABCDE1234F1Z5)."));
+    }
+    Ok(norm)
+}
+
+/// For inter-state B2B supplies (buyer GSTIN state code != seller state code), collapses
+/// intra-state `CGST` + `SGST`/`UTGST` tax breakdown entries into `IGST` per slab.
+pub(super) fn reclassify_tax_breakdown_for_supply(
+    tax_breakdown_json: &str,
+    seller_state_code: Option<&str>,
+    buyer_gstin: Option<&str>,
+    supply_type: &str,
+) -> String {
+    if !supply_type.eq_ignore_ascii_case("B2B") {
+        return tax_breakdown_json.to_string();
+    }
+    let Some(seller_sc) = seller_state_code.map(str::trim).filter(|s| s.len() == 2) else {
+        return tax_breakdown_json.to_string();
+    };
+    let Some(buyer_g) = buyer_gstin.map(str::trim).filter(|s| s.len() >= 2) else {
+        return tax_breakdown_json.to_string();
+    };
+    let buyer_sc = &buyer_g[..2];
+    if seller_sc.eq_ignore_ascii_case(buyer_sc) {
+        return tax_breakdown_json.to_string();
+    }
+    let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(tax_breakdown_json) else {
+        return tax_breakdown_json.to_string();
+    };
+    let mut igst_amt = 0i64;
+    let mut igst_taxable = 0i64;
+    let mut igst_rate_bps = 0i64;
+    let mut non_gst: Vec<Value> = Vec::new();
+    let mut saw_intra = false;
+    for entry in entries {
+        let code = entry.get("code").and_then(|v| v.as_str()).unwrap_or("").to_ascii_uppercase();
+        if matches!(code.as_str(), "CGST" | "SGST" | "UTGST") {
+            saw_intra = true;
+            igst_amt += entry.get("amount_minor").and_then(|v| v.as_i64()).unwrap_or(0);
+            igst_rate_bps += entry.get("rate_bps").and_then(|v| v.as_i64()).unwrap_or(0);
+            let tb = entry.get("taxable_minor").and_then(|v| v.as_i64()).unwrap_or(0);
+            if tb > igst_taxable {
+                igst_taxable = tb;
+            }
+        } else {
+            non_gst.push(entry);
+        }
+    }
+    if !saw_intra {
+        return tax_breakdown_json.to_string();
+    }
+    let pct = (igst_rate_bps as f64) / 100.0;
+    let label = if (pct.fract()).abs() < 0.001 {
+        format!("IGST ({:.0}%)", pct)
+    } else {
+        format!("IGST ({:.2}%)", pct)
+    };
+    let mut out = vec![json!({
+        "code": "IGST",
+        "name": label,
+        "rate_bps": igst_rate_bps,
+        "taxable_minor": igst_taxable,
+        "amount_minor": igst_amt,
+    })];
+    out.extend(non_gst);
+    Value::Array(out).to_string()
+}
+
 /// Splits `line_tax` using the matching synced `tax_slabs` entry active on `bill_date_ist` (`YYYY-MM-DD`).
 /// Falls back to 50/50 CGST + SGST if no matching slab exists offline.
 pub(super) fn split_tax_with_slabs(
@@ -461,8 +546,8 @@ pub(super) fn modifier_delta_sum(modifiers: &Value) -> i64 {
 pub(super) fn load_invoice_snapshot_tx(conn: &Connection, invoice_id: &str) -> Result<Value> {
     conn.query_row(
         r#"
-        SELECT id, order_id, invoice_number, invoice_type, split_group_id, split_label,
-               subtotal_minor, discount_minor, charges_minor, tax_minor, round_off_minor,
+        SELECT id, order_id, invoice_number, invoice_type,
+               subtotal_minor, discount_minor, charges_minor, charges_breakdown, tax_minor, round_off_minor,
                grand_total_minor, paid_minor, refunded_minor, tax_breakdown, line_items,
                status, tax_regime, seller_tax_snapshot, supply_type, buyer_gstin, customer_id, original_invoice_id,
                refund_reason, reprint_count, original_printed_at, created_by_name, created_at
@@ -470,38 +555,38 @@ pub(super) fn load_invoice_snapshot_tx(conn: &Connection, invoice_id: &str) -> R
         "#,
         params![invoice_id],
         |r| {
-            let tb_raw: String = r.get(14)?;
-            let ln_raw: String = r.get(15)?;
-            let seller_snap_raw: String = r.get(18)?;
+            let cb_raw: String = r.get(7)?;
+            let tb_raw: String = r.get(13)?;
+            let ln_raw: String = r.get(14)?;
+            let seller_snap_raw: String = r.get(17)?;
             Ok(json!({
                 "id": r.get::<_, String>(0)?,
                 "order_id": r.get::<_, String>(1)?,
                 "invoice_number": r.get::<_, String>(2)?,
                 "invoice_type": r.get::<_, String>(3)?,
-                "split_group_id": r.get::<_, Option<String>>(4)?,
-                "split_label": r.get::<_, Option<String>>(5)?,
-                "subtotal_minor": r.get::<_, i64>(6)?,
-                "discount_minor": r.get::<_, i64>(7)?,
-                "charges_minor": r.get::<_, i64>(8)?,
-                "tax_minor": r.get::<_, i64>(9)?,
-                "round_off_minor": r.get::<_, i64>(10)?,
-                "grand_total_minor": r.get::<_, i64>(11)?,
-                "paid_minor": r.get::<_, i64>(12)?,
-                "refunded_minor": r.get::<_, i64>(13)?,
+                "subtotal_minor": r.get::<_, i64>(4)?,
+                "discount_minor": r.get::<_, i64>(5)?,
+                "charges_minor": r.get::<_, i64>(6)?,
+                "charges_breakdown": serde_json::from_str::<Value>(&cb_raw).unwrap_or_else(|_| json!([])),
+                "tax_minor": r.get::<_, i64>(8)?,
+                "round_off_minor": r.get::<_, i64>(9)?,
+                "grand_total_minor": r.get::<_, i64>(10)?,
+                "paid_minor": r.get::<_, i64>(11)?,
+                "refunded_minor": r.get::<_, i64>(12)?,
                 "tax_breakdown": serde_json::from_str::<Value>(&tb_raw).unwrap_or_else(|_| json!([])),
                 "line_items": serde_json::from_str::<Value>(&ln_raw).unwrap_or_else(|_| json!([])),
-                "status": r.get::<_, String>(16)?,
-                "tax_regime": r.get::<_, String>(17)?,
+                "status": r.get::<_, String>(15)?,
+                "tax_regime": r.get::<_, String>(16)?,
                 "seller_tax_snapshot": serde_json::from_str::<Value>(&seller_snap_raw).unwrap_or_else(|_| json!({})),
-                "supply_type": r.get::<_, String>(19)?,
-                "buyer_gstin": r.get::<_, Option<String>>(20)?,
-                "customer_id": r.get::<_, Option<String>>(21)?,
-                "original_invoice_id": r.get::<_, Option<String>>(22)?,
-                "refund_reason": r.get::<_, Option<String>>(23)?,
-                "reprint_count": r.get::<_, i64>(24)?,
-                "original_printed_at": r.get::<_, Option<i64>>(25)?,
-                "created_by_name": r.get::<_, String>(26)?,
-                "created_at": r.get::<_, i64>(27)?,
+                "supply_type": r.get::<_, String>(18)?,
+                "buyer_gstin": r.get::<_, Option<String>>(19)?,
+                "customer_id": r.get::<_, Option<String>>(20)?,
+                "original_invoice_id": r.get::<_, Option<String>>(21)?,
+                "refund_reason": r.get::<_, Option<String>>(22)?,
+                "reprint_count": r.get::<_, i64>(23)?,
+                "original_printed_at": r.get::<_, Option<i64>>(24)?,
+                "created_by_name": r.get::<_, String>(25)?,
+                "created_at": r.get::<_, i64>(26)?,
             }))
         },
     )
@@ -511,20 +596,21 @@ pub(super) fn load_invoice_snapshot_tx(conn: &Connection, invoice_id: &str) -> R
 /// Loads a complete `KOT_RECORD` JSON snapshot so Cloud upserts preserve `items` & metadata.
 pub(super) fn load_kot_snapshot_tx(conn: &Connection, kot_id: &str) -> Result<Value> {
     conn.query_row(
-        "SELECT id, order_id, kot_number, kot_type, kitchen_status, reprint_count, items, created_by_name, created_at FROM kitchen_order_tickets WHERE id = ?1",
+        "SELECT id, order_id, kot_number, station_code, kot_type, kitchen_status, reprint_count, items, created_by_name, created_at FROM kitchen_order_tickets WHERE id = ?1",
         params![kot_id],
         |r| {
-            let raw: String = r.get(6)?;
+            let raw: String = r.get(7)?;
             Ok(json!({
                 "id": r.get::<_, String>(0)?,
                 "order_id": r.get::<_, String>(1)?,
                 "kot_number": r.get::<_, String>(2)?,
-                "kot_type": r.get::<_, String>(3)?,
-                "kitchen_status": r.get::<_, String>(4)?,
-                "reprint_count": r.get::<_, i64>(5)?,
+                "station_code": r.get::<_, String>(3)?,
+                "kot_type": r.get::<_, String>(4)?,
+                "kitchen_status": r.get::<_, String>(5)?,
+                "reprint_count": r.get::<_, i64>(6)?,
                 "items": serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!([])),
-                "created_by_name": r.get::<_, String>(7)?,
-                "created_at": r.get::<_, i64>(8)?,
+                "created_by_name": r.get::<_, String>(8)?,
+                "created_at": r.get::<_, i64>(9)?,
             }))
         },
     )
@@ -558,9 +644,10 @@ pub(super) fn load_customer_snapshot_tx(conn: &Connection, customer_id: &str) ->
 pub(super) fn load_order_detail_tx(conn: &Connection, order_id: &str) -> Result<Value> {
     let order = conn
         .query_row(
-            "SELECT id, order_number, order_channel_code, table_id, table_code, customer_id, guest_name, guest_phone, delivery_address, status, merged_into_order_id, discount_minor, charges_minor, notes, created_by_name, created_at, updated_at FROM orders WHERE id = ?1",
+            "SELECT id, order_number, order_channel_code, table_id, table_code, customer_id, guest_name, guest_phone, delivery_address, status, merged_into_order_id, parent_order_id, discount_minor, charges_minor, applied_charges, packing_waived, estimate_print_count, notes, created_by_name, created_at, updated_at FROM orders WHERE id = ?1",
             params![order_id],
             |r| {
+                let applied_raw: String = r.get(14)?;
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "order_number": r.get::<_, String>(1)?,
@@ -573,24 +660,28 @@ pub(super) fn load_order_detail_tx(conn: &Connection, order_id: &str) -> Result<
                     "delivery_address": r.get::<_, String>(8)?,
                     "status": r.get::<_, String>(9)?,
                     "merged_into_order_id": r.get::<_, Option<String>>(10)?,
-                    "discount_minor": r.get::<_, i64>(11)?,
-                    "charges_minor": r.get::<_, i64>(12)?,
-                    "notes": r.get::<_, String>(13)?,
-                    "created_by_name": r.get::<_, String>(14)?,
-                    "created_at": r.get::<_, i64>(15)?,
-                    "updated_at": r.get::<_, i64>(16)?,
+                    "parent_order_id": r.get::<_, Option<String>>(11)?,
+                    "discount_minor": r.get::<_, i64>(12)?,
+                    "charges_minor": r.get::<_, i64>(13)?,
+                    "applied_charges": serde_json::from_str::<Value>(&applied_raw).unwrap_or_else(|_| json!([])),
+                    "packing_waived": r.get::<_, i64>(15)? != 0,
+                    "estimate_print_count": r.get::<_, i64>(16)?,
+                    "notes": r.get::<_, String>(17)?,
+                    "created_by_name": r.get::<_, String>(18)?,
+                    "created_at": r.get::<_, i64>(19)?,
+                    "updated_at": r.get::<_, i64>(20)?,
                 }))
             },
         )
         .map_err(|_| anyhow!("Order not found"))?;
 
     let mut items_stmt = conn.prepare(
-        "SELECT id, menu_item_id, menu_item_variation_id, variation_name, item_name, category_name, dietary_type, kitchen_station, unit_price_minor, packing_charge_minor, packing_charge_mode, quantity_thousandths, invoiced_quantity_thousandths, tax_rate_bps, is_tax_inclusive, is_discountable, selected_modifiers, note, is_complimentary, kitchen_status, void_reason, approved_by_name FROM order_items WHERE order_id = ?1 ORDER BY created_at ASC",
+        "SELECT id, menu_item_id, menu_item_variation_id, variation_name, item_name, category_name, dietary_type, kitchen_station, unit_price_minor, packing_charge_minor, packing_charge_mode, quantity_thousandths, tax_rate_bps, is_tax_inclusive, is_discountable, selected_modifiers, note, is_complimentary, kitchen_status, void_reason, approved_by_name, kot_id FROM order_items WHERE order_id = ?1 ORDER BY created_at ASC",
     )?;
     let items: Vec<Value> = items_stmt
         .query_map(params![order_id], |r| {
-            let mods_raw: String = r.get(16)?;
-            let tax_inc: Option<i64> = r.get(14)?;
+            let mods_raw: String = r.get(15)?;
+            let tax_inc: Option<i64> = r.get(13)?;
             Ok(json!({
                 "id": r.get::<_, String>(0)?,
                 "menu_item_id": r.get::<_, Option<String>>(1)?,
@@ -604,16 +695,16 @@ pub(super) fn load_order_detail_tx(conn: &Connection, order_id: &str) -> Result<
                 "packing_charge_minor": r.get::<_, i64>(9)?,
                 "packing_charge_mode": r.get::<_, String>(10)?,
                 "quantity_thousandths": r.get::<_, i64>(11)?,
-                "invoiced_quantity_thousandths": r.get::<_, i64>(12)?,
-                "tax_rate_bps": r.get::<_, i64>(13)?,
+                "tax_rate_bps": r.get::<_, i64>(12)?,
                 "is_tax_inclusive": tax_inc.map(|v| v != 0),
-                "is_discountable": r.get::<_, i64>(15)? != 0,
+                "is_discountable": r.get::<_, i64>(14)? != 0,
                 "selected_modifiers": serde_json::from_str::<Value>(&mods_raw).unwrap_or_else(|_| json!([])),
-                "note": r.get::<_, String>(17)?,
-                "is_complimentary": r.get::<_, i64>(18)? != 0,
-                "kitchen_status": r.get::<_, String>(19)?,
-                "void_reason": r.get::<_, Option<String>>(20)?,
-                "approved_by_name": r.get::<_, Option<String>>(21)?,
+                "note": r.get::<_, String>(16)?,
+                "is_complimentary": r.get::<_, i64>(17)? != 0,
+                "kitchen_status": r.get::<_, String>(18)?,
+                "void_reason": r.get::<_, Option<String>>(19)?,
+                "approved_by_name": r.get::<_, Option<String>>(20)?,
+                "kot_id": r.get::<_, Option<String>>(21)?,
             }))
         })?
         .filter_map(|r| r.ok())
@@ -621,59 +712,64 @@ pub(super) fn load_order_detail_tx(conn: &Connection, order_id: &str) -> Result<
     drop(items_stmt);
 
     let mut kot_stmt = conn.prepare(
-        "SELECT id, kot_number, kot_type, kitchen_status, reprint_count, items, created_by_name, created_at FROM kitchen_order_tickets WHERE order_id = ?1 ORDER BY created_at DESC",
+        "SELECT id, kot_number, station_code, kot_type, kitchen_status, reprint_count, items, created_by_name, created_at FROM kitchen_order_tickets WHERE order_id = ?1 ORDER BY created_at DESC",
     )?;
     let kitchen_order_tickets: Vec<Value> = kot_stmt
         .query_map(params![order_id], |r| {
-            let raw: String = r.get(5)?;
+            let raw: String = r.get(6)?;
             Ok(json!({
                 "id": r.get::<_, String>(0)?,
                 "order_id": order_id,
                 "kot_number": r.get::<_, String>(1)?,
-                "kot_type": r.get::<_, String>(2)?,
-                "kitchen_status": r.get::<_, String>(3)?,
-                "reprint_count": r.get::<_, i64>(4)?,
+                "station_code": r.get::<_, String>(2)?,
+                "kot_type": r.get::<_, String>(3)?,
+                "kitchen_status": r.get::<_, String>(4)?,
+                "reprint_count": r.get::<_, i64>(5)?,
                 "items": serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!([])),
-                "created_by_name": r.get::<_, String>(6)?,
-                "created_at": r.get::<_, i64>(7)?,
+                "created_by_name": r.get::<_, String>(7)?,
+                "created_at": r.get::<_, i64>(8)?,
             }))
         })?
         .filter_map(|r| r.ok())
         .collect();
     drop(kot_stmt);
 
+    let order_channel_code = order.get("order_channel_code").and_then(|v| v.as_str()).unwrap_or("DINE_IN").to_string();
+    let table_code = order.get("table_code").and_then(|v| v.as_str()).map(|s| s.to_string());
     let mut inv_stmt = conn.prepare(
-        "SELECT id, invoice_number, invoice_type, split_group_id, split_label, subtotal_minor, discount_minor, charges_minor, tax_minor, round_off_minor, grand_total_minor, paid_minor, refunded_minor, tax_breakdown, line_items, status, supply_type, buyer_gstin, customer_id, reprint_count, original_printed_at, created_by_name, created_at FROM invoices WHERE order_id = ?1 ORDER BY created_at DESC",
+        "SELECT id, invoice_number, invoice_type, subtotal_minor, discount_minor, charges_minor, charges_breakdown, tax_minor, round_off_minor, grand_total_minor, paid_minor, refunded_minor, tax_breakdown, line_items, status, supply_type, buyer_gstin, customer_id, reprint_count, original_printed_at, created_by_name, created_at FROM invoices WHERE order_id = ?1 ORDER BY created_at DESC",
     )?;
     let invoices: Vec<Value> = inv_stmt
         .query_map(params![order_id], |r| {
-            let tb_raw: String = r.get(13)?;
-            let ln_raw: String = r.get(14)?;
+            let cb_raw: String = r.get(6)?;
+            let tb_raw: String = r.get(12)?;
+            let ln_raw: String = r.get(13)?;
             Ok(json!({
                 "id": r.get::<_, String>(0)?,
                 "order_id": order_id,
+                "order_channel_code": order_channel_code,
+                "table_code": table_code,
                 "invoice_number": r.get::<_, String>(1)?,
                 "invoice_type": r.get::<_, String>(2)?,
-                "split_group_id": r.get::<_, Option<String>>(3)?,
-                "split_label": r.get::<_, Option<String>>(4)?,
-                "subtotal_minor": r.get::<_, i64>(5)?,
-                "discount_minor": r.get::<_, i64>(6)?,
-                "charges_minor": r.get::<_, i64>(7)?,
-                "tax_minor": r.get::<_, i64>(8)?,
-                "round_off_minor": r.get::<_, i64>(9)?,
-                "grand_total_minor": r.get::<_, i64>(10)?,
-                "paid_minor": r.get::<_, i64>(11)?,
-                "refunded_minor": r.get::<_, i64>(12)?,
+                "subtotal_minor": r.get::<_, i64>(3)?,
+                "discount_minor": r.get::<_, i64>(4)?,
+                "charges_minor": r.get::<_, i64>(5)?,
+                "charges_breakdown": serde_json::from_str::<Value>(&cb_raw).unwrap_or_else(|_| json!([])),
+                "tax_minor": r.get::<_, i64>(7)?,
+                "round_off_minor": r.get::<_, i64>(8)?,
+                "grand_total_minor": r.get::<_, i64>(9)?,
+                "paid_minor": r.get::<_, i64>(10)?,
+                "refunded_minor": r.get::<_, i64>(11)?,
                 "tax_breakdown": serde_json::from_str::<Value>(&tb_raw).unwrap_or_else(|_| json!([])),
                 "line_items": serde_json::from_str::<Value>(&ln_raw).unwrap_or_else(|_| json!([])),
-                "status": r.get::<_, String>(15)?,
-                "supply_type": r.get::<_, String>(16)?,
-                "buyer_gstin": r.get::<_, Option<String>>(17)?,
-                "customer_id": r.get::<_, Option<String>>(18)?,
-                "reprint_count": r.get::<_, i64>(19)?,
-                "original_printed_at": r.get::<_, Option<i64>>(20)?,
-                "created_by_name": r.get::<_, String>(21)?,
-                "created_at": r.get::<_, i64>(22)?,
+                "status": r.get::<_, String>(14)?,
+                "supply_type": r.get::<_, String>(15)?,
+                "buyer_gstin": r.get::<_, Option<String>>(16)?,
+                "customer_id": r.get::<_, Option<String>>(17)?,
+                "reprint_count": r.get::<_, i64>(18)?,
+                "original_printed_at": r.get::<_, Option<i64>>(19)?,
+                "created_by_name": r.get::<_, String>(20)?,
+                "created_at": r.get::<_, i64>(21)?,
             }))
         })?
         .filter_map(|r| r.ok())
@@ -698,7 +794,7 @@ impl LocalDb {
         let mut order_stmt = match conn.prepare(
             r#"
             SELECT o.id, o.order_number, o.order_channel_code, o.table_id, o.table_code, o.customer_id,
-                   o.guest_name, o.guest_phone, o.status, o.discount_minor, o.created_at, o.updated_at,
+                   o.guest_name, o.guest_phone, o.status, o.parent_order_id, o.discount_minor, o.created_at, o.updated_at,
                    COALESCE((SELECT SUM(CASE WHEN oi.is_complimentary = 0 AND oi.kitchen_status != 'VOID'
                                THEN (oi.unit_price_minor * oi.quantity_thousandths + 500) / 1000 ELSE 0 END)
                              FROM order_items oi WHERE oi.order_id = o.id), 0) AS subtotal_minor,
@@ -727,14 +823,15 @@ impl LocalDb {
                     "guest_name": r.get::<_, String>(6)?,
                     "guest_phone": r.get::<_, String>(7)?,
                     "status": r.get::<_, String>(8)?,
-                    "discount_minor": r.get::<_, i64>(9)?,
-                    "created_at": r.get::<_, i64>(10)?,
-                    "updated_at": r.get::<_, i64>(11)?,
-                    "subtotal_minor": r.get::<_, i64>(12)?,
-                    "staged_count": r.get::<_, i64>(13)?,
-                    "cooking_count": r.get::<_, i64>(14)?,
-                    "ready_count": r.get::<_, i64>(15)?,
-                    "served_count": r.get::<_, i64>(16)?,
+                    "parent_order_id": r.get::<_, Option<String>>(9)?,
+                    "discount_minor": r.get::<_, i64>(10)?,
+                    "created_at": r.get::<_, i64>(11)?,
+                    "updated_at": r.get::<_, i64>(12)?,
+                    "subtotal_minor": r.get::<_, i64>(13)?,
+                    "staged_count": r.get::<_, i64>(14)?,
+                    "cooking_count": r.get::<_, i64>(15)?,
+                    "ready_count": r.get::<_, i64>(16)?,
+                    "served_count": r.get::<_, i64>(17)?,
                 }))
             })
             .ok()
@@ -750,30 +847,7 @@ impl LocalDb {
             )
             .unwrap_or(0);
 
-        let table_sessions: Vec<Value> = conn
-            .prepare(
-                "SELECT table_id, customer_id, guest_name, guest_phone, party_size, waiter_name, notes, active_order_id, seated_at, updated_at FROM table_sessions ORDER BY seated_at ASC",
-            )
-            .ok()
-            .and_then(|mut s| {
-                s.query_map([], |r| {
-                    Ok(json!({
-                        "table_id": r.get::<_, String>(0)?,
-                        "customer_id": r.get::<_, Option<String>>(1)?,
-                        "guest_name": r.get::<_, String>(2)?,
-                        "guest_phone": r.get::<_, String>(3)?,
-                        "party_size": r.get::<_, i64>(4)?,
-                        "waiter_name": r.get::<_, String>(5)?,
-                        "notes": r.get::<_, String>(6)?,
-                        "active_order_id": r.get::<_, Option<String>>(7)?,
-                        "seated_at": r.get::<_, i64>(8)?,
-                        "updated_at": r.get::<_, i64>(9)?,
-                    }))
-                })
-                .ok()
-                .map(|rows| rows.filter_map(|x| x.ok()).collect())
-            })
-            .unwrap_or_default();
+        let table_sessions = orders::list_table_sessions_tx(&conn);
 
         json!({
             "orders": orders,
@@ -797,8 +871,8 @@ mod tests {
 
         db.save_tables_bundle(&json!({
             "sections": [
-                { "id": "s1", "outlet_id": "o1", "name": "Non-AC", "service_charge_enabled": false, "service_charge_bps": 0, "display_order": 1, "is_active": true, "version": 1 },
-                { "id": "s2", "outlet_id": "o1", "name": "AC Hall", "service_charge_enabled": true, "service_charge_bps": 500, "display_order": 2, "is_active": true, "version": 1 }
+                { "id": "s1", "outlet_id": "o1", "name": "Non-AC", "display_order": 1, "is_active": true, "version": 1 },
+                { "id": "s2", "outlet_id": "o1", "name": "AC Hall", "display_order": 2, "is_active": true, "version": 1 }
             ],
             "tables": [
                 { "id": "t1", "outlet_id": "o1", "section_id": "s1", "table_code": "T1", "seat_capacity": 4, "display_order": 1, "is_active": true, "version": 1 },
@@ -839,24 +913,39 @@ mod tests {
         let ord = db.move_order_table(ord_id, "t2", "Cashier", now).unwrap();
         assert_eq!(ord["items"][0]["unit_price_minor"], 25000);
 
-        // Split bill: 1x on Split 1, 1x on Split 2
-        let b1 = db.generate_bill(ord_id, Some(&[(order_item_id.clone(), 1000)]), Some("Split 1"), "Cashier", now).unwrap();
-        let b2 = db.generate_bill(ord_id, Some(&[(order_item_id.clone(), 1000)]), Some("Split 2"), "Cashier", now).unwrap();
+        // Split order into sibling orders: 1x on source, 1x on sibling
+        let split_res = db.split_order_items(ord_id, &[(order_item_id.clone(), 1000)], "Cashier", now).unwrap();
+        let sib_id = split_res["sibling"]["id"].as_str().unwrap().to_string();
+        assert_eq!(split_res["sibling"]["parent_order_id"], ord_id);
+        assert_eq!(split_res["source"]["items"][0]["quantity_thousandths"], 1000);
+        assert_eq!(split_res["sibling"]["items"][0]["quantity_thousandths"], 1000);
+
+        let b1 = db.generate_bill(ord_id, "Cashier", now).unwrap();
+        let b2 = db.generate_bill(&sib_id, "Cashier", now).unwrap();
         let inv1_id = b1["invoice_id"].as_str().unwrap();
         let inv2_id = b2["invoice_id"].as_str().unwrap();
-        assert_eq!(b2["order"]["items"][0]["invoiced_quantity_thousandths"], 2000);
 
-        // Cancelling Split 2 ONLY releases Split 2's 1x qty (Split 1 stays billed!)
+        // Generating a second active invoice on the same order must fail
+        assert!(db.generate_bill(ord_id, "Cashier", now).is_err());
+
+        // Cancelling unpaid bill on sibling reopens sibling to OPEN
         db.cancel_invoice(inv2_id, "Guest split changed", "Cashier", None, now).unwrap();
-        assert_eq!(db.get_order_detail(ord_id).unwrap()["items"][0]["invoiced_quantity_thousandths"], 1000);
+        assert_eq!(db.get_order_detail(&sib_id).unwrap()["status"], "OPEN");
 
-        // Settle Split 1 via Khata (₹250 + 5% AC service charge = ₹263 rounded)
+        // Settle source order via Khata (₹250 — no auto-added section charge!)
         db.settle_invoice(&SettleInvoiceInput {
             invoice_id: inv1_id, customer_id: Some(cust_id), supply_type: "B2C", buyer_gstin: None,
-            tenders: &[TenderInput { tender_type: "CREDIT".into(), amount_minor: 26300, tendered_minor: None, tip_minor: 0, psp_ref: None, customer_id: Some(cust_id.into()) }],
+            tenders: &[TenderInput { tender_type: "CREDIT".into(), amount_minor: 25000, tendered_minor: None, tip_minor: 0, psp_ref: None, customer_id: Some(cust_id.into()) }],
             actor_name: "Cashier", now_ts: now,
         }).unwrap();
-        assert_eq!(db.list_customers()[0]["credit_balance_minor"], 26300);
+        assert_eq!(db.list_customers()[0]["credit_balance_minor"], 25000);
+
+        // Table must remain occupied while sibling order is still OPEN
+        assert_eq!(db.list_table_sessions().len(), 1);
+
+        // Cancelling or reopening a PAID invoice must be rejected (must use Credit Note)
+        assert!(db.cancel_invoice(inv1_id, "Customer returned dish", "Cashier", None, now + 10).is_err());
+        assert!(db.reopen_order(ord_id, "Customer changed mind", "Cashier", None, now + 10).is_err());
 
         // First print marks original_printed_at with reprint_count = 0; second print bumps reprint_count = 1
         let p1 = db.increment_invoice_reprint(inv1_id, "Cashier", None, now).unwrap();
@@ -872,15 +961,20 @@ mod tests {
             e["event_type"] == "INVOICE_RECORD" && e["payload"]["id"].as_str() == Some(inv1_id)
         }).unwrap();
         assert_eq!(last_inv1["payload"]["status"], "PAID");
-        assert_eq!(last_inv1["payload"]["paid_minor"], 26300);
-        assert_eq!(last_inv1["payload"]["grand_total_minor"], 26300);
+        assert_eq!(last_inv1["payload"]["paid_minor"], 25000);
+        assert_eq!(last_inv1["payload"]["grand_total_minor"], 25000);
         assert_eq!(last_inv1["payload"]["reprint_count"], 1);
 
-        // Cancelling a PAID Credit invoice reverses Khata balance and order charges_minor
-        db.cancel_invoice(inv1_id, "Customer returned dish", "Cashier", None, now + 10).unwrap();
-        assert_eq!(db.list_customers()[0]["credit_balance_minor"], 0);
-        assert_eq!(db.get_order_detail(ord_id).unwrap()["charges_minor"], 0);
-        assert_eq!(db.get_order_detail(ord_id).unwrap()["items"][0]["invoiced_quantity_thousandths"], 0);
+        // Bill and settle sibling order -> NOW the table session is cleared!
+        let b2_again = db.generate_bill(&sib_id, "Cashier", now + 15).unwrap();
+        let inv2_again = b2_again["invoice_id"].as_str().unwrap();
+        let sib_total = b2_again["order"]["invoices"][0]["grand_total_minor"].as_i64().unwrap();
+        db.settle_invoice(&SettleInvoiceInput {
+            invoice_id: inv2_again, customer_id: None, supply_type: "B2C", buyer_gstin: None,
+            tenders: &[TenderInput { tender_type: "CASH".into(), amount_minor: sib_total, tendered_minor: Some(sib_total), tip_minor: 0, psp_ref: None, customer_id: None }],
+            actor_name: "Cashier", now_ts: now + 20,
+        }).unwrap();
+        assert!(db.list_table_sessions().is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -969,8 +1063,13 @@ mod tests {
         db.apply_order_discount(oid, 2000, "Cashier", None, now).unwrap();
 
         let excl_id = ord["items"].as_array().unwrap().iter().find(|i| i["item_name"] == "Curry").unwrap()["id"].as_str().unwrap().to_string();
-        let b1 = db.generate_bill(oid, Some(&[(excl_id, 1000)]), Some("Split 1"), "Cashier", now).unwrap();
-        // Half of ₹20 order discount (₹10) allocated to Split 1; non-discountable incl Water stays untouched
+        let split_res = db.split_order_items(oid, &[(excl_id, 1000)], "Cashier", now).unwrap();
+        let sib_id = split_res["sibling"]["id"].as_str().unwrap().to_string();
+        // Split half of order discount cleanly to sibling order
+        db.apply_order_discount(oid, 1000, "Cashier", None, now).unwrap();
+        db.apply_order_discount(&sib_id, 1000, "Cashier", None, now).unwrap();
+
+        let b1 = db.generate_bill(&sib_id, "Cashier", now).unwrap();
         let inv1 = b1["order"]["invoices"].as_array().unwrap().iter().find(|i| i["id"] == b1["invoice_id"]).unwrap();
         assert_eq!(inv1["discount_minor"], 1000);
         // ₹100 - ₹10 = ₹90 + 5% (₹4.50) = ₹94.50 -> rounded NEAREST_WHOLE = ₹95.00
@@ -978,8 +1077,8 @@ mod tests {
         assert_eq!(inv1["grand_total_minor"], 9500);
         assert_eq!(inv1["round_off_minor"], 50);
 
-        // Remaining bill gets remaining ₹10 discount; Water tax (₹5) stays unscaled
-        let b2 = db.generate_bill(oid, None, Some("Split 2"), "Cashier", now).unwrap();
+        // Source order gets remaining ₹10 discount; Water tax (₹5) stays unscaled
+        let b2 = db.generate_bill(oid, "Cashier", now).unwrap();
         let inv2 = b2["order"]["invoices"].as_array().unwrap().iter().find(|i| i["id"] == b2["invoice_id"]).unwrap();
         assert_eq!(inv2["discount_minor"], 1000);
         assert_eq!(inv2["tax_minor"], 950); // ₹4.50 on Curry + ₹5.00 on Water
@@ -993,23 +1092,33 @@ mod tests {
     }
 
     #[test]
-    fn combo_validation_authoritative_delta_and_open_price_guard() {
-        let tmp_dir = std::env::temp_dir().join(format!("rasava-combo-test-{}", Uuid::now_v7()));
+    fn reusable_addon_validation_authoritative_price_and_open_price_guard() {
+        let tmp_dir = std::env::temp_dir().join(format!("rasava-addon-test-{}", Uuid::now_v7()));
         let db = LocalDb::open(&tmp_dir.join("local.sqlite")).unwrap();
         let now = 1_800_000_000;
 
         db.save_catalog_bundle(&json!({
             "categories": [{ "id": "c1", "name": "Meals", "display_order": 1, "is_active": true, "version": 1 }],
+            "addon_groups": [
+                { "id": "ag_spice", "name": "Spice Level", "is_required": true, "max_choices": 1, "allow_repeat": false, "is_active": true, "version": 1 },
+                { "id": "ag_top", "name": "Toppings", "is_required": false, "max_choices": 2, "allow_repeat": true, "is_active": true, "version": 1 }
+            ],
+            "addon_options": [
+                { "id": "ao_mild", "addon_group_id": "ag_spice", "name": "Mild", "dietary_type": "VEG", "price_minor": 0, "is_default": true, "is_available": true, "is_active": true, "display_order": 1, "version": 1 },
+                { "id": "ao_cheese", "addon_group_id": "ag_top", "name": "Extra Cheese", "dietary_type": "VEG", "price_minor": 4000, "is_default": false, "is_available": true, "is_active": true, "display_order": 1, "version": 1 }
+            ],
+            "menu_item_addon_groups": [
+                { "id": "l1", "menu_item_id": "pizza1", "menu_item_variation_id": null, "addon_group_id": "ag_spice", "display_order": 1 },
+                { "id": "l2", "menu_item_id": "pizza1", "menu_item_variation_id": "pv_lg", "addon_group_id": "ag_top", "display_order": 2 }
+            ],
             "items": [
-                { "id": "drink", "category_id": "c1", "category_name": "Meals", "name": "Cola", "dietary_type": "VEG", "base_price_minor": 5000, "has_variations": true, "is_available": true, "is_active": true, "version": 1 },
-                { "id": "combo1", "category_id": "c1", "category_name": "Meals", "name": "Value Combo", "item_type": "COMBO", "dietary_type": "VEG", "base_price_minor": 20000, "is_available": true, "is_active": true, "version": 1 },
+                { "id": "pizza1", "category_id": "c1", "category_name": "Meals", "name": "Farmhouse Pizza", "dietary_type": "VEG", "base_price_minor": 20000, "has_variations": true, "is_available": true, "is_active": true, "version": 1 },
                 { "id": "open1", "category_id": "c1", "category_name": "Meals", "name": "Chef Special", "dietary_type": "VEG", "base_price_minor": 0, "is_open_price": true, "is_available": true, "is_active": true, "version": 1 }
             ],
             "menu_item_variations": [
-                { "id": "dv_lg", "menu_item_id": "drink", "name": "Large", "price_minor": 8000, "is_default": true, "is_available": true, "is_active": true, "display_order": 1, "version": 1 }
+                { "id": "pv_reg", "menu_item_id": "pizza1", "name": "Regular", "price_minor": 20000, "is_default": true, "is_available": true, "is_active": true, "display_order": 1, "version": 1 },
+                { "id": "pv_lg", "menu_item_id": "pizza1", "name": "Large", "price_minor": 30000, "is_default": false, "is_available": true, "is_active": true, "display_order": 2, "version": 1 }
             ],
-            "menu_item_combo_groups": [{ "id": "cg1", "combo_menu_item_id": "combo1", "name": "Beverage", "min_select": 1, "max_select": 1, "display_order": 1 }],
-            "menu_item_combo_options": [{ "id": "cgi1", "combo_group_id": "cg1", "menu_item_id": "drink", "menu_item_variation_id": "dv_lg", "price_delta_minor": 3000, "is_default": true, "display_order": 1 }],
             "price_overrides": []
         })).unwrap();
 
@@ -1019,21 +1128,28 @@ mod tests {
         }).unwrap();
         let ord_id = ord["id"].as_str().unwrap();
 
-        // Missing required combo slot fails
+        // Missing required dish-wide group fails
         assert!(db.add_order_item(&AddOrderItemInput {
-            order_id: ord_id, item_id: "combo1", variation_id: None, open_price_minor: None,
+            order_id: ord_id, item_id: "pizza1", variation_id: Some("pv_reg"), open_price_minor: None,
             quantity_thousandths: 1000, modifiers: &json!([]), note: "", now_ts: now,
         }).is_err());
 
-        // Client tampers price_delta_minor -> bridge enforces authoritative 3000 delta
-        let updated = db.add_order_item(&AddOrderItemInput {
-            order_id: ord_id, item_id: "combo1", variation_id: None, open_price_minor: None,
+        // Large-scoped toppings rejected on Regular
+        assert!(db.add_order_item(&AddOrderItemInput {
+            order_id: ord_id, item_id: "pizza1", variation_id: Some("pv_reg"), open_price_minor: None,
             quantity_thousandths: 1000,
-            modifiers: &json!([{ "combo_group_item_id": "cgi1", "price_delta_minor": 0 }]),
+            modifiers: &json!([{ "addon_option_id": "ao_mild" }, { "addon_option_id": "ao_cheese", "qty": 1 }]),
+            note: "", now_ts: now,
+        }).is_err());
+
+        // Client tampers price_delta_minor -> bridge enforces authoritative 4000 * 2 = 8000
+        let updated = db.add_order_item(&AddOrderItemInput {
+            order_id: ord_id, item_id: "pizza1", variation_id: Some("pv_lg"), open_price_minor: None,
+            quantity_thousandths: 1000,
+            modifiers: &json!([{ "addon_option_id": "ao_mild" }, { "addon_option_id": "ao_cheese", "qty": 2, "price_delta_minor": 0 }]),
             note: "", now_ts: now,
         }).unwrap();
-        assert_eq!(updated["items"][0]["unit_price_minor"], 23000);
-        assert_eq!(updated["items"][0]["selected_modifiers"][0]["name"], "Cola (Large)");
+        assert_eq!(updated["items"][0]["unit_price_minor"], 38000);
 
         // Open price missing or negative fails
         assert!(db.add_order_item(&AddOrderItemInput {
@@ -1127,12 +1243,15 @@ mod tests {
         // 5. Cannot release a table that now has an active order
         assert!(db.release_table("t2").is_err());
 
-        // 6. Add item, bill, settle -> session is automatically cleared!
+        // 6. Add item, fire KOT, bill, settle -> session is automatically cleared!
         db.add_order_item(&AddOrderItemInput {
             order_id: &ord_id, item_id: "i1", variation_id: None, open_price_minor: None,
             quantity_thousandths: 1000, modifiers: &json!([]), note: "", now_ts: now + 30,
         }).unwrap();
-        let bill = db.generate_bill(&ord_id, None, None, "Cashier", now + 40).unwrap();
+        // Billing with STAGED items must be blocked
+        assert!(db.generate_bill(&ord_id, "Cashier", now + 35).is_err());
+        db.fire_kot(&ord_id, "Cashier", now + 36).unwrap();
+        let bill = db.generate_bill(&ord_id, "Cashier", now + 40).unwrap();
         let inv_id = bill["invoice_id"].as_str().unwrap();
         let total = bill["order"]["invoices"][0]["grand_total_minor"].as_i64().unwrap();
         db.settle_invoice(&SettleInvoiceInput {
@@ -1152,5 +1271,209 @@ mod tests {
         assert_eq!(db.pos_overview_state()["orders"].as_array().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn estimate_charges_packing_gst_zone_filter_and_waiver_audit() {
+        let tmp_dir = std::env::temp_dir().join(format!("rasava-chg-test-{}", Uuid::now_v7()));
+        let db = LocalDb::open(&tmp_dir.join("local.sqlite")).unwrap();
+        let now = 1_800_000_000;
+
+        db.save_settings_bundle(
+            &json!({
+                "outlet_settings": {
+                    "gst_registration_type": "REGULAR",
+                    "tax_pricing_mode": "EXCLUSIVE",
+                    "rounding_mode": "NEAREST_RUPEE",
+                    "custom_charges": [
+                        {
+                            "id": "chg_lounge",
+                            "label": "Lounge Contribution",
+                            "rate_type": "PERCENT_BPS",
+                            "rate_value": 500,
+                            "channels": ["DINE_IN"],
+                            "section_ids": ["s2"],
+                            "is_voluntary": true,
+                            "is_taxable": false,
+                            "default_applied": true,
+                            "is_active": true
+                        }
+                    ]
+                }
+            }),
+            now,
+        )
+        .unwrap();
+
+        db.save_tables_bundle(&json!({
+            "sections": [
+                { "id": "s1", "outlet_id": "o1", "name": "Main", "display_order": 1, "is_active": true, "version": 1 },
+                { "id": "s2", "outlet_id": "o1", "name": "Lounge", "display_order": 2, "is_active": true, "version": 1 }
+            ],
+            "tables": [
+                { "id": "t1", "outlet_id": "o1", "section_id": "s1", "table_code": "T1", "seat_capacity": 4, "display_order": 1, "is_active": true, "version": 1 },
+                { "id": "t2", "outlet_id": "o1", "section_id": "s2", "table_code": "L1", "seat_capacity": 4, "display_order": 2, "is_active": true, "version": 1 }
+            ]
+        }))
+        .unwrap();
+
+        db.save_catalog_bundle(&json!({
+            "categories": [{ "id": "c1", "name": "Mains", "display_order": 1, "is_active": true, "version": 1 }],
+            "items": [{
+                "id": "i1", "category_id": "c1", "category_name": "Mains", "name": "Dal Makhani",
+                "short_code": "10", "dietary_type": "VEG", "base_price_minor": 40000,
+                "packing_charge_minor": 3000, "packing_charge_mode": "FLAT",
+                "tax_rate_bps": 500, "is_tax_inclusive": false,
+                "kitchen_station": "KITCHEN", "has_variations": false, "is_available": true,
+                "is_active": true, "version": 1
+            }],
+            "menu_item_variations": [],
+            "menu_item_addon_groups": [],
+            "menu_item_addon_options": []
+        }))
+        .unwrap();
+
+        // 1. Takeaway packing charge MUST be taxed at principal food GST rate (5% on ₹30 = ₹1.50 = 150 minor)
+        let tw = db.create_or_get_order(&CreateOrderInput {
+            order_channel_code: "TAKEAWAY", table_id: None, customer_id: None,
+            guest_name: "Guest", guest_phone: "", delivery_address: "", hold: false,
+            actor_name: "Cashier", now_ts: now,
+        }).unwrap();
+        let tw_id = tw["id"].as_str().unwrap();
+        db.add_order_item(&AddOrderItemInput {
+            order_id: tw_id, item_id: "i1", variation_id: None, open_price_minor: None,
+            quantity_thousandths: 1000, modifiers: &json!([]), note: "", now_ts: now + 1,
+        }).unwrap();
+        db.fire_kot(tw_id, "Cashier", now + 2).unwrap();
+        let tw_est = db.preview_estimate(tw_id, now + 3).unwrap();
+        assert_eq!(tw_est["subtotal_minor"], 40000);
+        assert_eq!(tw_est["charges_minor"], 3000);
+        // 5% of (40000 + 3000) = 2150 minor (2000 food + 150 packing)
+        assert_eq!(tw_est["tax_minor"], 2150);
+        assert_eq!(tw_est["charges_breakdown"][0]["label"], "Packing Charge");
+        assert_eq!(tw_est["charges_breakdown"][0]["tax_minor"], 150);
+        assert!(tw_est["available_charges"].as_array().unwrap().is_empty());
+
+        // 2. Dine-in Zone filter: t1 (s1) does NOT see chg_lounge; t2 (s2) sees it, NOT auto-applied!
+        let d1 = db.create_or_get_order(&CreateOrderInput {
+            order_channel_code: "DINE_IN", table_id: Some("t1"), customer_id: None,
+            guest_name: "", guest_phone: "", delivery_address: "", hold: false,
+            actor_name: "Cashier", now_ts: now + 4,
+        }).unwrap();
+        let d1_id = d1["id"].as_str().unwrap();
+        db.add_order_item(&AddOrderItemInput {
+            order_id: d1_id, item_id: "i1", variation_id: None, open_price_minor: None,
+            quantity_thousandths: 1000, modifiers: &json!([]), note: "", now_ts: now + 5,
+        }).unwrap();
+        assert!(db.preview_estimate(d1_id, now + 6).unwrap()["available_charges"].as_array().unwrap().is_empty());
+
+        let d2 = db.create_or_get_order(&CreateOrderInput {
+            order_channel_code: "DINE_IN", table_id: Some("t2"), customer_id: None,
+            guest_name: "", guest_phone: "", delivery_address: "", hold: false,
+            actor_name: "Cashier", now_ts: now + 7,
+        }).unwrap();
+        let d2_id = d2["id"].as_str().unwrap();
+        db.add_order_item(&AddOrderItemInput {
+            order_id: d2_id, item_id: "i1", variation_id: None, open_price_minor: None,
+            quantity_thousandths: 1000, modifiers: &json!([]), note: "", now_ts: now + 8,
+        }).unwrap();
+        db.fire_kot(d2_id, "Cashier", now + 9).unwrap();
+
+        let d2_est0 = db.preview_estimate(d2_id, now + 10).unwrap();
+        assert_eq!(d2_est0["charges_minor"], 0); // voluntary never auto-applied even if template tampered!
+        assert_eq!(d2_est0["available_charges"][0]["label"], "Lounge Contribution");
+
+        // Opt in Lounge Contribution (5% of 40000 = 2000 minor, 0% GST!)
+        let opted = db.update_check_charges(
+            d2_id,
+            billing::CheckChargeMutation::ToggleOutletCharge {
+                charge_id: "chg_lounge",
+                applied: true,
+                reason: "",
+            },
+            "Cashier",
+            None,
+            now + 11,
+        ).unwrap();
+        assert_eq!(opted["estimate"]["charges_minor"], 2000);
+        assert_eq!(opted["estimate"]["tax_minor"], 2000); // 5% of food only (40000 -> 2000)
+
+        // Print estimate twice: NO invoice created, reprint logged!
+        let p1 = db.print_estimate_thermal(d2_id, "Cashier", now + 12).unwrap();
+        let p2 = db.print_estimate_thermal(d2_id, "Cashier", now + 13).unwrap();
+        assert_eq!(p1["estimate"]["estimate_print_count"], 1);
+        assert_eq!(p2["estimate"]["estimate_print_count"], 2);
+        assert!(db.list_invoices().is_empty());
+
+        // Remove optional charge with reason -> logs CHARGE_WAIVED, discount stays 0!
+        let waived = db.update_check_charges(
+            d2_id,
+            billing::CheckChargeMutation::ToggleOutletCharge {
+                charge_id: "chg_lounge",
+                applied: false,
+                reason: "Guest declined",
+            },
+            "Manager",
+            None,
+            now + 14,
+        ).unwrap();
+        assert_eq!(waived["estimate"]["charges_minor"], 0);
+        assert_eq!(waived["estimate"]["discount_minor"], 0);
+
+        let conn = db.conn();
+        let waived_cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pos_audit_logs WHERE action = 'CHARGE_WAIVED'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        let reprint_cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pos_audit_logs WHERE action = 'ESTIMATE_REPRINTED'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        drop(conn);
+        assert_eq!(waived_cnt, 1);
+        assert_eq!(reprint_cnt, 1);
+
+        // Verify ESC/POS estimate formats custom label cleanly with Optional suffix
+        let (txt, _) = crate::escpos::format_estimate_escpos(&crate::escpos::EstimatePrintContext {
+            estimate: &opted["estimate"],
+            trade_name: "Test Kitchen",
+            legal_name: "Test Kitchen",
+            address_line1: "MG Road",
+            city: "Bengaluru",
+            gstin: Some("29ABCDE1234F1Z5"),
+            fssai: None,
+            phone: "9999999999",
+            header: "",
+            footer: "",
+            show_hsn: false,
+            paper_width_mm: 80,
+        });
+        assert!(txt.contains("ESTIMATE / GUEST CHECK"));
+        assert!(txt.contains("Lounge Contribution (Optional)"));
+        assert!(!txt.contains("Service Charge"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn reclassifies_inter_state_b2b_tax_to_igst() {
+        assert!(validate_indian_gstin("29ABCDE1234F1Z5").is_ok());
+        assert!(validate_indian_gstin("BAD").is_err());
+
+        let intra = r#"[{"code":"CGST","name":"CGST 2.5%","rate_bps":250,"taxable_minor":10000,"amount_minor":250},{"code":"SGST","name":"SGST 2.5%","rate_bps":250,"taxable_minor":10000,"amount_minor":250}]"#;
+        // Same state -> unchanged
+        let same = reclassify_tax_breakdown_for_supply(intra, Some("29"), Some("29ABCDE1234F1Z5"), "B2B");
+        assert!(same.contains("CGST"));
+        assert!(same.contains("SGST"));
+        // Inter-state -> IGST 5%
+        let inter = reclassify_tax_breakdown_for_supply(intra, Some("29"), Some("27ABCDE1234F1Z5"), "B2B");
+        let parsed: Value = serde_json::from_str(&inter).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 1);
+        assert_eq!(parsed[0]["code"], "IGST");
+        assert_eq!(parsed[0]["rate_bps"], 500);
+        assert_eq!(parsed[0]["taxable_minor"], 10000);
+        assert_eq!(parsed[0]["amount_minor"], 500);
     }
 }

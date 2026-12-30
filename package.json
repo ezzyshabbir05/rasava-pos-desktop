@@ -36,6 +36,15 @@
   "build": {
     "appId": "in.rasava.orbit",
     "productName": "Rasava Orbit",
+    "directories": {
+      "output": "release"
+    },
+    "publish": [
+      {
+        "provider": "generic",
+        "url": "https://downloads.rasava.in/pos/"
+      }
+    ],
     "files": [
       "dist/**/*",
       "electron/**/*",

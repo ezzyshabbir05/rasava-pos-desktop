@@ -12,7 +12,7 @@ function ThemedRoot() {
   const { mode } = useThemeMode();
   return (
     <Theme theme={themes[defaultThemeSlug]} mode={mode}>
-      <LayerProvider toast={{ position: 'topEnd', maxVisible: 3 }}>
+      <LayerProvider toast={{ position: 'topEnd', maxVisible: 3, inset: { top: 56 } }}>
         <ErrorBoundary scope="app">
           <App />
         </ErrorBoundary>

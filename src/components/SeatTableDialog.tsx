@@ -117,9 +117,7 @@ export function SeatTableDialog({
               isDisabled={busy !== null}
               onClick={() => void handleRelease()}
             />
-          ) : (
-            <span />
-          )}
+          ) : null}
           <HStack gap={2}>
             <Button
               label={isEditing ? 'Save' : 'Seat'}

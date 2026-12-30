@@ -4,7 +4,22 @@ export interface BridgeResult<T> {
   ok: boolean;
   status: number;
   data?: T;
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; details?: Record<string, unknown> };
+}
+
+export interface VersionMismatchEvent {
+  kind: 'upgrade_required' | 'bridge_mismatch' | 'host_too_old';
+  target: string;
+  message: string;
+  details?: Record<string, unknown> | null;
+}
+
+export interface UpdateCheckResult {
+  supported: boolean;
+  status: 'DEV_MODE' | 'AVAILABLE' | 'UP_TO_DATE' | 'UNAVAILABLE';
+  currentVersion: string;
+  latestVersion?: string;
+  error?: string;
 }
 
 export interface DesktopMeta {
@@ -19,9 +34,12 @@ export interface SecondaryTerminalConfig {
   outletCode?: string;
   outletName?: string;
   stationCode?: string;
+  masterVersion?: string;
+  masterProtocolVersion?: number;
 }
 
 export interface DesktopSettings {
+  schemaVersion?: number;
   launchOnStartup: boolean;
   startInFullScreen: boolean;
   secondaryTerminal?: SecondaryTerminalConfig | null;
@@ -51,14 +69,18 @@ declare global {
       saveSettings: (next: DesktopSettings) => Promise<DesktopSettings>;
       getSecondaryTerminal: () => Promise<SecondaryTerminalConfig | null>;
       lanDiscover: () => Promise<{ ok: boolean; masters: Array<{ instance_name: string; base_url: string; ip: string; port: number; outlet_code: string; outlet_name: string; station_code: string; version: string }> }>;
-      lanHealth: (baseUrl: string) => Promise<{ ok: boolean; baseUrl?: string; data?: { outlet_name?: string; station_code?: string; outlet_code?: string }; error?: string }>;
-      lanPairRequest: (payload: { baseUrl: string; deviceName: string }) => Promise<{ ok: boolean; baseUrl?: string; data?: { request_id: string; poll_secret: string; match_code: string; device_name: string; outlet_name?: string; station_code?: string }; error?: string }>;
-      lanPairPoll: (payload: { baseUrl: string; requestId: string; pollSecret: string }) => Promise<{ ok: boolean; status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED'; match_code?: string; secondaryTerminal?: SecondaryTerminalConfig }>;
+      lanHealth: (baseUrl: string) => Promise<{ ok: boolean; baseUrl?: string; compat?: 'COMPATIBLE' | 'SOFT_UPDATE' | 'UPGRADE_REQUIRED' | 'HOST_TOO_OLD'; data?: { outlet_name?: string; station_code?: string; outlet_code?: string; app_version?: string; protocol_version?: number; min_protocol_version?: number }; error?: string }>;
+      lanPairRequest: (payload: { baseUrl: string; deviceName: string }) => Promise<{ ok: boolean; status?: number; baseUrl?: string; data?: { request_id: string; poll_secret: string; match_code: string; device_name: string; outlet_name?: string; station_code?: string }; error?: string; details?: Record<string, unknown> | null }>;
+      lanPairPoll: (payload: { baseUrl: string; requestId: string; pollSecret: string }) => Promise<{ ok: boolean; status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED' | 'UPGRADE_REQUIRED' | 'ERROR' | 'NETWORK_ERROR'; error?: string; match_code?: string; secondaryTerminal?: SecondaryTerminalConfig }>;
       lanDisconnect: () => Promise<{ ok: boolean }>;
       getBridgeState: () => Promise<BridgeLifecycleState>;
       restartBridge: () => Promise<{ ok: boolean; state: BridgeLifecycleState; error?: string }>;
       onBridgeStateChanged: (cb: (st: BridgeLifecycleState) => void) => () => void;
-      onRealtimeEvent: (cb: (ev: { type: string; client_id?: string; realtime_connected?: boolean; ts: number }) => void) => () => void;
+      onRealtimeEvent: (cb: (ev: { type: string; client_id?: string; realtime_connected?: boolean; seq?: number; ts: number }) => void) => () => void;
+      onVersionMismatch: (cb: (ev: VersionMismatchEvent) => void) => () => void;
+      checkForUpdates: () => Promise<UpdateCheckResult>;
+      downloadUpdate: () => Promise<{ ok: boolean; error?: string }>;
+      installUpdate: () => Promise<{ ok: boolean; error?: string }>;
       exportDiagnostics: () => Promise<{ ok: boolean; canceled?: boolean; filePath?: string; error?: string }>;
     };
   }

@@ -302,6 +302,7 @@ impl LocalDb {
             "kitchen_stations",
             "cancellation_reasons",
             "cooking_instructions",
+            "discounts",
         ] {
             if let Some(val) = bundle.get(key) {
                 tx.execute(
@@ -336,6 +337,7 @@ impl LocalDb {
             "kitchen_stations",
             "cancellation_reasons",
             "cooking_instructions",
+            "discounts",
         ] {
             let val: serde_json::Value = conn
                 .query_row("SELECT payload FROM reference_bundles WHERE bundle_key = ?1", params![key], |r| {

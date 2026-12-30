@@ -26,9 +26,11 @@ export type { LocalMenuCategory, LocalMenuItem, LocalMenuPayload } from '../lib/
 
 export function MenuPage({
   menu,
+  actorName,
   onToggleAvailability,
 }: {
   menu: LocalMenuPayload;
+  actorName?: string;
   onToggleAvailability: (itemId: string, nextAvail: boolean, autoTurnOnAt?: string | null) => Promise<void>;
 }) {
   const toast = useToast();
@@ -64,7 +66,7 @@ export function MenuPage({
     return (
       <EmptyState
         title="No menu items yet"
-        description="Add items in Rasava Cloud and they will appear here automatically."
+        description="Add dishes in Rasava Meridian → Menu Studio and they will appear here automatically."
         icon={<Icon icon={BookOpenText} size="lg" />}
       />
     );
@@ -88,8 +90,7 @@ export function MenuPage({
                   {i.short_code && (
                     <Text type="supporting" color="secondary" size="xsm">#{i.short_code}</Text>
                   )}
-                  {i.item_type === 'COMBO' && <Token label="Combo" color="purple" size="sm" />}
-                  {varCount > 0 && <Token label={`${varCount} var`} color="gray" size="sm" />}
+                  {varCount > 0 && <Token label={`${varCount} size`} color="gray" size="sm" />}
                   {overrideCount > 0 && <Token label={`${overrideCount} price`} color="blue" size="sm" />}
                 </HStack>
                 <Text type="supporting" color="secondary" size="xsm">
@@ -143,7 +144,7 @@ export function MenuPage({
 
   return (
     <VStack gap={4}>
-      <LocalWastageBar />
+      <LocalWastageBar actorName={actorName} />
       <Grid columns={{ minWidth: 200, max: 3, repeat: 'fit' }} gap={3}>
         <TextInput
           label="Search"

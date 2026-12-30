@@ -9,10 +9,8 @@ export interface MenuSchedule {
 }
 
 export interface SelectedModifier {
-  addon_id?: string;
-  group_id?: string;
-  combo_group_id?: string;
-  combo_group_item_id?: string;
+  addon_option_id: string;
+  group_id: string;
   group_name: string;
   name: string;
   price_delta_minor: number;
@@ -24,6 +22,8 @@ export interface LocalMenuCategory {
   name: string;
   description: string;
   image_url: string | null;
+  default_kitchen_station?: string | null;
+  default_gst_rate_bps?: number | null;
   availability_schedule: MenuSchedule | null;
   display_order: number;
   is_active: boolean;
@@ -32,19 +32,15 @@ export interface LocalMenuCategory {
 
 export interface AddonGroup {
   id: string;
-  menu_item_id: string;
-  menu_item_variation_id: string | null;
   name: string;
-  min_select: number;
-  max_select: number;
-  allow_multiple_per_option: boolean;
-  max_quantity_per_option: number;
-  display_order: number;
+  is_required: boolean;
+  max_choices: number | null;
+  allow_repeat: boolean;
   is_active: boolean;
   version: number;
 }
 
-export interface AddonItem {
+export interface AddonOption {
   id: string;
   addon_group_id: string;
   name: string;
@@ -58,15 +54,25 @@ export interface AddonItem {
   version: number;
 }
 
+export interface MenuItemAddonGroupLink {
+  id: string;
+  menu_item_id: string;
+  menu_item_variation_id: string | null;
+  addon_group_id: string;
+  display_order: number;
+}
+
 export interface LocalMenuItem extends Record<string, unknown> {
   id: string;
   category_id: string;
   category_name: string;
   name: string;
   short_code: string | null;
+  kot_print_name?: string | null;
+  barcode?: string | null;
+  mrp_minor?: number | null;
   description: string;
   image_url: string | null;
-  item_type: 'SINGLE' | 'COMBO';
   item_kind: 'PREPARED' | 'PACKAGED';
   dietary_type: string;
   tags: string[];
@@ -83,7 +89,6 @@ export interface LocalMenuItem extends Record<string, unknown> {
   kitchen_station: string;
   availability_schedule: MenuSchedule | null;
   has_variations: boolean;
-  has_variation_addons: boolean;
   is_favorite: boolean;
   is_discountable: boolean;
   is_open_price: boolean;
@@ -99,6 +104,8 @@ export interface ItemVariation {
   menu_item_id: string;
   name: string;
   short_code: string | null;
+  barcode?: string | null;
+  mrp_minor?: number | null;
   price_minor: number;
   packing_charge_minor: number | null;
   gst_rate_bps: number | null;
@@ -109,25 +116,6 @@ export interface ItemVariation {
   is_active: boolean;
   display_order: number;
   version: number;
-}
-
-export interface ComboGroup {
-  id: string;
-  combo_menu_item_id: string;
-  name: string;
-  min_select: number;
-  max_select: number;
-  display_order: number;
-}
-
-export interface ComboGroupItem {
-  id: string;
-  combo_group_id: string;
-  menu_item_id: string;
-  menu_item_variation_id: string | null;
-  price_delta_minor: number;
-  is_default: boolean;
-  display_order: number;
 }
 
 export interface ItemPriceOverride {
@@ -143,22 +131,20 @@ export interface ItemPriceOverride {
 export interface LocalMenuPayload {
   categories: LocalMenuCategory[];
   addon_groups: AddonGroup[];
-  addon_items: AddonItem[];
+  addon_options: AddonOption[];
+  menu_item_addon_groups: MenuItemAddonGroupLink[];
   items: LocalMenuItem[];
   menu_item_variations: ItemVariation[];
-  menu_item_combo_groups: ComboGroup[];
-  menu_item_combo_options: ComboGroupItem[];
   price_overrides: ItemPriceOverride[];
 }
 
 export const EMPTY_LOCAL_MENU: LocalMenuPayload = {
   categories: [],
   addon_groups: [],
-  addon_items: [],
+  addon_options: [],
+  menu_item_addon_groups: [],
   items: [],
   menu_item_variations: [],
-  menu_item_combo_groups: [],
-  menu_item_combo_options: [],
   price_overrides: [],
 };
 
@@ -172,6 +158,7 @@ export interface OrderSummary {
   guest_name: string;
   guest_phone: string;
   status: 'HOLD' | 'OPEN' | 'BILLED' | 'CLOSED' | 'CANCELLED';
+  parent_order_id?: string | null;
   discount_minor: number;
   created_at: number;
   updated_at: number;
@@ -195,7 +182,6 @@ export interface OrderItem {
   packing_charge_minor: number;
   packing_charge_mode: string;
   quantity_thousandths: number;
-  invoiced_quantity_thousandths: number;
   tax_rate_bps: number;
   is_tax_inclusive: boolean | null;
   is_discountable: boolean;
@@ -205,6 +191,7 @@ export interface OrderItem {
   kitchen_status: 'STAGED' | 'PENDING' | 'PREPARING' | 'READY' | 'SERVED' | 'VOID';
   void_reason: string | null;
   approved_by_name: string | null;
+  kot_id?: string | null;
 }
 
 export interface KotRecord {
@@ -214,6 +201,7 @@ export interface KotRecord {
   table_code?: string | null;
   order_channel_code?: string;
   kot_number: string;
+  station_code: string;
   kot_type: 'NEW' | 'ADDON' | 'VOID';
   kitchen_status: 'PENDING' | 'PREPARING' | 'READY' | 'SERVED' | 'VOID';
   reprint_count: number;
@@ -236,6 +224,53 @@ export interface TaxComponentAmount {
   amount_minor: number;
 }
 
+export interface ChargeBreakdownItem {
+  charge_id?: string | null;
+  kind: 'PACKING' | 'OUTLET_CHARGE' | 'MANUAL';
+  label: string;
+  rate_type: 'PERCENT_BPS' | 'FLAT_MINOR';
+  rate_value: number;
+  amount_minor: number;
+  is_taxable: boolean;
+  is_voluntary: boolean;
+  tax_minor: number;
+  waived: boolean;
+  waived_reason?: string | null;
+}
+
+export interface AvailableChargeItem {
+  id: string;
+  label: string;
+  rate_type: 'PERCENT_BPS' | 'FLAT_MINOR';
+  rate_value: number;
+  computed_amount_minor: number;
+  is_voluntary: boolean;
+  is_taxable: boolean;
+  default_applied: boolean;
+  applied: boolean;
+  waived: boolean;
+}
+
+export interface EstimatePreview {
+  is_estimate: true;
+  order_id: string;
+  order_number: string;
+  order_channel_code: string;
+  table_code?: string | null;
+  estimate_print_count: number;
+  subtotal_minor: number;
+  discount_minor: number;
+  charges_minor: number;
+  charges_breakdown: ChargeBreakdownItem[];
+  available_charges: AvailableChargeItem[];
+  tax_minor: number;
+  round_off_minor: number;
+  grand_total_minor: number;
+  tax_breakdown: TaxComponentAmount[];
+  line_items: InvoiceRecord['line_items'];
+  generated_at: number;
+}
+
 export interface InvoiceRecord {
   id: string;
   order_id: string;
@@ -244,11 +279,10 @@ export interface InvoiceRecord {
   order_channel_code?: string;
   invoice_number: string;
   invoice_type: 'TAX_INVOICE' | 'BILL_OF_SUPPLY' | 'CREDIT_NOTE';
-  split_group_id: string | null;
-  split_label: string | null;
   subtotal_minor: number;
   discount_minor: number;
   charges_minor: number;
+  charges_breakdown?: ChargeBreakdownItem[];
   tax_minor: number;
   round_off_minor: number;
   grand_total_minor: number;
@@ -287,8 +321,23 @@ export interface OrderDetail {
   guest_phone: string;
   delivery_address: string;
   status: 'HOLD' | 'OPEN' | 'BILLED' | 'CLOSED' | 'CANCELLED';
+  parent_order_id?: string | null;
   discount_minor: number;
   charges_minor: number;
+  applied_charges?: Array<{
+    charge_id?: string | null;
+    kind?: string;
+    label?: string;
+    rate_type?: string;
+    rate_value?: number;
+    is_taxable?: boolean;
+    is_voluntary?: boolean;
+    applied?: boolean;
+    waived?: boolean;
+    waived_reason?: string | null;
+  }>;
+  packing_waived?: boolean;
+  estimate_print_count?: number;
   notes: string;
   created_by_name: string;
   created_at: number;
@@ -428,7 +477,7 @@ export function isScheduleActiveNow(
     weekday: 'short',
     hour: '2-digit',
     minute: '2-digit',
-    hour12: false,
+    hourCycle: 'h23',
   });
   const parts = fmt.formatToParts(now);
   const wdStr = parts.find((p) => p.type === 'weekday')?.value ?? 'Mon';
@@ -453,26 +502,36 @@ export function isScheduleActiveNow(
   });
 }
 
+export function formatAddonRuleLabel(group: Pick<AddonGroup, 'is_required' | 'max_choices'>): string {
+  const req = group.is_required ? 'Required' : 'Optional';
+  if (group.max_choices === 1) return `${req} · Pick 1`;
+  if (group.max_choices && group.max_choices > 1) return `${req} · Pick up to ${group.max_choices}`;
+  return `${req} · Pick any`;
+}
+
 export function getApplicableAddonGroups(
   menu: LocalMenuPayload,
   itemId: string,
   variationId?: string | null,
 ): AddonGroup[] {
-  const item = menu.items.find((i) => i.id === itemId);
-  if (item?.has_variations && item.has_variation_addons) {
-    if (!variationId) return [];
-    return menu.addon_groups
-      .filter(
-        (g) =>
-          g.is_active &&
-          g.menu_item_id === itemId &&
-          g.menu_item_variation_id === variationId,
-      )
-      .sort((a, b) => a.display_order - b.display_order);
-  }
-  return menu.addon_groups
-    .filter((g) => g.is_active && g.menu_item_id === itemId && !g.menu_item_variation_id)
+  const links = menu.menu_item_addon_groups
+    .filter(
+      (l) =>
+        l.menu_item_id === itemId &&
+        (!l.menu_item_variation_id || (variationId ? l.menu_item_variation_id === variationId : false)),
+    )
     .sort((a, b) => a.display_order - b.display_order);
+
+  const seen = new Set<string>();
+  const out: AddonGroup[] = [];
+  for (const link of links) {
+    if (seen.has(link.addon_group_id)) continue;
+    const grp = menu.addon_groups.find((g) => g.id === link.addon_group_id && g.is_active);
+    if (!grp) continue;
+    seen.add(grp.id);
+    out.push(grp);
+  }
+  return out;
 }
 
 export function resolveDisplayPrice(
@@ -538,21 +597,50 @@ export function getItemPriceLabel(
   return formatINR(resolveDisplayPrice(menu, item, null, sectionId, channelCode));
 }
 
-/** Estimates packing charge for unbilled lines on non-DINE_IN orders without double-counting billed charges. */
+/** Estimates packing charge on open non-DINE_IN orders before a bill is generated. */
 export function estimateUnbilledPackingMinor(order: OrderDetail): number {
+  if (order.packing_waived) return 0;
   if (order.order_channel_code.toUpperCase() === 'DINE_IN') return 0;
   let total = 0;
   for (const line of order.items) {
     if (line.kitchen_status === 'VOID' || line.is_complimentary || line.packing_charge_minor <= 0) continue;
-    const unbilledTh = Math.max(0, line.quantity_thousandths - line.invoiced_quantity_thousandths);
-    if (unbilledTh <= 0) continue;
+    if (line.quantity_thousandths <= 0) continue;
     if (line.packing_charge_mode?.toUpperCase() === 'FLAT') {
-      if (line.invoiced_quantity_thousandths === 0) total += line.packing_charge_minor;
+      total += line.packing_charge_minor;
     } else {
-      total += Math.round((line.packing_charge_minor * unbilledTh) / 1000);
+      total += Math.round((line.packing_charge_minor * line.quantity_thousandths) / 1000);
     }
   }
   return total;
+}
+
+export interface DiscountPreset {
+  id: string;
+  name: string;
+  discount_type: 'PERCENT_BPS' | 'FLAT_MINOR';
+  value: number;
+  max_discount_minor: number | null;
+  min_order_minor: number;
+  order_types: string[];
+  schedule: MenuSchedule | null;
+  requires_manager_approval: boolean;
+  is_active: boolean;
+  version: number;
+}
+
+export function computePresetDiscountMinor(
+  preset: Pick<DiscountPreset, 'discount_type' | 'value' | 'max_discount_minor' | 'min_order_minor'>,
+  subtotalMinor: number,
+): number {
+  if (subtotalMinor <= 0 || subtotalMinor < (preset.min_order_minor || 0)) return 0;
+  let amt =
+    preset.discount_type === 'PERCENT_BPS'
+      ? Math.round((subtotalMinor * preset.value) / 10000)
+      : preset.value;
+  if (preset.max_discount_minor != null && preset.max_discount_minor >= 0) {
+    amt = Math.min(amt, preset.max_discount_minor);
+  }
+  return Math.max(0, Math.min(subtotalMinor, amt));
 }
 
 export function computeAutoRestorePreset(preset: '2h' | '4h' | 'tomorrow6am' | 'manual'): string | null {

@@ -44,7 +44,7 @@ export function ItemDetailsDialog({
     ? menu.menu_item_variations.filter((v) => v.menu_item_id === item.id && v.is_active)
     : [];
   const addonGroups = getApplicableAddonGroups(menu, item.id, variations[0]?.id ?? null);
-  const hasCustomizations = item.has_variations || item.item_type === 'COMBO' || addonGroups.length > 0 || item.is_open_price;
+  const hasCustomizations = item.has_variations || addonGroups.length > 0 || item.is_open_price;
   const priceLabel = getItemPriceLabel(menu, item, null, 'DINE_IN');
 
   return (
@@ -80,7 +80,6 @@ export function ItemDetailsDialog({
                   <VStack gap={1} width="100%">
                     <HStack gap={1.5} vAlign="center" wrap="wrap">
                       {item.short_code && <Badge label={item.short_code.toUpperCase()} variant="neutral" />}
-                      {item.item_type === 'COMBO' && <Badge label="COMBO" variant="info" />}
                       {!item.is_available && <Badge label="Unavailable" variant="error" />}
                     </HStack>
                     {item.description && (
@@ -203,13 +202,18 @@ export function ItemDetailsDialog({
                       ADD-ON GROUPS
                     </Text>
                     {addonGroups.map((g) => {
-                      const opts = menu.addon_items.filter((a) => a.addon_group_id === g.id && a.is_active);
+                      const opts = menu.addon_options.filter((a) => a.addon_group_id === g.id && a.is_active);
                       return (
                         <VStack key={g.id} gap={0.5} width="100%">
                           <HStack justify="between" vAlign="center">
                             <Text size="sm" weight="semibold">{g.name}</Text>
                             <Text type="supporting" size="xsm" color="secondary">
-                              {g.min_select > 0 ? `Required · max ${g.max_select || '∞'}` : `Optional · max ${g.max_select || '∞'}`}
+                              {g.is_required ? 'Required' : 'Optional'} ·{' '}
+                              {g.max_choices === 1
+                                ? 'Pick 1'
+                                : g.max_choices
+                                  ? `Pick up to ${g.max_choices}`
+                                  : 'Pick any'}
                             </Text>
                           </HStack>
                           <Text type="supporting" size="xsm" color="secondary">

@@ -6,6 +6,7 @@ pub const ALL_PERMISSION_CODES: &[&str] = &[
     "pos.reprint",
     "pos.reopen",
     "pos.discount",
+    "pos.waive_charge",
     "pos.comp",
     "pos.void_item",
     "pos.cancel_bill",

@@ -44,7 +44,7 @@ export function MergeTransferDialog({
   const mergeTargets = useMemo(
     () =>
       allOrders
-        .filter((o) => o.id !== order.id && ['OPEN', 'HOLD', 'BILLED'].includes(o.status))
+        .filter((o) => o.id !== order.id && ['OPEN', 'HOLD'].includes(o.status))
         .map((o) => ({
           value: o.id,
           label: `${o.table_code ? `Table ${o.table_code}` : o.order_channel_code} · ${o.order_number}`,
@@ -58,16 +58,18 @@ export function MergeTransferDialog({
         .filter((t) => t.id !== order.table_id)
         .map((t) => {
           const active = allOrders.find((o) => o.table_id === t.id && ['OPEN', 'HOLD', 'BILLED'].includes(o.status));
-          return {
-            value: t.id,
-            label: active ? `Table ${t.table_code} (occupied · ${active.order_number})` : `Table ${t.table_code} (empty)`,
-          };
+          const label = !active
+            ? `Table ${t.table_code} (empty)`
+            : active.status === 'BILLED'
+              ? `Table ${t.table_code} (billed · ${active.order_number})`
+              : `Table ${t.table_code} (occupied · ${active.order_number})`;
+          return { value: t.id, label };
         }),
     [allOrders, floorplan.tables, order.table_id],
   );
 
   const transferableItems = useMemo(
-    () => order.items.filter((i) => i.kitchen_status !== 'VOID' && i.quantity_thousandths > i.invoiced_quantity_thousandths),
+    () => order.items.filter((i) => i.kitchen_status !== 'VOID' && i.quantity_thousandths > 0),
     [order.items],
   );
 
@@ -79,7 +81,9 @@ export function MergeTransferDialog({
     const init: Record<string, number> = {};
     for (const it of transferableItems) init[it.id] = 0;
     setQtyMap(init);
-  }, [isOpen, mergeTargets, tableOptions, transferableItems]);
+    // Only reset when the dialog opens or switches to a different order, not on background SSE refreshes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, order.id]);
 
   const selectedItems = Object.entries(qtyMap)
     .filter(([, q]) => q > 0)
@@ -137,7 +141,7 @@ export function MergeTransferDialog({
                   onChange={(v) => v && setTargetTableId(v)}
                 />
                 {transferableItems.map((it) => {
-                  const maxTh = it.quantity_thousandths - it.invoiced_quantity_thousandths;
+                  const maxTh = it.quantity_thousandths;
                   const curTh = qtyMap[it.id] ?? 0;
                   return (
                     <Card key={it.id} variant="muted" padding={3}>

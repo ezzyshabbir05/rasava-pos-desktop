@@ -38,5 +38,13 @@ contextBridge.exposeInMainWorld('rasavaElectron', {
     ipcRenderer.on('rasava:realtime-event', listener);
     return () => ipcRenderer.removeListener('rasava:realtime-event', listener);
   },
+  onVersionMismatch: (cb) => {
+    const listener = (_e, payload) => cb(payload);
+    ipcRenderer.on('rasava:version-mismatch', listener);
+    return () => ipcRenderer.removeListener('rasava:version-mismatch', listener);
+  },
+  checkForUpdates: () => ipcRenderer.invoke('rasava:update-check'),
+  downloadUpdate: () => ipcRenderer.invoke('rasava:update-download'),
+  installUpdate: () => ipcRenderer.invoke('rasava:update-install'),
   exportDiagnostics: () => ipcRenderer.invoke('rasava:export-diagnostics'),
 });

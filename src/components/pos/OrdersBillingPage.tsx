@@ -94,6 +94,7 @@ export function OrdersBillingPage({
   const [invoices, setInvoices] = useState<InvoiceRecord[]>([]);
   const [drawerOrder, setDrawerOrder] = useState<OrderDetail | null>(null);
   const [previewInv, setPreviewInv] = useState<InvoiceRecord | null>(null);
+  const [settlingBusy, setSettlingBusy] = useState(false);
   const [settleInv, setSettleInv] = useState<InvoiceRecord | null>(null);
   const [refundInv, setRefundInv] = useState<InvoiceRecord | null>(null);
   const [refundBusy, setRefundBusy] = useState(false);
@@ -114,7 +115,14 @@ export function OrdersBillingPage({
 
   useEffect(() => {
     void loadInvoices();
-  }, [loadInvoices, orders.length]);
+  }, [loadInvoices, orders]);
+
+  useEffect(() => {
+    if (!electron) return;
+    return electron.onRealtimeEvent((ev) => {
+      if (ev.type === 'POS_UPDATED' || ev.type === 'SYNCED') void loadInvoices();
+    });
+  }, [electron, loadInvoices]);
 
   const openOrderDrawer = useCallback(
     async (orderId: string) => {
@@ -165,7 +173,7 @@ export function OrdersBillingPage({
       await loadInvoices();
       if (drawerOrder) void openOrderDrawer(drawerOrder.id);
       onRefresh();
-      toast({ type: 'info', body: `Cancelled ${inv.invoice_number} — items released back to order.` });
+      toast({ type: 'info', body: `Cancelled ${inv.invoice_number} — order reopened for edits.` });
     } finally {
       setCancelBusy(false);
     }
@@ -218,7 +226,10 @@ export function OrdersBillingPage({
       width: pixel(165),
       renderCell: (o) => (
         <VStack gap={0.5}>
-          <Text weight="semibold" size="sm">{o.order_number}</Text>
+          <HStack gap={1} vAlign="center">
+            <Text weight="semibold" size="sm">{o.order_number}</Text>
+            {o.parent_order_id && <Badge label="Split" variant="neutral" />}
+          </HStack>
           <Text type="supporting" size="xsm" color="secondary">
             {o.table_code ? `Table ${o.table_code}` : getChannelLabel(o.order_channel_code)}
             {o.guest_name ? ` · ${o.guest_name}` : ''}
@@ -335,25 +346,25 @@ export function OrdersBillingPage({
             }}
           />
           {i.status !== 'PAID' && i.status !== 'CANCELLED' && i.invoice_type !== 'CREDIT_NOTE' && (
-            <>
-              <Button
-                label="Settle"
-                size="sm"
-                variant="primary"
-                icon={<Icon icon={CreditCard} size="sm" />}
-                onClick={() => setSettleInv(i)}
-              />
-              <Button
-                label="Cancel"
-                size="sm"
-                variant="ghost"
-                icon={<Icon icon={Ban} size="sm" />}
-                onClick={() => {
-                  setCancelReason('');
-                  setCancelInv(i);
-                }}
-              />
-            </>
+            <Button
+              label="Settle"
+              size="sm"
+              variant="primary"
+              icon={<Icon icon={CreditCard} size="sm" />}
+              onClick={() => setSettleInv(i)}
+            />
+          )}
+          {i.status === 'UNPAID' && i.paid_minor === 0 && i.invoice_type !== 'CREDIT_NOTE' && (
+            <Button
+              label="Cancel"
+              size="sm"
+              variant="ghost"
+              icon={<Icon icon={Ban} size="sm" />}
+              onClick={() => {
+                setCancelReason('');
+                setCancelInv(i);
+              }}
+            />
           )}
           {i.invoice_type !== 'CREDIT_NOTE' && i.status !== 'CANCELLED' && i.paid_minor > (i.refunded_minor ?? 0) && (
             <Button
@@ -579,24 +590,24 @@ export function OrdersBillingPage({
                                 }
                               }}
                             />
-                            {inv.status !== 'PAID' && inv.status !== 'CANCELLED' && (
-                              <>
-                                <Button
-                                  label="Settle"
-                                  size="sm"
-                                  variant="primary"
-                                  onClick={() => setSettleInv(inv)}
-                                />
-                                <Button
-                                  label="Cancel"
-                                  size="sm"
-                                  variant="ghost"
-                                  onClick={() => {
-                                    setCancelReason('');
-                                    setCancelInv(inv);
-                                  }}
-                                />
-                              </>
+                            {inv.status !== 'PAID' && inv.status !== 'CANCELLED' && inv.invoice_type !== 'CREDIT_NOTE' && (
+                              <Button
+                                label="Settle"
+                                size="sm"
+                                variant="primary"
+                                onClick={() => setSettleInv(inv)}
+                              />
+                            )}
+                            {inv.status === 'UNPAID' && inv.paid_minor === 0 && inv.invoice_type !== 'CREDIT_NOTE' && (
+                              <Button
+                                label="Cancel"
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => {
+                                  setCancelReason('');
+                                  setCancelInv(inv);
+                                }}
+                              />
                             )}
                           </HStack>
                         </HStack>
@@ -615,22 +626,30 @@ export function OrdersBillingPage({
         invoice={settleInv}
         customers={customers}
         paymentMethods={paymentMethods}
-        onClose={() => setSettleInv(null)}
+        isSettling={settlingBusy}
+        onClose={() => {
+          if (!settlingBusy) setSettleInv(null);
+        }}
         onConfirm={async (payload) => {
-          if (!electron || !settleInv) return;
-          const res = await electron.bridge(`/local/invoices/${settleInv.id}/settle`, {
-            method: 'POST',
-            body: { ...payload, actor_name: actorName },
-          });
-          if (!res.ok) {
-            toast({ type: 'error', body: res.error?.message || 'Settlement failed' });
-            return;
+          if (!electron || !settleInv || settlingBusy) return;
+          setSettlingBusy(true);
+          try {
+            const res = await electron.bridge(`/local/invoices/${settleInv.id}/settle`, {
+              method: 'POST',
+              body: { ...payload, actor_name: actorName },
+            });
+            if (!res.ok) {
+              toast({ type: 'error', body: res.error?.message || 'Settlement failed' });
+              return;
+            }
+            setSettleInv(null);
+            await loadInvoices();
+            if (drawerOrder) void openOrderDrawer(drawerOrder.id);
+            onRefresh();
+            toast({ type: 'info', body: 'Invoice settled.' });
+          } finally {
+            setSettlingBusy(false);
           }
-          setSettleInv(null);
-          await loadInvoices();
-          if (drawerOrder) void openOrderDrawer(drawerOrder.id);
-          onRefresh();
-          toast({ type: 'info', body: 'Invoice settled.' });
         }}
       />
 
@@ -641,7 +660,7 @@ export function OrdersBillingPage({
           setCancelReason('');
         }}
         title={`Cancel ${cancelInv?.invoice_number ?? 'Invoice'}?`}
-        subtitle="Only this bill's items will be released back to the order."
+        subtitle="Only unpaid bills can be cancelled; the order reopens for edits."
         width={420}
         submitLabel="Cancel Invoice"
         submitVariant="destructive"
@@ -665,8 +684,8 @@ export function OrdersBillingPage({
       >
         <Banner
           status="warning"
-          title="Split-bill safe cancellation"
-          description="Sibling split bills on the same order remain untouched."
+          title="GST invoice number preserved"
+          description="Per GST Rule 46(b), the cancelled number stays in sequence. Use Refund for paid bills."
         />
         <TextInput
           label="Cancellation Reason"

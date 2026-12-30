@@ -11,7 +11,7 @@ import { WindowTitleBar } from './WindowTitleBar.tsx';
 const LOCK_COPY: Record<string, { title: string; description: string }> = {
   EXPIRED_LOCK: {
     title: 'License expired',
-    description: 'Renew your subscription in Rasava Cloud, then press Check Online to unlock billing.',
+    description: 'Renew Outlet Licensing in Rasava Meridian, then press Check Online to unlock billing.',
   },
   SUSPENDED: {
     title: 'Outlet suspended',
@@ -19,7 +19,7 @@ const LOCK_COPY: Record<string, { title: string; description: string }> = {
   },
   REVOKED: {
     title: 'Station access revoked',
-    description: 'This computer was disconnected or replaced from Rasava Cloud. Unlink it to set up again.',
+    description: 'This computer was disconnected or replaced from Rasava Meridian. Unlink it to set up again.',
   },
   CLOCK_TAMPER_LOCK: {
     title: 'System clock mismatch',

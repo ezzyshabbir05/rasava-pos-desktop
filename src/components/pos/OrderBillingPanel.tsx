@@ -17,7 +17,6 @@ import {
   StackItem,
   VStack,
 } from '@astryxdesign/core/Layout';
-import { Link } from '@astryxdesign/core/Link';
 import { List, ListItem } from '@astryxdesign/core/List';
 import { NumberInput } from '@astryxdesign/core/NumberInput';
 import { Popover } from '@astryxdesign/core/Popover';
@@ -49,10 +48,13 @@ import {
 } from '../icons.tsx';
 import { DietaryIcon } from '../DietaryIcon.tsx';
 import {
+  computePresetDiscountMinor,
   estimateUnbilledPackingMinor,
   formatINR,
   formatQty,
+  isScheduleActiveNow,
   type CustomerDto,
+  type DiscountPreset,
   type InvoiceRecord,
   type OrderDetail,
   type OrderItem,
@@ -72,6 +74,7 @@ function formatLineKitchenStatus(status: string): string {
 export interface OrderBillingPanelProps {
   order: OrderDetail;
   customers: CustomerDto[];
+  discounts?: DiscountPreset[];
   isBusy: boolean;
   canMoveTable: boolean;
   onSaveGuest: (payload: {
@@ -81,7 +84,7 @@ export interface OrderBillingPanelProps {
     delivery_address: string;
     notes: string;
   }) => void;
-  onApplyDiscount: (discountMinor: number) => void;
+  onApplyDiscount: (discountMinor: number, opts?: { forceApproval?: boolean; approvalTitle?: string }) => void;
   onHoldToggle: () => void;
   onOpenMoveTable: () => void;
   onOpenMergeTransfer?: () => void;
@@ -91,6 +94,8 @@ export interface OrderBillingPanelProps {
   onToggleComp: (item: OrderItem) => void;
   onVoidItem: (item: OrderItem) => void;
   onOpenSplit: () => void;
+  onOpenCharges?: () => void;
+  onPrintEstimate?: () => void;
   onGenerateBill: () => void;
   onPrintInvoice: (inv: InvoiceRecord) => void;
   onSettleInvoice: (inv: InvoiceRecord) => void;
@@ -102,6 +107,7 @@ export interface OrderBillingPanelProps {
 export const OrderBillingPanel = memo(function OrderBillingPanel({
   order,
   customers,
+  discounts,
   isBusy,
   canMoveTable,
   onSaveGuest,
@@ -115,6 +121,8 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
   onToggleComp,
   onVoidItem,
   onOpenSplit,
+  onOpenCharges,
+  onPrintEstimate,
   onGenerateBill,
   onPrintInvoice,
   onSettleInvoice,
@@ -179,7 +187,8 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
         }
       }
       if (mapped.length > 0) {
-        groups.push({ id: k.id, label: `KOT #${k.kot_number}`, items: mapped });
+        const st = k.station_code ? ` · ${k.station_code}` : '';
+        groups.push({ id: k.id, label: `KOT #${k.kot_number}${st}`, items: mapped });
       }
     }
     const leftover = firedItems.filter((i) => (remByItem.get(i.id) ?? 0) > 0);
@@ -193,34 +202,44 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
     return groups;
   }, [firedById, firedItems, order.kitchen_order_tickets]);
 
-  const activeInvoices = useMemo(
-    () => order.invoices.filter((inv) => inv.status !== 'CANCELLED'),
+  const activeInvoice = useMemo(
+    () => order.invoices.find((inv) => inv.status !== 'CANCELLED' && inv.invoice_type !== 'CREDIT_NOTE') ?? null,
     [order.invoices],
   );
-  const unpaidInvoices = useMemo(
-    () => activeInvoices.filter((inv) => inv.status !== 'PAID'),
-    [activeInvoices],
+  const creditNotes = useMemo(
+    () => order.invoices.filter((inv) => inv.invoice_type === 'CREDIT_NOTE'),
+    [order.invoices],
   );
 
-  const subtotalMinor = useMemo(
+  const draftSubtotalMinor = useMemo(
     () =>
       order.items
         .filter((i) => i.kitchen_status !== 'VOID' && !i.is_complimentary)
         .reduce((sum, i) => sum + Math.round((i.unit_price_minor * i.quantity_thousandths) / 1000), 0),
     [order.items],
   );
-  const estimatedPackingMinor = useMemo(() => estimateUnbilledPackingMinor(order), [order]);
-  const grandTotalMinor = Math.max(0, subtotalMinor - order.discount_minor + order.charges_minor + estimatedPackingMinor);
-  const totalPaidMinor = useMemo(
-    () => activeInvoices.reduce((sum, inv) => sum + inv.paid_minor, 0),
-    [activeInvoices],
-  );
+  const draftPackingMinor = useMemo(() => estimateUnbilledPackingMinor(order), [order]);
+
+  // Once billed, display the authoritative GST invoice figures (no client-side drift).
+  const subtotalMinor = activeInvoice ? activeInvoice.subtotal_minor : draftSubtotalMinor;
+  const discountMinor = activeInvoice ? activeInvoice.discount_minor : order.discount_minor;
+  const chargesMinor = activeInvoice ? activeInvoice.charges_minor : order.charges_minor;
+  const estimatedPackingMinor = activeInvoice ? 0 : draftPackingMinor;
+  const taxMinor = activeInvoice ? activeInvoice.tax_minor : 0;
+  const roundOffMinor = activeInvoice ? activeInvoice.round_off_minor : 0;
+  const grandTotalMinor = activeInvoice
+    ? activeInvoice.grand_total_minor
+    : Math.max(0, draftSubtotalMinor - order.discount_minor + order.charges_minor + draftPackingMinor);
+  const totalPaidMinor = activeInvoice ? activeInvoice.paid_minor : 0;
   const balanceDueMinor = Math.max(0, grandTotalMinor - totalPaidMinor);
 
   const isClosed = order.status === 'CLOSED' || order.status === 'CANCELLED';
   const isBilledLocked = order.status === 'BILLED';
   const isDelivery = order.order_channel_code === 'DELIVERY';
-  const hasUnbilled = firedItems.some((i) => i.quantity_thousandths > i.invoiced_quantity_thousandths);
+  const canReopen = isBilledLocked && (!activeInvoice || (activeInvoice.status === 'UNPAID' && activeInvoice.paid_minor === 0));
+  const totalFiredTh = firedItems.reduce((sum, i) => sum + i.quantity_thousandths, 0);
+  const canSplitItems =
+    !isClosed && !isBilledLocked && !activeInvoice && stagedItems.length === 0 && (firedItems.length > 1 || totalFiredTh > 1000);
   const hasAnyItems = stagedItems.length > 0 || firedItems.length > 0;
   const hasGuestInfo = Boolean(order.guest_name || order.guest_phone || order.delivery_address);
   const stagedQty = stagedItems.reduce((sum, l) => sum + l.quantity_thousandths / 1000, 0);
@@ -378,9 +397,9 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
             </StackItem>
 
             <HStack gap={1} vAlign="center">
-              {isBilledLocked && (
+              {canReopen && (
                 <Button
-                  label="Reopen"
+                  label="Reopen Check"
                   variant="secondary"
                   size="sm"
                   icon={<Icon icon={RotateCcw} size="xsm" />}
@@ -389,7 +408,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                 />
               )}
 
-              {!isClosed && (
+              {!isClosed && !isBilledLocked && (
                 <>
                   <IconButton
                     icon={<Icon icon={order.status === 'HOLD' ? PlayCircle : PauseCircle} size="sm" />}
@@ -514,7 +533,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                 />
               </Popover>
 
-              {!isClosed && subtotalMinor > 0 && (
+              {!isClosed && !isBilledLocked && subtotalMinor > 0 && (
                 <Popover
                   isOpen={isDiscountOpen}
                   onOpenChange={(open) => {
@@ -535,6 +554,52 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                       <Text type="label" size="xsm" color="secondary" weight="semibold">
                         ORDER DISCOUNT
                       </Text>
+                      {(() => {
+                        const eligible = (discounts ?? []).filter((d) => {
+                          if (!d.is_active) return false;
+                          if (
+                            Array.isArray(d.order_types) &&
+                            d.order_types.length > 0 &&
+                            !d.order_types.some((ot) => ot.toUpperCase() === order.order_channel_code.toUpperCase())
+                          ) {
+                            return false;
+                          }
+                          if (subtotalMinor < (d.min_order_minor || 0)) return false;
+                          return isScheduleActiveNow(d.schedule);
+                        });
+                        if (eligible.length === 0) return null;
+                        return (
+                          <VStack gap={1} width="100%">
+                            <Text type="body" size="xsm" color="secondary">
+                              Presets
+                            </Text>
+                            <HStack gap={1} wrap="wrap">
+                              {eligible.map((preset) => {
+                                const amt = computePresetDiscountMinor(preset, subtotalMinor);
+                                if (amt <= 0) return null;
+                                return (
+                                  <Button
+                                    key={preset.id}
+                                    label={`${preset.name} (-${formatINR(amt)})`}
+                                    variant="secondary"
+                                    size="sm"
+                                    onClick={() => {
+                                      onApplyDiscount(amt, {
+                                        forceApproval: preset.requires_manager_approval,
+                                        approvalTitle: preset.requires_manager_approval
+                                          ? `Authorize "${preset.name}" Discount`
+                                          : undefined,
+                                      });
+                                      setIsDiscountOpen(false);
+                                    }}
+                                  />
+                                );
+                              })}
+                            </HStack>
+                            <Divider />
+                          </VStack>
+                        );
+                      })()}
                       <SegmentedControl
                         label="Discount type"
                         value={discountMode}
@@ -722,8 +787,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                           const netMinor = line.is_complimentary
                             ? 0
                             : Math.round((line.unit_price_minor * qtyTh) / 1000);
-                          const canMutateLine =
-                            !isClosed && !isBilledLocked && line.quantity_thousandths > line.invoiced_quantity_thousandths;
+                          const canMutateLine = !isClosed && !isBilledLocked && !activeInvoice;
 
                           return (
                             <ListItem
@@ -736,7 +800,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                                     <VStack gap={0} width="100%">
                                       <HStack gap={1} vAlign="center" wrap="wrap">
                                         <Text type="body" weight="medium" size="sm" maxLines={2}>
-                                          {line.item_name}
+                                          {line.variation_name ? `${line.item_name} (${line.variation_name})` : line.item_name}
                                         </Text>
                                         {line.is_complimentary && <Badge label="COMP" variant="info" />}
                                       </HStack>
@@ -752,7 +816,6 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                                       )}
                                       <Text type="supporting" color="secondary" size="xsm">
                                         {formatLineKitchenStatus(line.kitchen_status)}
-                                        {line.invoiced_quantity_thousandths > 0 ? ` · Billed ${formatQty(line.invoiced_quantity_thousandths)}` : ''}
                                       </Text>
                                     </VStack>
                                   </StackItem>
@@ -795,16 +858,17 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                 );
               })}
 
-              {activeInvoices.length > 0 && (
+              {(activeInvoice || creditNotes.length > 0) && (
                 <VStack gap={0} width="100%">
                   {renderSectionHeader(
                     'bills',
-                    `GENERATED BILLS (${activeInvoices.length})`,
+                    creditNotes.length > 0 ? 'INVOICE & CREDIT NOTES' : 'TAX INVOICE',
                     kotGroups.length > 0 || stagedItems.length > 0,
                   )}
                   {!collapsedSections.has('bills') && (
                     <List density="compact" edge="padded" hasDividers>
-                      {activeInvoices.map((inv) => {
+                      {[...(activeInvoice ? [activeInvoice] : []), ...creditNotes].map((inv) => {
+                        const isCreditNote = inv.invoice_type === 'CREDIT_NOTE';
                         const invDue = Math.max(0, inv.grand_total_minor - inv.paid_minor);
                         const isPaid = inv.status === 'PAID' || invDue === 0;
                         return (
@@ -817,24 +881,28 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                                   <Text type="body" size="sm" weight="medium">
                                     {inv.invoice_number}
                                   </Text>
-                                  {inv.split_label && <Badge label={inv.split_label} variant="neutral" />}
-                                  <Badge
-                                    label={isPaid ? 'Paid' : `Due ${formatINR(invDue)}`}
-                                    variant={isPaid ? 'success' : 'warning'}
-                                  />
+                                  {isCreditNote ? (
+                                    <Badge label="Credit Note" variant="info" />
+                                  ) : (
+                                    <Badge
+                                      label={isPaid ? 'Paid' : `Due ${formatINR(invDue)}`}
+                                      variant={isPaid ? 'success' : 'warning'}
+                                    />
+                                  )}
                                   {inv.reprint_count > 0 && (
                                     <Badge label={`R#${inv.reprint_count}`} variant="warning" />
                                   )}
                                 </HStack>
                                 <Text type="supporting" size="xsm" color="secondary" hasTabularNumbers>
                                   Total {formatINR(inv.grand_total_minor)}
-                                  {inv.paid_minor > 0 ? ` · Paid ${formatINR(inv.paid_minor)}` : ''}
+                                  {!isCreditNote && inv.paid_minor > 0 ? ` · Paid ${formatINR(inv.paid_minor)}` : ''}
+                                  {(inv.refunded_minor ?? 0) > 0 ? ` · Refunded ${formatINR(inv.refunded_minor)}` : ''}
                                 </Text>
                               </VStack>
                             }
                             endContent={
                               <HStack gap={1} vAlign="center">
-                                {!isPaid && (
+                                {!isCreditNote && !isPaid && (
                                   <Button
                                     label="Pay"
                                     variant="secondary"
@@ -850,7 +918,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                                   size="sm"
                                   onClick={() => onPrintInvoice(inv)}
                                 />
-                                {!isPaid && inv.paid_minor === 0 && (
+                                {!isCreditNote && inv.status === 'UNPAID' && inv.paid_minor === 0 && (
                                   <IconButton
                                     icon={<Icon icon={Ban} size="xsm" />}
                                     label={`Cancel ${inv.invoice_number}`}
@@ -879,9 +947,12 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
             {hasAnyItems && (
               <BillBreakdownSection
                 subtotalMinor={subtotalMinor}
-                discountMinor={order.discount_minor}
-                chargesMinor={order.charges_minor}
+                discountMinor={discountMinor}
+                chargesMinor={chargesMinor}
+                chargesBreakdown={activeInvoice?.charges_breakdown}
                 estimatedPackingMinor={estimatedPackingMinor}
+                taxMinor={taxMinor}
+                roundOffMinor={roundOffMinor}
               />
             )}
 
@@ -913,7 +984,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
               {!isClosed && (
                 <VStack gap={1.5} width="100%">
                   <Button
-                    label={`Fire KOT${stagedItems.length > 0 ? ` (${stagedQty})` : ''}`}
+                    label={`Fire Prep Ticket${stagedItems.length > 0 ? ` (${stagedQty})` : ''}`}
                     variant={!isBilledLocked && stagedItems.length > 0 ? 'primary' : 'secondary'}
                     size="sm"
                     width="100%"
@@ -924,46 +995,70 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                   />
 
                   <HStack gap={1.5} width="100%" wrap="wrap">
-                    {hasUnbilled && (
+                    {!activeInvoice && hasAnyItems && onOpenCharges && (
+                      <Button
+                        label="Charges"
+                        variant="secondary"
+                        size="sm"
+                        isDisabled={isBusy || isBilledLocked || !order.id}
+                        onClick={onOpenCharges}
+                      />
+                    )}
+                    {!activeInvoice && firedItems.length > 0 && onPrintEstimate && (
+                      <Button
+                        label={`Estimate${(order.estimate_print_count ?? 0) > 0 ? ` (${order.estimate_print_count})` : ''}`}
+                        variant="secondary"
+                        size="sm"
+                        icon={<Icon icon={Printer} size="xsm" />}
+                        isDisabled={isBusy || isBilledLocked || !order.id}
+                        onClick={onPrintEstimate}
+                      />
+                    )}
+                  </HStack>
+
+                  <HStack gap={1.5} width="100%" wrap="wrap">
+                    {!activeInvoice && firedItems.length > 0 && (
                       <>
                         <Button
-                          label="Generate Bill"
-                          variant={stagedItems.length === 0 && unpaidInvoices.length === 0 ? 'primary' : 'secondary'}
+                          label="Issue Tax Invoice"
+                          variant={stagedItems.length === 0 ? 'primary' : 'secondary'}
                           size="md"
                           icon={<Icon icon={Receipt} size="sm" />}
                           isDisabled={isBusy || stagedItems.length > 0 || isBilledLocked}
                           onClick={onGenerateBill}
                         />
-                        <IconButton
-                          icon={<Icon icon={Scissors} size="sm" />}
-                          label="Split Bill"
-                          variant="secondary"
-                          size="md"
-                          isDisabled={isBusy || stagedItems.length > 0 || isBilledLocked}
-                          onClick={onOpenSplit}
-                        />
+                        {canSplitItems && (
+                          <IconButton
+                            icon={<Icon icon={Scissors} size="sm" />}
+                            label="Split items into separate order"
+                            variant="secondary"
+                            size="md"
+                            isDisabled={isBusy}
+                            onClick={onOpenSplit}
+                          />
+                        )}
                       </>
                     )}
-                    {unpaidInvoices[0] && (
+                    {activeInvoice && activeInvoice.status !== 'PAID' && (
                       <StackItem size="fill">
                         <Button
-                          label={`Settle · ${formatINR(Math.max(0, unpaidInvoices[0].grand_total_minor - unpaidInvoices[0].paid_minor))}`}
+                          label={`Settle · ${formatINR(Math.max(0, activeInvoice.grand_total_minor - activeInvoice.paid_minor))}`}
                           variant="primary"
                           size="md"
                           width="100%"
                           icon={<Icon icon={CreditCard} size="sm" />}
                           isDisabled={isBusy}
-                          onClick={() => onSettleInvoice(unpaidInvoices[0]!)}
+                          onClick={() => onSettleInvoice(activeInvoice)}
                         />
                       </StackItem>
                     )}
-                    {activeInvoices[0] && (
+                    {activeInvoice && (
                       <IconButton
                         icon={<Icon icon={Printer} size="sm" />}
-                        label={`Print ${activeInvoices[0].invoice_number}`}
+                        label={`Print ${activeInvoice.invoice_number}`}
                         variant="secondary"
                         size="md"
-                        onClick={() => onPrintInvoice(activeInvoices[0]!)}
+                        onClick={() => onPrintInvoice(activeInvoice)}
                       />
                     )}
                   </HStack>
@@ -971,14 +1066,9 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
               )}
 
               {isClosed && (
-                <Link
-                  type="supporting"
-                  size="sm"
-                  color="secondary"
-                  onClick={onReopenOrder}
-                >
-                  Order {order.status.toLowerCase()}
-                </Link>
+                <Text type="supporting" size="sm" color="secondary">
+                  Order {order.status.toLowerCase()} · Issue a Credit Note in Checks &amp; Invoices for post-settlement refunds.
+                </Text>
               )}
             </VStack>
           </VStack>

@@ -7,15 +7,33 @@ use std::time::Duration;
 
 use crate::db::{LocalIdentity, LocalLicense, LocalOutlet};
 use crate::lease::{
-    default_trusted_keys, sign_device_pop, verify_license_lease, DEFAULT_API_BASE_URL,
+    api_base_url, default_trusted_keys, sign_device_pop, verify_license_lease,
 };
 use crate::{
     json_err, AppState, BridgeError, BACKUP_KEEP_COUNT, DAILY_BACKUP_INTERVAL_SECS,
     HEARTBEAT_INTERVAL_FALLBACK_SECS, HEARTBEAT_INTERVAL_LIVE_SECS,
 };
 
+/// Merges `REQUIRED` status into `app_update` without clobbering `download_url` / `latest_version`.
+fn mark_upgrade_required(state: &AppState, err_body: Option<&str>) {
+    if let Ok(mut w) = state.app_update.write() {
+        let mut obj = w.as_object().cloned().unwrap_or_default();
+        obj.insert("status".into(), serde_json::json!("REQUIRED"));
+        if let Some(raw) = err_body
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(raw)
+            && let Some(details) = v.get("error").and_then(|e| e.get("details")).and_then(|d| d.as_object())
+        {
+            for (k, val) in details {
+                obj.insert(k.clone(), val.clone());
+            }
+        }
+        *w = serde_json::Value::Object(obj);
+    }
+    state.emit_local("UPDATE_REQUIRED");
+}
+
 /// Builds a Master Station cloud request with bearer token, Ed25519 Proof-of-Possession,
-/// protocol version, app version, and correlation request ID headers.
+/// protocol version, app version, client kind, and correlation request ID headers.
 pub(crate) fn build_signed_station_request(
     client: &reqwest::Client,
     method: reqwest::Method,
@@ -24,7 +42,7 @@ pub(crate) fn build_signed_station_request(
     now: i64,
 ) -> Option<reqwest::RequestBuilder> {
     let pop_sig = sign_device_pop(&ident.device_privkey_b64, &ident.device_id, now)?;
-    let url = format!("{}{}", DEFAULT_API_BASE_URL.trim_end_matches('/'), path);
+    let url = format!("{}{}", api_base_url(), path);
     Some(
         client
             .request(method, url)
@@ -33,6 +51,7 @@ pub(crate) fn build_signed_station_request(
             .header("x-station-signature", pop_sig)
             .header(crate::protocol::PROTOCOL_HEADER, crate::protocol::PROTOCOL_VERSION.to_string())
             .header(crate::protocol::APP_VERSION_HEADER, env!("CARGO_PKG_VERSION"))
+            .header(crate::protocol::CLIENT_KIND_HEADER, "master")
             .header(crate::protocol::REQUEST_ID_HEADER, uuid::Uuid::now_v7().to_string()),
     )
 }
@@ -47,6 +66,8 @@ pub(crate) struct CloudSyncCursors {
     pub catalog_version: i64,
     #[serde(default)]
     pub tables_version: i64,
+    #[serde(default)]
+    pub inventory_version: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,7 +125,7 @@ fn jitter_secs(base: u64) -> u64 {
 }
 
 pub(crate) async fn refresh_clock_skew(state: &AppState) {
-    let url = format!("{}/api/v1/time", DEFAULT_API_BASE_URL.trim_end_matches('/'));
+    let url = format!("{}/api/v1/time", api_base_url());
     if let Ok(resp) = state.http.get(&url).send().await
         && let Ok(t) = resp.json::<CloudTimeResponse>().await
     {
@@ -116,7 +137,7 @@ pub(crate) async fn refresh_clock_skew(state: &AppState) {
     }
 }
 
-/// Drains queued offline 86 (Out-of-Stock) toggles upstream before delta pulls overwrite local rows.
+/// Drains queued offline availability toggles upstream before delta pulls overwrite local rows.
 pub(crate) async fn flush_pending_availability(state: &AppState) {
     let pending = state.db.list_pending_availability();
     if pending.is_empty() {
@@ -153,22 +174,33 @@ pub(crate) async fn flush_pending_availability(state: &AppState) {
             .send()
             .await
         {
-            Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND => {
+            Ok(r) if r.status().is_success() => {
                 let _ = state.db.clear_pending_availability(&target_type, &target_id);
             }
-            Ok(r) if r.status() == reqwest::StatusCode::UPGRADE_REQUIRED => {
-                if let Ok(mut w) = state.app_update.write() {
-                    *w = serde_json::json!({ "status": "REQUIRED" });
+            Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
+                let text = r.text().await.unwrap_or_default();
+                // Only clear if the item itself was deleted — never silently drop on route 404 skew.
+                if text.contains("NOT_FOUND") {
+                    let _ = state.db.clear_pending_availability(&target_type, &target_id);
+                } else {
+                    state.db.record_pending_availability_error(&target_type, &target_id, "HTTP 404");
+                    continue;
                 }
-                state.emit_local("UPDATE_REQUIRED");
+            }
+            Ok(r) if r.status() == reqwest::StatusCode::UPGRADE_REQUIRED => {
+                let text = r.text().await.unwrap_or_default();
+                mark_upgrade_required(state, Some(&text));
                 break;
             }
             Ok(r) => {
-                tracing::warn!("pending availability flush returned HTTP {} for {target_type}:{target_id}", r.status());
-                break;
+                let st = r.status();
+                tracing::warn!("pending availability flush returned HTTP {st} for {target_type}:{target_id}");
+                state.db.record_pending_availability_error(&target_type, &target_id, &format!("HTTP {st}"));
+                // Continue past a single bad toggle so later menu updates still propagate.
+                continue;
             }
             Err(e) => {
-                tracing::warn!("pending 86 flush paused: {e}");
+                tracing::warn!("pending availability flush paused: {e}");
                 break;
             }
         }
@@ -221,11 +253,83 @@ pub(crate) async fn flush_sync_outbox(state: &AppState) -> FlushOutcome {
         {
             Ok(r) if r.status().is_success() => r,
             Ok(r) if r.status() == reqwest::StatusCode::UPGRADE_REQUIRED => {
-                if let Ok(mut w) = state.app_update.write() {
-                    *w = serde_json::json!({ "status": "REQUIRED" });
-                }
-                state.emit_local("UPDATE_REQUIRED");
+                let text = r.text().await.unwrap_or_default();
+                mark_upgrade_required(state, Some(&text));
                 return FlushOutcome::UpgradeRequired;
+            }
+            Ok(r) if matches!(r.status(), reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY) => {
+                // Batch-level 400/422: bisect to isolate a single poisoned event without stalling healthy orders.
+                let status = r.status();
+                let err_text = r.text().await.unwrap_or_default();
+                if batch.len() == 1 {
+                    if let Some(eid) = batch[0].get("event_id").and_then(|v| v.as_str()) {
+                        state.db.mark_outbox_quarantined(eid, &format!("HTTP {status}: {err_text}"));
+                        any_progressed = true;
+                        state.emit_local("OUTBOX_UPDATED");
+                        continue;
+                    }
+                } else {
+                    for single in &batch {
+                        let Some(sreq) = build_signed_station_request(
+                            &state.http,
+                            reqwest::Method::POST,
+                            "/api/v1/master-station/sync/push",
+                            &ident,
+                            Utc::now().timestamp(),
+                        ) else {
+                            return FlushOutcome::RetryableError;
+                        };
+                        let Ok(sr) = sreq
+                            .json(&serde_json::json!({
+                                "protocol_version": crate::protocol::PROTOCOL_VERSION,
+                                "app_version": env!("CARGO_PKG_VERSION"),
+                                "events": [single],
+                            }))
+                            .send()
+                            .await
+                        else {
+                            return FlushOutcome::RetryableError;
+                        };
+                        if sr.status() == reqwest::StatusCode::UPGRADE_REQUIRED {
+                            let t = sr.text().await.unwrap_or_default();
+                            mark_upgrade_required(state, Some(&t));
+                            return FlushOutcome::UpgradeRequired;
+                        }
+                        if matches!(sr.status(), reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY) {
+                            let st = sr.status();
+                            let t = sr.text().await.unwrap_or_default();
+                            if let Some(eid) = single.get("event_id").and_then(|v| v.as_str()) {
+                                state.db.mark_outbox_quarantined(eid, &format!("HTTP {st}: {t}"));
+                                any_progressed = true;
+                            }
+                        } else if sr.status().is_success()
+                            && let Ok(sb) = sr.json::<serde_json::Value>().await
+                            && let Some(arr) = sb.get("results").and_then(|v| v.as_array())
+                        {
+                            for res_item in arr {
+                                let Some(eid) = res_item.get("event_id").and_then(|v| v.as_str()) else { continue };
+                                match res_item.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+                                    "ACK" | "DUPLICATE" => {
+                                        state.db.mark_outbox_synced(eid, now);
+                                        any_progressed = true;
+                                    }
+                                    "QUARANTINED" => {
+                                        let msg = res_item.get("error").and_then(|v| v.as_str()).unwrap_or("Rejected by server");
+                                        state.db.mark_outbox_quarantined(eid, msg);
+                                        any_progressed = true;
+                                    }
+                                    other => {
+                                        let msg = res_item.get("error").and_then(|v| v.as_str()).unwrap_or(other);
+                                        state.db.mark_outbox_deferred(eid, msg);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    state.emit_local("OUTBOX_UPDATED");
+                    return FlushOutcome::RetryableError;
+                }
+                return FlushOutcome::RetryableError;
             }
             Ok(r) => {
                 tracing::warn!("sync outbox push returned HTTP {}", r.status());
@@ -241,6 +345,7 @@ pub(crate) async fn flush_sync_outbox(state: &AppState) -> FlushOutcome {
         };
         if let Some(results) = body.get("results").and_then(|v| v.as_array()) {
             let mut progressed = false;
+            let mut saw_deferred = false;
             for r in results {
                 let Some(eid) = r.get("event_id").and_then(|v| v.as_str()) else {
                     continue;
@@ -255,13 +360,28 @@ pub(crate) async fn flush_sync_outbox(state: &AppState) -> FlushOutcome {
                         state.db.mark_outbox_quarantined(eid, msg);
                         progressed = true;
                     }
-                    _ => {}
+                    "DEFERRED" => {
+                        let msg = r.get("error").and_then(|v| v.as_str()).unwrap_or("Deferred by server");
+                        state.db.mark_outbox_deferred(eid, msg);
+                        saw_deferred = true;
+                    }
+                    other => {
+                        // Future unknown status: retain PENDING for safe retry after upgrade.
+                        tracing::warn!(status = other, event_id = eid, "Unknown sync push result status; keeping PENDING");
+                        let msg = r.get("error").and_then(|v| v.as_str()).unwrap_or("Unrecognized sync status");
+                        state.db.mark_outbox_deferred(eid, msg);
+                        saw_deferred = true;
+                    }
                 }
             }
             if progressed {
                 any_progressed = true;
                 state.emit_local("OUTBOX_UPDATED");
-            } else {
+            }
+            if saw_deferred && !progressed {
+                return FlushOutcome::RetryableError;
+            }
+            if !progressed && !saw_deferred {
                 return FlushOutcome::RetryableError;
             }
         } else {
@@ -315,10 +435,7 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
             state.cloud_reachable.store(true, Ordering::Relaxed);
             state.set_last_error(Some(msg.clone()));
             if code == "PROTOCOL_UPGRADE_REQUIRED" || status == reqwest::StatusCode::UPGRADE_REQUIRED {
-                if let Ok(mut w) = state.app_update.write() {
-                    *w = serde_json::json!({ "status": "REQUIRED" });
-                }
-                state.emit_local("UPDATE_REQUIRED");
+                mark_upgrade_required(state, Some(&text));
                 return Err(json_err(StatusCode::UPGRADE_REQUIRED, "PROTOCOL_UPGRADE_REQUIRED", msg));
             }
             if code == "STATION_POP_EXPIRED" {
@@ -327,15 +444,19 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
                 state.emit_local("SYNC_STATE_CHANGED");
                 return Err(json_err(StatusCode::BAD_GATEWAY, &code, msg));
             }
-            if matches!(
-                code.as_str(),
-                "STATION_REVOKED" | "INVALID_STATION_TOKEN" | "MISSING_STATION_TOKEN"
-            ) {
+            if code == "STATION_REVOKED" {
                 let _ = state.db.set_device_status("REVOKED");
                 let _ = state.db.add_sync_log("HEARTBEAT", "REVOKED", &msg, now);
                 state.realtime_connected.store(false, Ordering::Relaxed);
+                crate::lan_hub::stop_lan_hub(state).await;
                 state.emit_local("STATION_REVOKED");
                 return Ok((true, msg));
+            }
+            if matches!(code.as_str(), "INVALID_STATION_TOKEN" | "MISSING_STATION_TOKEN") {
+                tracing::warn!(code = %code, "Station token rejected transiently; awaiting re-auth");
+                let _ = state.db.add_sync_log("HEARTBEAT", "AUTH_ERROR", &msg, now);
+                state.emit_local("SYNC_STATE_CHANGED");
+                return Err(json_err(StatusCode::UNAUTHORIZED, &code, msg));
             }
             let _ = state.db.add_sync_log("HEARTBEAT", "ERROR", &msg, now);
             state.emit_local("SYNC_STATE_CHANGED");
@@ -360,7 +481,7 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
             return Err(json_err(
                 StatusCode::BAD_GATEWAY,
                 "LEASE_IDENTITY_MISMATCH",
-                "Signed lease claims did not match this Master Station.",
+                "Signed lease claims did not match this Host Terminal.",
             ));
         }
         if let Some(prev) = state.db.load_license().ok().flatten()
@@ -402,25 +523,27 @@ pub(crate) async fn perform_heartbeat(state: &AppState) -> Result<(bool, String)
         let _ = state.db.add_sync_log("HEARTBEAT", "SUCCESS", &format!("Synced license v{} ({})", lic.license_version, hb.station_status), server_ts);
 
         let (local_s, local_st, local_c, local_t) = state.db.load_cursors();
+        let local_inv = state.db.get_inventory_cursor();
         match hb.sync_cursors {
             Some(sc) => {
                 sc.settings_version > local_s
                     || sc.staff_version > local_st
                     || sc.catalog_version > local_c
                     || sc.tables_version > local_t
+                    || sc.inventory_version > local_inv
             }
             None => false,
         }
     };
 
-    // Release heartbeat_lock before flushing offline 86 queue, outbox, and pulling deltas.
+    // Release heartbeat_lock before flushing offline availability queue, outbox, and pulling deltas.
     flush_pending_availability(state).await;
     flush_sync_outbox(state).await;
     if cursors_to_pull {
         let _ = perform_delta_pull(state, false).await;
     }
     state.emit_local("SYNCED");
-    Ok((true, "Synced with Rasava Cloud".into()))
+    Ok((true, "Synced with Rasava Meridian".into()))
 }
 
 /// Pulls changed Settings, Reference Tables, Roles & Staff PIN hashes from Rasava Cloud.
@@ -436,7 +559,9 @@ pub(crate) async fn perform_delta_pull(state: &AppState, force_full: bool) -> Re
     }
     let (local_s, local_st, local_c, local_t) = state.db.load_cursors();
     let local_inv = state.db.get_inventory_cursor();
-    let (settings_since, staff_since, catalog_since, tables_since, inventory_since) = if force_full {
+    let auto_resync = state.db.is_pending_full_resync();
+    let effective_full = force_full || auto_resync;
+    let (settings_since, staff_since, catalog_since, tables_since, inventory_since) = if effective_full {
         (0, 0, 0, 0, 0)
     } else {
         (local_s, local_st, local_c, local_t, local_inv)
@@ -450,6 +575,11 @@ pub(crate) async fn perform_delta_pull(state: &AppState, force_full: bool) -> Re
     let resp = match req.send().await
     {
         Ok(r) if r.status().is_success() => r,
+        Ok(r) if r.status() == reqwest::StatusCode::UPGRADE_REQUIRED => {
+            let text = r.text().await.unwrap_or_default();
+            mark_upgrade_required(state, Some(&text));
+            return Err(json_err(StatusCode::UPGRADE_REQUIRED, "PROTOCOL_UPGRADE_REQUIRED", "App update required before syncing"));
+        }
         Ok(r) => {
             let st = r.status();
             let msg = format!("Cloud sync pull returned HTTP {st}");
@@ -561,7 +691,10 @@ pub(crate) async fn perform_delta_pull(state: &AppState, force_full: bool) -> Re
         tracing::error!("failed to persist sync cursors: {e}");
     }
     if updated {
-        let label = if force_full { "Full config & staff resync completed" } else { "Synced outlet settings & staff profiles" };
+        if auto_resync && staff_err.is_none() {
+            state.db.clear_pending_full_resync();
+        }
+        let label = if effective_full { "Full config & staff resync completed" } else { "Synced outlet settings & staff profiles" };
         let _ = state.db.add_sync_log("CONFIG_SYNC", "SUCCESS", label, now);
         state.emit_local("CONFIG_UPDATED");
     }
@@ -615,6 +748,13 @@ pub(crate) fn spawn_realtime_sse_daemon(state: AppState) {
                 }
             };
 
+            if resp.status() == reqwest::StatusCode::UPGRADE_REQUIRED {
+                let text = resp.text().await.unwrap_or_default();
+                mark_upgrade_required(&state, Some(&text));
+                state.realtime_connected.store(false, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_secs(jitter_secs(120))).await;
+                continue;
+            }
             if resp.status() == reqwest::StatusCode::FORBIDDEN || resp.status() == reqwest::StatusCode::UNAUTHORIZED {
                 tracing::warn!("SSE rejected with status {}", resp.status());
                 state.realtime_connected.store(false, Ordering::Relaxed);
@@ -649,21 +789,36 @@ pub(crate) fn spawn_realtime_sse_daemon(state: AppState) {
                     buf.drain(..=pos);
                     if let Some(data) = line.strip_prefix("data:") {
                         let data = data.trim();
-                        if data.is_empty() || data.contains("\"CONNECTED\"") {
+                        if data.is_empty() {
                             continue;
                         }
-                        // Smart dispatch: avoid wasteful license signing on pure config/staff/menu/floorplan pushes.
-                        if data.contains("\"SETTINGS_UPDATED\"")
-                            || data.contains("\"STAFF_UPDATED\"")
-                            || data.contains("\"CATALOG_UPDATED\"")
-                            || data.contains("\"TABLES_UPDATED\"")
-                        {
-                            let _ = perform_delta_pull(&state, false).await;
-                        } else if data.contains("\"RESYNC\"") {
-                            let _ = perform_heartbeat(&state).await;
-                            let _ = perform_delta_pull(&state, false).await;
-                        } else {
-                            let _ = perform_heartbeat(&state).await;
+                        let ev_type = serde_json::from_str::<serde_json::Value>(data)
+                            .ok()
+                            .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string));
+                        match ev_type.as_deref() {
+                            Some("CONNECTED") => continue,
+                            Some("SETTINGS_UPDATED")
+                            | Some("STAFF_UPDATED")
+                            | Some("CATALOG_UPDATED")
+                            | Some("TABLES_UPDATED")
+                            | Some("INVENTORY_UPDATED")
+                            | Some("OUTLET_UPDATED") => {
+                                let _ = perform_delta_pull(&state, false).await;
+                            }
+                            Some("RESYNC") | Some("LICENSE_UPDATED") => {
+                                let _ = perform_heartbeat(&state).await;
+                                let _ = perform_delta_pull(&state, false).await;
+                            }
+                            Some("STATION_REVOKED") => {
+                                let _ = perform_heartbeat(&state).await;
+                            }
+                            Some(other) => {
+                                // Never trigger a heartbeat storm on unknown future cloud SSE events.
+                                tracing::debug!(event_type = other, "Ignoring unrecognized cloud SSE event");
+                            }
+                            None => {
+                                tracing::debug!("Ignoring non-JSON cloud SSE payload");
+                            }
                         }
                     }
                 }
@@ -690,32 +845,32 @@ pub(crate) fn spawn_background_daemon(state: AppState) {
                 .flatten()
                 .is_some_and(|i| i.device_status == "ACTIVE");
 
-            if should_sync {
-                // Daily local SQLite backup check
-                let last_backup_ts = state
-                    .db
-                    .latest_backup_info(&state.backup_dir)
-                    .map(|b| b.created_at)
-                    .unwrap_or(0);
-                let now = Utc::now().timestamp();
-                if now - last_backup_ts >= DAILY_BACKUP_INTERVAL_SECS {
-                    let (pruned_outbox, pruned_prints, pruned_sessions) = state.db.prune_stale_records(now);
-                    if pruned_outbox + pruned_prints + pruned_sessions > 0 {
-                        let _ = state.db.add_sync_log(
-                            "HYGIENE",
-                            "SUCCESS",
-                            &format!("Pruned {pruned_outbox} outbox, {pruned_prints} print jobs, {pruned_sessions} expired sessions"),
-                            now,
-                        );
-                        if state.db.maybe_vacuum() {
-                            tracing::info!("local database vacuumed after pruning");
-                        }
-                    }
-                    if let Ok(info) = state.db.create_backup(&state.backup_dir, BACKUP_KEEP_COUNT) {
-                        let _ = state.db.add_sync_log("BACKUP", "SUCCESS", &format!("Auto-backup {}", info.file_name), info.created_at);
+            // Daily local SQLite hygiene & backup runs regardless of cloud activation status.
+            let last_backup_ts = state
+                .db
+                .latest_backup_info(&state.backup_dir)
+                .map(|b| b.created_at)
+                .unwrap_or(0);
+            let now = Utc::now().timestamp();
+            if now - last_backup_ts >= DAILY_BACKUP_INTERVAL_SECS {
+                let (pruned_outbox, pruned_prints, pruned_sessions) = state.db.prune_stale_records(now);
+                if pruned_outbox + pruned_prints + pruned_sessions > 0 {
+                    let _ = state.db.add_sync_log(
+                        "HYGIENE",
+                        "SUCCESS",
+                        &format!("Pruned {pruned_outbox} outbox, {pruned_prints} print jobs, {pruned_sessions} expired sessions"),
+                        now,
+                    );
+                    if state.db.maybe_vacuum() {
+                        tracing::info!("local database vacuumed after pruning");
                     }
                 }
+                if let Ok(info) = state.db.create_backup(&state.backup_dir, BACKUP_KEEP_COUNT) {
+                    let _ = state.db.add_sync_log("BACKUP", "SUCCESS", &format!("Auto-backup {}", info.file_name), info.created_at);
+                }
+            }
 
+            if should_sync {
                 match perform_heartbeat(&state).await {
                     Ok((true, _)) => {
                         backoff_secs = 10;

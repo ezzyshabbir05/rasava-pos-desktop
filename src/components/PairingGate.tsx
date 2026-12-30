@@ -262,7 +262,7 @@ export function PairingGate({
     setTestedMasterLabel(null);
     const baseUrl = normalizeLanBaseUrl(masterAddr);
     if (!baseUrl) {
-      setAddrError('Enter the Master Station IP address first.');
+      setAddrError('Enter the Host Terminal IP address first.');
       return;
     }
     setLanCheck('checking');
@@ -301,7 +301,7 @@ export function PairingGate({
             onSecondaryPaired(res.secondaryTerminal);
           } else if (res.status === 'REJECTED') {
             setPendingPair(null);
-            setSecError('Pairing request was rejected on the Master Station.');
+            setSecError('Link request was declined on the Host Terminal.');
             setMode('secondary');
           } else if (res.status === 'EXPIRED') {
             setPendingPair(null);
@@ -329,7 +329,7 @@ export function PairingGate({
     let hasError = false;
 
     if (!baseUrl) {
-      setAddrError('Select a Master Station or enter its IP address (e.g. 192.168.1.10).');
+      setAddrError('Select a Host Terminal or enter its IP address (e.g. 192.168.1.10).');
       hasError = true;
     }
     if (!trimmedName) {
@@ -373,7 +373,7 @@ export function PairingGate({
       <SetupShell
         steps={steps}
         activeStep={0}
-        footnote="One Master Billing Station per outlet · Unlimited local Wi-Fi terminals"
+        footnote="One Host Terminal per outlet · Unlimited Node Terminals on local Wi-Fi"
         footerEnd={
           <Button
             label="Continue"
@@ -426,7 +426,7 @@ export function PairingGate({
         >
           <SelectableCard
             value="master"
-            label="Master Billing Station"
+            label="Host Terminal"
             padding={4}
             width="100%"
             renderIndicator={(props) => <RadioIndicator {...props} />}
@@ -435,14 +435,14 @@ export function PairingGate({
               align="first-line"
               density="compact"
               descriptionLines={2}
-              label={<Text weight="semibold">Master Billing Station</Text>}
-              description="Main counter PC. Links once to Rasava Cloud, keeps the offline database, and hosts local Wi-Fi devices."
+              label={<Text weight="semibold">Host Terminal</Text>}
+              description="Main counter PC. Links once to Rasava Meridian, keeps the offline database, and hosts Node Terminals over Wi-Fi."
             />
           </SelectableCard>
 
           <SelectableCard
             value="secondary"
-            label="Secondary Terminal"
+            label="Node Terminal"
             padding={4}
             width="100%"
             renderIndicator={(props) => <RadioIndicator {...props} />}
@@ -451,8 +451,8 @@ export function PairingGate({
               align="first-line"
               density="compact"
               descriptionLines={2}
-              label={<Text weight="semibold">Secondary Terminal</Text>}
-              description="Connects over shop Wi-Fi to an existing Master Station. Supports Counter, Captain, and Kitchen Display roles."
+              label={<Text weight="semibold">Node Terminal</Text>}
+              description="Connects over shop Wi-Fi to an existing Host Terminal. Permissions follow each crew member's role."
             />
           </SelectableCard>
         </SelectableCardGroup>
@@ -483,7 +483,7 @@ export function PairingGate({
             Link this billing PC
           </Heading>
           <Text color="secondary">
-            Enter this one-time code in Rasava Cloud to connect this computer to your outlet.
+            Enter this one-time code in Rasava Meridian to connect this computer to your outlet.
           </Text>
         </VStack>
 
@@ -494,7 +494,7 @@ export function PairingGate({
               <VStack gap={0.5} hAlign="center">
                 <Text weight="medium">Creating one-time link code…</Text>
                 <Text type="supporting" color="secondary">
-                  Connecting securely to Rasava Cloud
+                  Connecting securely to Rasava Meridian
                 </Text>
               </VStack>
             </VStack>
@@ -507,7 +507,7 @@ export function PairingGate({
               title="Could not generate link code"
               description={
                 pairError ||
-                'Unable to reach Rasava Cloud right now. Check your internet connection and try again.'
+                'Unable to reach Rasava Meridian right now. Check your internet connection and try again.'
               }
               actions={
                 <Button
@@ -530,7 +530,7 @@ export function PairingGate({
               <List listStyle="disc" density="compact" edge="flush">
                 <ListItem label="Confirm this computer is connected to the internet." />
                 <ListItem label="Check that antivirus or Windows Firewall allows HTTPS access." />
-                <ListItem label="If your outlet already has a Master PC, choose Back and select Secondary Terminal." />
+                <ListItem label="If your outlet already has a Host Terminal, choose Back and select Node Terminal." />
               </List>
             </Collapsible>
           </VStack>
@@ -587,7 +587,7 @@ export function PairingGate({
                     <Link href={session!.verify_url} isExternalLink>
                       {getShortVerifyHost(session!.verify_url)}
                     </Link>{' '}
-                    and go to Master Station
+                    and go to Terminal Fleet
                   </Text>
                 }
               />
@@ -605,7 +605,7 @@ export function PairingGate({
                 <HStack gap={2} vAlign="center">
                   <Spinner size="sm" />
                   <Text weight="medium">
-                    {pollError ? 'Reconnecting to Rasava Cloud…' : 'Waiting for approval'}
+                    {pollError ? 'Reconnecting to Rasava Meridian…' : 'Waiting for approval'}
                   </Text>
                 </HStack>
                 <Text type="supporting" color="secondary" hasTabularNumbers>
@@ -660,8 +660,8 @@ export function PairingGate({
         ? {
             type: 'success' as const,
             message: testedMasterLabel
-              ? `Verified Master Station: ${testedMasterLabel}`
-              : `Master Station reachable at ${normalizeLanBaseUrl(masterAddr)}`,
+              ? `Verified Host Terminal: ${testedMasterLabel}`
+              : `Host Terminal reachable at ${normalizeLanBaseUrl(masterAddr)}`,
           }
         : lanCheck === 'unreachable'
           ? {
@@ -695,7 +695,7 @@ export function PairingGate({
       >
         <VStack gap={1} width="100%">
           <Heading level={2} weight="bold">
-            Connect to Master Station
+            Connect to Host Terminal
           </Heading>
           <Text color="secondary">
             Select your main billing PC on this Wi-Fi and approve this terminal from it.
@@ -716,7 +716,7 @@ export function PairingGate({
             <VStack gap={2} width="100%">
               <HStack justify="between" vAlign="center" width="100%" gap={2}>
                 <Text type="label" weight="semibold">
-                  Master Stations on this Wi-Fi
+                  Host Terminals on this Wi-Fi
                 </Text>
                 <Button
                   label={scanBusy ? 'Scanning…' : 'Rescan'}
@@ -730,11 +730,11 @@ export function PairingGate({
               {scanBusy && discovered.length === 0 ? (
                 <HStack gap={2} vAlign="center">
                   <Spinner size="sm" />
-                  <Text color="secondary">Searching for Master Station over local Wi-Fi…</Text>
+                  <Text color="secondary">Searching for Host Terminal over local Wi-Fi…</Text>
                 </HStack>
               ) : discovered.length > 0 ? (
                 <SelectableCardGroup
-                  label="Discovered Master Stations"
+                  label="Discovered Host Terminals"
                   isLabelHidden
                   orientation="vertical"
                   value={selectedMasterUrl}
@@ -773,7 +773,7 @@ export function PairingGate({
                 </SelectableCardGroup>
               ) : hasScanned ? (
                 <Text color="secondary">
-                  No Master Station found automatically. Enter its IP address below.
+                  No Host Terminal found automatically. Enter its IP address below.
                 </Text>
               ) : null}
 
@@ -789,13 +789,13 @@ export function PairingGate({
 
             {manualIpOpen && (
               <InputGroup
-                label="Master Station IP Address"
-                description="Enter the IP address shown on your Master Station (e.g. 192.168.1.10)."
+                label="Host Terminal IP Address"
+                description="Enter the IP address shown on your Host Terminal (e.g. 192.168.1.10)."
                 isRequired
                 status={ipStatus}
               >
                 <TextInput
-                  label="Master Station IP Address"
+                  label="Host Terminal IP Address"
                   isLabelHidden
                   placeholder="192.168.1.10"
                   value={masterAddr}
@@ -815,7 +815,7 @@ export function PairingGate({
 
             <TextInput
               label="Terminal Name"
-              description="Shown on the Master Station when approving this device."
+              description="Shown on the Host Terminal when approving this Node Terminal."
               placeholder="Counter 2"
               value={deviceName}
               onChange={(v) => {
@@ -840,10 +840,10 @@ export function PairingGate({
           }
         >
           <List listStyle="decimal" density="compact" edge="flush">
-            <ListItem label="Open Rasava Orbit on your main billing PC (Master Station) and sign in as a Manager." />
-            <ListItem label="Select the Master Station above and click Request Pairing." />
-            <ListItem label="Confirm the 4-digit match code on the Master Station and click Approve." />
-            <ListItem label="Sign in with any staff account — permissions follow your role automatically." />
+            <ListItem label="Open Rasava Orbit on your Host Terminal and sign in as a Manager." />
+            <ListItem label="Select the Host Terminal above and click Request Pairing." />
+            <ListItem label="Confirm the 4-digit match code on the Host Terminal and click Approve." />
+            <ListItem label="Sign in with any crew member login — permissions follow your role automatically." />
           </List>
         </Collapsible>
       </SetupShell>
@@ -881,8 +881,8 @@ export function PairingGate({
         }
         description={
           pendingPair?.outletName
-            ? `Approve this terminal on ${pendingPair.outletName} (Master Station).`
-            : 'Approve this terminal on the Master Station.'
+            ? `Approve this Node Terminal on ${pendingPair.outletName} (Host Terminal).`
+            : 'Approve this Node Terminal on the Host Terminal.'
         }
       />
 
@@ -894,7 +894,7 @@ export function PairingGate({
           {pendingPair?.matchCode || '----'}
         </Heading>
         <Text type="supporting" color="secondary">
-          Verify this code matches the prompt on the Master Station before approving.
+          Verify this code matches the prompt on the Host Terminal before approving.
         </Text>
       </VStack>
     </SetupShell>

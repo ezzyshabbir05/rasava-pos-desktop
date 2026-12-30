@@ -61,7 +61,7 @@ fn compute_tender_breakdown(conn: &Connection, since_ts: i64) -> (Value, i64) {
     let mut map = serde_json::Map::new();
     let mut cash_sales = 0i64;
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT tender_type, SUM(amount_minor) FROM payments WHERE payment_type = 'PAYMENT' AND created_at >= ?1 GROUP BY tender_type",
+        "SELECT tender_type, SUM(CASE WHEN payment_type = 'REFUND' THEN -amount_minor ELSE amount_minor END) FROM payments WHERE created_at >= ?1 GROUP BY tender_type",
     ) && let Ok(rows) = stmt.query_map(params![since_ts], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
     }) {
@@ -171,7 +171,15 @@ impl LocalDb {
         let (tenders, cash_sales) = compute_tender_breakdown(&conn, opened_at);
         let (bill_count, total_sales, tax_total, disc_total): (i64, i64, i64, i64) = conn
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(grand_total_minor), 0), COALESCE(SUM(tax_minor), 0), COALESCE(SUM(discount_minor), 0) FROM invoices WHERE status != 'CANCELLED' AND created_at >= ?1",
+                r#"
+                SELECT
+                  COALESCE(SUM(CASE WHEN invoice_type != 'CREDIT_NOTE' THEN 1 ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN invoice_type = 'CREDIT_NOTE' THEN -grand_total_minor ELSE grand_total_minor END), 0),
+                  COALESCE(SUM(CASE WHEN invoice_type = 'CREDIT_NOTE' THEN -tax_minor ELSE tax_minor END), 0),
+                  COALESCE(SUM(CASE WHEN invoice_type = 'CREDIT_NOTE' THEN -discount_minor ELSE discount_minor END), 0)
+                FROM invoices
+                WHERE status != 'CANCELLED' AND created_at >= ?1
+                "#,
                 params![opened_at],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -250,6 +258,18 @@ impl LocalDb {
             .query_row("SELECT COALESCE(MAX(created_at), 0) FROM day_end_reports", [], |r| r.get(0))
             .unwrap_or(0);
 
+        // Hard-block closing Day-End Z-Report while unpaid/partial invoices exist (they hold GST seq numbers).
+        let unsettled_bills: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM invoices WHERE status IN ('UNPAID', 'PARTIAL') AND invoice_type != 'CREDIT_NOTE' AND created_at >= ?1",
+            params![last_z_ts],
+            |r| r.get(0),
+        )?;
+        if unsettled_bills > 0 {
+            return Err(anyhow!(
+                "Settle or cancel {unsettled_bills} unpaid tax invoice(s) before Fiscal Day-Close (Z-Close)."
+            ));
+        }
+
         let (bill_count, bill_min, bill_max, grand_sum, tax_sum, disc_sum): (
             i64,
             Option<String>,
@@ -259,11 +279,15 @@ impl LocalDb {
             i64,
         ) = tx.query_row(
             r#"
-            SELECT COUNT(*), MIN(invoice_number), MAX(invoice_number),
-                   COALESCE(SUM(grand_total_minor), 0), COALESCE(SUM(tax_minor), 0),
-                   COALESCE(SUM(discount_minor), 0)
+            SELECT
+              COALESCE(SUM(CASE WHEN invoice_type != 'CREDIT_NOTE' THEN 1 ELSE 0 END), 0),
+              MIN(CASE WHEN invoice_type != 'CREDIT_NOTE' THEN invoice_number ELSE NULL END),
+              MAX(CASE WHEN invoice_type != 'CREDIT_NOTE' THEN invoice_number ELSE NULL END),
+              COALESCE(SUM(CASE WHEN invoice_type = 'CREDIT_NOTE' THEN -grand_total_minor ELSE grand_total_minor END), 0),
+              COALESCE(SUM(CASE WHEN invoice_type = 'CREDIT_NOTE' THEN -tax_minor ELSE tax_minor END), 0),
+              COALESCE(SUM(CASE WHEN invoice_type = 'CREDIT_NOTE' THEN -discount_minor ELSE discount_minor END), 0)
             FROM invoices
-            WHERE status != 'CANCELLED' AND created_at > ?1
+            WHERE status != 'CANCELLED' AND created_at >= ?1
             "#,
             params![last_z_ts],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
@@ -285,7 +309,10 @@ impl LocalDb {
         let expected_cash = shift_float_and_events + cash_sales;
         let counted = counted_cash_minor.max(0);
         let variance = counted - expected_cash;
-        let business_date = ist_business_date(now_ts);
+        let cutoff_hour: i64 = tx
+            .query_row("SELECT day_cutoff_hour FROM outlet_snapshot LIMIT 1", [], |r| r.get(0))
+            .unwrap_or(4);
+        let business_date = ist_business_date(now_ts - cutoff_hour.clamp(0, 12) * 3600);
         let id = new_uuid();
 
         tx.execute(
@@ -585,25 +612,48 @@ impl LocalDb {
     // =====================================================================
     // LAN Clients (Trusted Paired Terminals — Permissions Come From Staff RBAC)
     // =====================================================================
-    pub fn create_lan_client(&self, device_name: &str, now_ts: i64) -> Result<Value> {
+    pub fn create_lan_client(
+        &self,
+        device_name: &str,
+        app_version: Option<&str>,
+        protocol_version: Option<u32>,
+        now_ts: i64,
+    ) -> Result<Value> {
         let trimmed = device_name.trim();
-        let name = if trimmed.is_empty() { "Secondary Terminal" } else { trimmed };
+        let name = if trimmed.is_empty() { "Node Terminal" } else { trimmed };
         let id = new_uuid();
         let token = format!("rlan_{}", uuid::Uuid::now_v7().simple());
         let token_hash = sha256_hex(&token);
+        let compat = match protocol_version {
+            Some(p) if p > crate::protocol::PROTOCOL_VERSION => "PEER_NEWER",
+            Some(p) if p < crate::protocol::MIN_LAN_PROTOCOL_VERSION => "PEER_TOO_OLD",
+            _ => "COMPATIBLE",
+        };
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO lan_clients (id, device_name, token_hash, status, paired_at, last_seen_at) VALUES (?1, ?2, ?3, 'ACTIVE', ?4, ?4)",
-            params![id, name, token_hash, now_ts],
+            "INSERT INTO lan_clients (id, device_name, token_hash, status, app_version, protocol_version, last_compat_status, paired_at, last_seen_at) VALUES (?1, ?2, ?3, 'ACTIVE', ?4, ?5, ?6, ?7, ?7)",
+            params![id, name, token_hash, app_version, protocol_version.map(|v| v as i64), compat, now_ts],
         )?;
         Ok(json!({
             "client_id": id,
             "device_name": name,
             "lan_token": token,
+            "master_app_version": env!("CARGO_PKG_VERSION"),
+            "master_protocol_version": crate::protocol::PROTOCOL_VERSION,
         }))
     }
 
     pub fn verify_lan_token(&self, token: &str, now_ts: i64) -> Option<(String, String)> {
+        self.verify_lan_token_with_meta(token, None, None, now_ts)
+    }
+
+    pub fn verify_lan_token_with_meta(
+        &self,
+        token: &str,
+        app_version: Option<&str>,
+        protocol_version: Option<u32>,
+        now_ts: i64,
+    ) -> Option<(String, String)> {
         let trimmed = token.trim();
         if trimmed.is_empty() {
             return None;
@@ -619,16 +669,51 @@ impl LocalDb {
             .optional()
             .ok()?;
         let (id, name) = row?;
+        let compat = match protocol_version {
+            Some(p) if p > crate::protocol::PROTOCOL_VERSION => Some("PEER_NEWER"),
+            Some(p) if p < crate::protocol::MIN_LAN_PROTOCOL_VERSION => Some("PEER_TOO_OLD"),
+            Some(_) => Some("COMPATIBLE"),
+            None => None,
+        };
         let _ = conn.execute(
-            "UPDATE lan_clients SET last_seen_at = ?2 WHERE id = ?1",
-            params![id, now_ts],
+            "UPDATE lan_clients SET last_seen_at = ?2, app_version = COALESCE(?3, app_version), protocol_version = COALESCE(?4, protocol_version), last_compat_status = COALESCE(?5, last_compat_status) WHERE id = ?1",
+            params![id, now_ts, app_version, protocol_version.map(|v| v as i64), compat],
         );
         Some((id, name))
     }
 
+    pub fn lookup_lan_idempotency(&self, client_id: &str, key: &str) -> Option<(u16, String)> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT status_code, response_body FROM lan_idempotency_keys WHERE lan_client_id = ?1 AND idempotency_key = ?2",
+            params![client_id, key],
+            |r| Ok((r.get::<_, i64>(0)? as u16, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn save_lan_idempotency(
+        &self,
+        client_id: &str,
+        key: &str,
+        method: &str,
+        path: &str,
+        status_code: u16,
+        body: &str,
+        now_ts: i64,
+    ) {
+        let conn = self.conn();
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO lan_idempotency_keys (idempotency_key, lan_client_id, method, path, status_code, response_body, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![key, client_id, method, path, status_code as i64, body, now_ts],
+        );
+    }
+
     pub fn list_lan_clients(&self) -> Vec<Value> {
         let conn = self.conn();
-        conn.prepare("SELECT id, device_name, status, paired_at, last_seen_at FROM lan_clients ORDER BY paired_at DESC")
+        conn.prepare("SELECT id, device_name, status, app_version, protocol_version, last_compat_status, paired_at, last_seen_at FROM lan_clients ORDER BY paired_at DESC")
             .ok()
             .and_then(|mut s| {
                 s.query_map([], |r| {
@@ -636,8 +721,11 @@ impl LocalDb {
                         "id": r.get::<_, String>(0)?,
                         "device_name": r.get::<_, String>(1)?,
                         "status": r.get::<_, String>(2)?,
-                        "paired_at": r.get::<_, i64>(3)?,
-                        "last_seen_at": r.get::<_, i64>(4)?,
+                        "app_version": r.get::<_, Option<String>>(3)?,
+                        "protocol_version": r.get::<_, Option<i64>>(4)?,
+                        "last_compat_status": r.get::<_, Option<String>>(5)?,
+                        "paired_at": r.get::<_, i64>(6)?,
+                        "last_seen_at": r.get::<_, i64>(7)?,
                     }))
                 })
                 .ok()
@@ -783,7 +871,7 @@ mod tests {
         let oid = ord["id"].as_str().unwrap();
         db.add_order_item(&AddOrderItemInput { order_id: oid, item_id: "i1", variation_id: None, open_price_minor: None, quantity_thousandths: 1000, modifiers: &json!([]), note: "", now_ts: now + 20 }).unwrap();
         db.fire_kot(oid, "Manager", now + 20).unwrap();
-        let bill = db.generate_bill(oid, None, None, "Manager", now + 20).unwrap();
+        let bill = db.generate_bill(oid, "Manager", now + 20).unwrap();
         let inv_id = bill["invoice_id"].as_str().unwrap();
         db.settle_invoice(&SettleInvoiceInput {
             invoice_id: inv_id, customer_id: None, supply_type: "B2C", buyer_gstin: None,
@@ -802,7 +890,7 @@ mod tests {
         assert_eq!(z["variance_minor"], 0);
 
         // LAN Client tokens verify cleanly and revoke immediately
-        let paired = db.create_lan_client("Counter 2", now + 5).unwrap();
+        let paired = db.create_lan_client("Counter 2", Some("0.1.0"), Some(crate::protocol::PROTOCOL_VERSION), now + 5).unwrap();
         let tok = paired["lan_token"].as_str().unwrap();
         let cid = paired["client_id"].as_str().unwrap();
         let (got_id, got_name) = db.verify_lan_token(tok, now + 10).unwrap();
@@ -903,19 +991,19 @@ mod tests {
         assert_eq!(merged["items"].as_array().unwrap().len(), 1);
 
         // Settle T2 (₹300) and issue partial Credit Note refund (₹100)
-        let bill = db.generate_bill(o2_id, None, None, "Manager", now + 5).unwrap();
+        let bill = db.generate_bill(o2_id, "Manager", now + 5).unwrap();
         let inv_id = bill["invoice_id"].as_str().unwrap();
         db.settle_invoice(&SettleInvoiceInput {
             invoice_id: inv_id, customer_id: None, supply_type: "B2C", buyer_gstin: None,
             tenders: &[TenderInput { tender_type: "CASH".into(), amount_minor: 30_000, tendered_minor: Some(30_000), tip_minor: 0, psp_ref: None, customer_id: None }],
             actor_name: "Manager", now_ts: now + 6,
         }).unwrap();
-        let cn = db.issue_credit_note_refund(inv_id, 10_000, None, "CASH", "Cold dish", "Manager", None, now + 7).unwrap();
+        let cn = db.issue_credit_note_refund(inv_id, 10_000, None, "CASH", "Cold dish", "Manager", None, &[], &[], now + 7).unwrap();
         assert_eq!(cn["invoice_type"], "CREDIT_NOTE");
         assert_eq!(cn["original_invoice_id"], inv_id);
         assert_eq!(cn["grand_total_minor"], 10_000);
         // Exceeding remaining refundable balance (₹200) must fail
-        assert!(db.issue_credit_note_refund(inv_id, 25_000, None, "CASH", "Too much", "Manager", None, now + 8).is_err());
+        assert!(db.issue_credit_note_refund(inv_id, 25_000, None, "CASH", "Too much", "Manager", None, &[], &[], now + 8).is_err());
 
         // Print thermal invoice with UPI QR enqueues raw job
         let pr_res = db.print_invoice_thermal(inv_id, false, now + 9).unwrap();

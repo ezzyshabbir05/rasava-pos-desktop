@@ -23,6 +23,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::env;
 use std::net::SocketAddr;
@@ -35,9 +36,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::db::{LocalDb, LocalIdentity, LocalLicense, LocalOutlet};
 use crate::lease::{
-    default_trusted_keys, evaluate_offline_state_bound, generate_device_keypair_b64,
+    api_base_url, default_trusted_keys, evaluate_offline_state_bound, generate_device_keypair_b64,
     hardware_fingerprint_hash, is_pinned_server_key_valid, verify_license_lease,
-    LeaseEvalInput, DEFAULT_API_BASE_URL,
+    LeaseEvalInput,
 };
 use crate::lan_hub::PendingLanRequests;
 use crate::mdns::MdnsManager;
@@ -60,6 +61,8 @@ pub(crate) struct PendingPairingSession {
     pub poll_secret: String,
 }
 
+const EVENT_HISTORY_CAP: usize = 128;
+
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub db: Arc<LocalDb>,
@@ -71,6 +74,7 @@ pub(crate) struct AppState {
     pub lan_hub_handle: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub lan_pair_requests: Arc<PendingLanRequests>,
     pub event_seq: Arc<AtomicU64>,
+    pub event_history: Arc<RwLock<VecDeque<(u64, serde_json::Value)>>>,
     pub mdns: Arc<MdnsManager>,
     pub backup_dir: PathBuf,
     pub db_integrity: String,
@@ -107,15 +111,31 @@ impl AppState {
     }
 
     pub(crate) fn emit_local(&self, event_type: &str) {
+        self.emit_local_extra(event_type, serde_json::json!({}));
+    }
+
+    pub(crate) fn emit_local_extra(&self, event_type: &str, extra: serde_json::Value) {
         let seq = self.event_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self.local_events.send(serde_json::json!({
-            "seq": seq,
-            "type": event_type,
-            "sync_state": self.sync_state_str(),
-            "realtime_connected": self.realtime_connected.load(Ordering::Relaxed),
-            "cloud_reachable": self.cloud_reachable.load(Ordering::Relaxed),
-            "ts": Utc::now().timestamp(),
-        }));
+        let mut obj = serde_json::Map::new();
+        obj.insert("seq".into(), serde_json::json!(seq));
+        obj.insert("type".into(), serde_json::json!(event_type));
+        obj.insert("sync_state".into(), serde_json::json!(self.sync_state_str()));
+        obj.insert("realtime_connected".into(), serde_json::json!(self.realtime_connected.load(Ordering::Relaxed)));
+        obj.insert("cloud_reachable".into(), serde_json::json!(self.cloud_reachable.load(Ordering::Relaxed)));
+        obj.insert("ts".into(), serde_json::json!(Utc::now().timestamp()));
+        if let Some(ext) = extra.as_object() {
+            for (k, v) in ext {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        let val = serde_json::Value::Object(obj);
+        if let Ok(mut hist) = self.event_history.write() {
+            hist.push_back((seq, val.clone()));
+            while hist.len() > EVENT_HISTORY_CAP {
+                hist.pop_front();
+            }
+        }
+        let _ = self.local_events.send(val);
     }
 }
 
@@ -235,9 +255,15 @@ fn build_status_payload(state: &AppState) -> serde_json::Value {
         .unwrap_or_else(|_| serde_json::json!({ "status": "OK" }));
     let last_sync_error = state.last_sync_error.read().ok().and_then(|v| v.clone());
     let (settings_v, staff_v, catalog_v, tables_v) = state.db.load_cursors();
+    let inventory_v = state.db.get_inventory_cursor();
 
     serde_json::json!({
         "paired": true,
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "protocol_version": crate::protocol::PROTOCOL_VERSION,
+        "min_protocol_version": crate::protocol::MIN_LAN_PROTOCOL_VERSION,
+        "schema_version": state.db.schema_version(),
+        "pending_full_resync": state.db.is_pending_full_resync(),
         "license_state": effective,
         "revoked_reason": revoked_reason,
         "days_remaining": days_remaining,
@@ -250,6 +276,7 @@ fn build_status_payload(state: &AppState) -> serde_json::Value {
             "staff_version": staff_v,
             "catalog_version": catalog_v,
             "tables_version": tables_v,
+            "inventory_version": inventory_v,
         },
         "clock_skew_secs": state.clock_skew_secs.load(Ordering::Relaxed),
         "app_update": app_update,
@@ -273,8 +300,17 @@ fn build_status_payload(state: &AppState) -> serde_json::Value {
     })
 }
 
-async fn local_health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ok", "service": "rasava-pos-bridge" }))
+async fn local_health(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let instance_id = db::sha256_hex(&state.bridge_token)[..12].to_string();
+    Json(serde_json::json!({
+        "status": "ok",
+        "service": "rasava-pos-bridge",
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "protocol_version": crate::protocol::PROTOCOL_VERSION,
+        "min_protocol_version": crate::protocol::MIN_LAN_PROTOCOL_VERSION,
+        "schema_version": state.db.schema_version(),
+        "instance_id": instance_id,
+    }))
 }
 
 async fn local_status(
@@ -314,7 +350,7 @@ async fn local_pairing_start(
         return Err(json_err(
             StatusCode::CONFLICT,
             "ALREADY_PAIRED",
-            "This PC is already linked to a Master Station. Unlink it before starting a new link.",
+            "This PC is already linked to a Host Terminal. Unlink it before starting a new link.",
         ));
     }
     let (priv_b64, pub_b64) = generate_device_keypair_b64();
@@ -323,16 +359,25 @@ async fn local_pairing_start(
         .or_else(|_| env::var("HOSTNAME"))
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let url = format!("{}/api/v1/master-station/pairing/init", DEFAULT_API_BASE_URL.trim_end_matches('/'));
+    let url = format!("{}/api/v1/master-station/pairing/init", api_base_url());
+    let app_ver = req
+        .app_version
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
     let resp = state
         .http
         .post(&url)
+        .header(crate::protocol::PROTOCOL_HEADER, crate::protocol::PROTOCOL_VERSION.to_string())
+        .header(crate::protocol::APP_VERSION_HEADER, app_ver)
+        .header(crate::protocol::CLIENT_KIND_HEADER, "master")
+        .header(crate::protocol::REQUEST_ID_HEADER, uuid::Uuid::now_v7().to_string())
         .json(&serde_json::json!({
             "device_pubkey_b64": pub_b64,
             "hardware_id_hash": hw_hash,
             "hostname": hostname,
             "os_info": req.os_info,
-            "app_version": req.app_version,
+            "app_version": app_ver,
         }))
         .send()
         .await
@@ -341,7 +386,7 @@ async fn local_pairing_start(
             json_err(
                 StatusCode::BAD_GATEWAY,
                 "CLOUD_UNREACHABLE",
-                "Could not reach Rasava Cloud. Please check your internet connection.",
+                "Could not reach Rasava Meridian. Please check your internet connection.",
             )
         })?;
     if !resp.status().is_success() {
@@ -369,7 +414,7 @@ async fn local_pairing_start(
         .and_then(|mut w| w.replace(session))
         .map(|s| s.poll_secret);
     if let Some(old_secret) = prev_secret {
-        let cancel_url = format!("{}/api/v1/master-station/pairing/cancel", DEFAULT_API_BASE_URL.trim_end_matches('/'));
+        let cancel_url = format!("{}/api/v1/master-station/pairing/cancel", api_base_url());
         let http = state.http.clone();
         tokio::spawn(async move {
             let _ = http
@@ -400,10 +445,14 @@ async fn local_pairing_cancel(
         .and_then(|mut w| w.take())
         .map(|s| s.poll_secret);
     if let Some(poll_secret) = prev_secret {
-        let url = format!("{}/api/v1/master-station/pairing/cancel", DEFAULT_API_BASE_URL.trim_end_matches('/'));
+        let url = format!("{}/api/v1/master-station/pairing/cancel", api_base_url());
         let _ = state
             .http
             .post(&url)
+            .header(crate::protocol::PROTOCOL_HEADER, crate::protocol::PROTOCOL_VERSION.to_string())
+            .header(crate::protocol::APP_VERSION_HEADER, env!("CARGO_PKG_VERSION"))
+            .header(crate::protocol::CLIENT_KIND_HEADER, "master")
+            .header(crate::protocol::REQUEST_ID_HEADER, uuid::Uuid::now_v7().to_string())
             .json(&serde_json::json!({ "poll_secret": poll_secret }))
             .send()
             .await;
@@ -424,14 +473,18 @@ async fn local_pairing_poll(
         .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, "NO_ACTIVE_PAIRING", "Start pairing first."))?;
 
     let now = Utc::now().timestamp();
-    let url = format!("{}/api/v1/master-station/pairing/poll", DEFAULT_API_BASE_URL.trim_end_matches('/'));
+    let url = format!("{}/api/v1/master-station/pairing/poll", api_base_url());
     let resp = state
         .http
         .post(&url)
+        .header(crate::protocol::PROTOCOL_HEADER, crate::protocol::PROTOCOL_VERSION.to_string())
+        .header(crate::protocol::APP_VERSION_HEADER, env!("CARGO_PKG_VERSION"))
+        .header(crate::protocol::CLIENT_KIND_HEADER, "master")
+        .header(crate::protocol::REQUEST_ID_HEADER, uuid::Uuid::now_v7().to_string())
         .json(&serde_json::json!({ "poll_secret": session.poll_secret }))
         .send()
         .await
-        .map_err(|_| json_err(StatusCode::BAD_GATEWAY, "CLOUD_UNREACHABLE", "Unable to reach Rasava Cloud. Check your internet connection."))?;
+        .map_err(|_| json_err(StatusCode::BAD_GATEWAY, "CLOUD_UNREACHABLE", "Unable to reach Rasava Meridian. Check your internet connection."))?;
 
     if !resp.status().is_success() {
         let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_REQUEST);
@@ -504,7 +557,7 @@ async fn local_pairing_poll(
         return Err(json_err(
             StatusCode::BAD_GATEWAY,
             "LEASE_IDENTITY_MISMATCH",
-            "Signed lease claims did not match the approved Master Station.",
+            "Signed lease claims did not match the approved Host Terminal.",
         ));
     }
 
@@ -727,7 +780,7 @@ async fn local_unlink(
                 return Err(json_err(
                     StatusCode::CONFLICT,
                     "UNLINK_REQUIRES_ONLINE",
-                    "Could not notify Rasava Cloud. Reconnect to unlink cleanly, or confirm force offline unlink (you will need to Revoke/Transfer on the dashboard).",
+                    "Could not notify Rasava Meridian. Reconnect to unlink cleanly, or confirm force offline unlink (you will need to Revoke/Transfer in Terminal Fleet).",
                 ));
             }
         }
@@ -746,14 +799,70 @@ async fn local_events(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<BridgeError>)> {
     require_bridge_token(&headers, &state.bridge_token)?;
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    let mut replay: VecDeque<(u64, serde_json::Value)> = VecDeque::new();
+    if let Some(last_id) = last_event_id
+        && let Ok(hist) = state.event_history.read()
+    {
+        if let Some((oldest_seq, _)) = hist.front()
+            && last_id + 1 < *oldest_seq
+        {
+            replay.push_back((
+                state.event_seq.load(Ordering::Relaxed),
+                serde_json::json!({
+                    "seq": state.event_seq.load(Ordering::Relaxed),
+                    "type": "RESYNC_REQUIRED",
+                    "ts": Utc::now().timestamp(),
+                }),
+            ));
+        } else {
+            for (seq, val) in hist.iter() {
+                if *seq > last_id {
+                    replay.push_back((*seq, val.clone()));
+                }
+            }
+        }
+    }
+
     let rx = state.local_events.subscribe();
     let stream = futures_util::stream::unfold(
-        rx,
-        |mut rx| async move {
+        (replay, rx, last_event_id.unwrap_or(0)),
+        |(mut replay, mut rx, mut seen_seq)| async move {
+            if let Some((seq, val)) = replay.pop_front() {
+                seen_seq = seen_seq.max(seq);
+                let ev = Event::default().id(seq.to_string()).data(val.to_string());
+                return Some((Ok::<Event, Infallible>(ev), (replay, rx, seen_seq)));
+            }
             loop {
                 match rx.recv().await {
-                    Ok(v) => return Some((Ok::<Event, Infallible>(Event::default().data(v.to_string())), rx)),
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Ok(v) => {
+                        let seq = v.get("seq").and_then(|s| s.as_u64()).unwrap_or(0);
+                        if seq > 0 && seq <= seen_seq {
+                            continue;
+                        }
+                        if seq > 0 {
+                            seen_seq = seq;
+                        }
+                        let mut ev = Event::default().data(v.to_string());
+                        if seq > 0 {
+                            ev = ev.id(seq.to_string());
+                        }
+                        return Some((Ok::<Event, Infallible>(ev), (replay, rx, seen_seq)));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let ev = Event::default().data(
+                            serde_json::json!({
+                                "type": "RESYNC_REQUIRED",
+                                "ts": Utc::now().timestamp(),
+                            })
+                            .to_string(),
+                        );
+                        return Some((Ok::<Event, Infallible>(ev), (replay, rx, seen_seq)));
+                    }
                     Err(broadcast::error::RecvError::Closed) => return None,
                 }
             }
@@ -773,9 +882,77 @@ async fn main() -> Result<()> {
         .init();
 
     let args: Vec<String> = env::args().collect();
+    let mode = parse_arg(&args, "--mode").unwrap_or_else(|| "master".into());
     let port: u16 = parse_arg(&args, "--port").and_then(|s| s.parse().ok()).unwrap_or(17890);
     let lan_preferred_port: u16 = parse_arg(&args, "--lan-port").and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_LAN_PORT);
     let bridge_token = parse_arg(&args, "--token").unwrap_or_else(|| "dev-local-token".into());
+
+    // Lightweight discovery mode for Secondary terminals: mDNS only, no SQLite DB, no port 47890 bind.
+    if mode == "discovery" {
+        let mdns = Arc::new(MdnsManager::new());
+        let instance_id = db::sha256_hex(&bridge_token)[..12].to_string();
+        let d_token = bridge_token.clone();
+        let d_mdns = mdns.clone();
+        let app = Router::new()
+            .route(
+                "/local/health",
+                get(move || {
+                    let id = instance_id.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "status": "ok",
+                            "service": "rasava-pos-bridge",
+                            "mode": "discovery",
+                            "app_version": env!("CARGO_PKG_VERSION"),
+                            "protocol_version": crate::protocol::PROTOCOL_VERSION,
+                            "min_protocol_version": crate::protocol::MIN_LAN_PROTOCOL_VERSION,
+                            "schema_version": crate::protocol::LATEST_SCHEMA_VERSION,
+                            "instance_id": id,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/local/lan/discover",
+                get(move |headers: HeaderMap| {
+                    let tok = d_token.clone();
+                    let mgr = d_mdns.clone();
+                    async move {
+                        require_bridge_token(&headers, &tok)?;
+                        let masters = tokio::task::spawn_blocking(move || mgr.discover(1800))
+                            .await
+                            .unwrap_or_default();
+                        Ok::<_, (StatusCode, Json<BridgeError>)>(Json(serde_json::json!({ "masters": masters })))
+                    }
+                }),
+            )
+            .route(
+                "/local/shutdown",
+                post(move |headers: HeaderMap| {
+                    let tok = bridge_token.clone();
+                    let mgr = mdns.clone();
+                    async move {
+                        require_bridge_token(&headers, &tok)?;
+                        mgr.shutdown();
+                        tokio::spawn(async {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            std::process::exit(0);
+                        });
+                        Ok::<_, (StatusCode, Json<BridgeError>)>(Json(serde_json::json!({ "ok": true })))
+                    }
+                }),
+            );
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        tracing::info!("rasava-pos-bridge (discovery mode) listening on http://{addr}");
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await?;
+        return Ok(());
+    }
+
     let data_dir = parse_arg(&args, "--data-dir").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("./rasava-local-data"));
 
     let db_path = data_dir.join("rasava-local.sqlite");
@@ -797,6 +974,7 @@ async fn main() -> Result<()> {
         lan_hub_handle: Arc::new(tokio::sync::Mutex::new(None)),
         lan_pair_requests: Arc::new(PendingLanRequests::default()),
         event_seq: Arc::new(AtomicU64::new(0)),
+        event_history: Arc::new(RwLock::new(VecDeque::with_capacity(EVENT_HISTORY_CAP))),
         mdns: mdns.clone(),
         backup_dir,
         db_integrity,
@@ -818,6 +996,7 @@ async fn main() -> Result<()> {
         lan_hub::start_lan_hub(state.clone()).await;
     }
 
+    let shutdown_state = state.clone();
     let app = Router::new()
         .route("/local/health", get(local_health))
         .route("/local/printers/windows", get(ops::local_list_windows_printers))
@@ -844,6 +1023,8 @@ async fn main() -> Result<()> {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
+    lan_hub::stop_lan_hub(&shutdown_state).await;
+    mdns.shutdown();
     db.checkpoint_wal();
     Ok(())
 }
@@ -875,12 +1056,18 @@ pub(crate) fn shared_pos_routes() -> Router<AppState> {
         .route("/local/orders/{id}/move-table", post(pos::local_move_table))
         .route("/local/orders/{id}/merge", post(pos::local_merge_order))
         .route("/local/orders/{id}/transfer-items", post(pos::local_transfer_order_items))
+        .route("/local/orders/{id}/split", post(pos::local_split_order_items))
         .route("/local/orders/{id}/reopen", post(pos::local_reopen_order))
+        .route("/local/orders/{id}/estimate", post(pos::local_preview_estimate))
+        .route("/local/orders/{id}/estimate/print", post(pos::local_print_estimate))
+        .route("/local/orders/{id}/charges", post(pos::local_update_check_charges))
         .route("/local/orders/{id}/bill", post(pos::local_generate_bill))
         .route("/local/kitchen_order_tickets", get(pos::local_list_kots))
         .route("/local/kitchen_order_tickets/{id}/status", post(pos::local_update_kot_status))
+        .route("/local/kitchen_order_tickets/{id}/reprint", post(pos::local_reprint_kot))
         .route("/local/invoices", get(pos::local_list_invoices))
         .route("/local/invoices/{id}/settle", post(pos::local_settle_invoice))
+        .route("/local/invoices/{id}/change-tender", post(pos::local_change_invoice_tender))
         .route("/local/invoices/{id}/reprint", post(pos::local_reprint_invoice))
         .route("/local/invoices/{id}/print", post(pos::local_print_invoice_thermal))
         .route("/local/invoices/{id}/refund", post(pos::local_refund_invoice))

@@ -36,7 +36,7 @@ pub(crate) fn bad_cloud_response(
     json_err(
         StatusCode::BAD_GATEWAY,
         "INVALID_SERVICE_RESPONSE",
-        "Received an unexpected response from Rasava Cloud. Please try again shortly.",
+        "Received an unexpected response from Rasava Meridian. Please try again shortly.",
     )
 }
 

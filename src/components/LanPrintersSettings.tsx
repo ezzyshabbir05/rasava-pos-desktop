@@ -206,13 +206,13 @@ export function LanPrintersSettings({
         <Card padding={5}>
           <VStack gap={4} width="100%">
             <VStack gap={1}>
-              <Heading level={4}>Master Station Connection</Heading>
+              <Heading level={4}>Host Terminal Connection</Heading>
               <Text color="secondary">
-                This terminal uses the Master Station for live orders, billing, printing, and cloud sync.
+                This Node Terminal uses the Host Terminal for live checks, invoicing, printing, and cloud sync.
               </Text>
             </VStack>
             <MetadataList columns="single" label={{ position: 'start', width: 140 }}>
-              <MetadataListItem label="Terminal">{secondaryMaster?.deviceName || 'Secondary Terminal'}</MetadataListItem>
+              <MetadataListItem label="Terminal">{secondaryMaster?.deviceName || 'Node Terminal'}</MetadataListItem>
               <MetadataListItem label="Outlet">{secondaryMaster?.outletName || '—'}</MetadataListItem>
               <MetadataListItem label="Master IP">
                 <Text type="code">{secondaryMaster?.baseUrl || '—'}</Text>
@@ -236,13 +236,13 @@ export function LanPrintersSettings({
             <VStack gap={1}>
               <Heading level={4}>Connected Terminals</Heading>
               <Text color="secondary">
-                Approve secondary terminals on the same Wi-Fi. Staff permissions apply to every terminal automatically.
+                Approve Node Terminals on the same Wi-Fi. Crew permissions apply to every terminal automatically.
               </Text>
             </VStack>
 
-            <InputGroup label="Master Station Endpoint">
+            <InputGroup label="Host Terminal Endpoint">
               <TextInput
-                label="Master Station Endpoint"
+                label="Host Terminal Endpoint"
                 isLabelHidden
                 isReadOnly
                 value={endpoint}
@@ -330,7 +330,11 @@ export function LanPrintersSettings({
                             variant="ghost"
                             clickAction={async () => {
                               if (!electron) return;
-                              await electron.bridge(`/local/lan/clients/${c.id}/revoke`, { method: 'POST' });
+                              const res = await electron.bridge(`/local/lan/clients/${c.id}/revoke`, { method: 'POST' });
+                              if (!res.ok) {
+                                toast({ type: 'error', body: res.error?.message || 'Failed to revoke terminal.' });
+                                return;
+                              }
                               await load();
                             }}
                           />
@@ -510,7 +514,11 @@ export function LanPrintersSettings({
                             icon={<Icon icon={Trash2} size="sm" />}
                             clickAction={async () => {
                               if (!electron) return;
-                              await electron.bridge(`/local/printers/${p.id}`, { method: 'DELETE' });
+                              const res = await electron.bridge(`/local/printers/${p.id}`, { method: 'DELETE' });
+                              if (!res.ok) {
+                                toast({ type: 'error', body: res.error?.message || 'Failed to remove printer.' });
+                                return;
+                              }
                               await load();
                             }}
                           />

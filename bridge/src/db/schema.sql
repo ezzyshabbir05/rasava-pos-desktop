@@ -146,14 +146,12 @@ CREATE INDEX IF NOT EXISTS idx_staff_approvals_expires ON staff_approvals(expire
 -- =====================================================================
 
 CREATE TABLE IF NOT EXISTS floor_sections (
-  id                     TEXT PRIMARY KEY,
-  outlet_id              TEXT NOT NULL,
-  name                   TEXT NOT NULL,
-  service_charge_enabled INTEGER NOT NULL DEFAULT 0 CHECK (service_charge_enabled IN (0, 1)),
-  service_charge_bps     INTEGER NOT NULL DEFAULT 0 CHECK (service_charge_bps BETWEEN 0 AND 10000),
-  display_order          INTEGER NOT NULL DEFAULT 1,
-  is_active              INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-  version                INTEGER NOT NULL DEFAULT 1
+  id            TEXT PRIMARY KEY,
+  outlet_id     TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  display_order INTEGER NOT NULL DEFAULT 1,
+  is_active     INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+  version       INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_floor_sections_order ON floor_sections(is_active, display_order);
 
@@ -191,14 +189,16 @@ CREATE INDEX IF NOT EXISTS idx_table_sessions_order
 -- =====================================================================
 
 CREATE TABLE IF NOT EXISTS menu_categories (
-  id                    TEXT PRIMARY KEY,
-  name                  TEXT NOT NULL,
-  description           TEXT NOT NULL DEFAULT '',
-  image_url             TEXT,
-  availability_schedule TEXT,
-  display_order         INTEGER NOT NULL DEFAULT 1,
-  is_active             INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-  version               INTEGER NOT NULL DEFAULT 1
+  id                      TEXT PRIMARY KEY,
+  name                    TEXT NOT NULL,
+  description             TEXT NOT NULL DEFAULT '',
+  image_url               TEXT,
+  default_kitchen_station TEXT,
+  default_gst_rate_bps    INTEGER CHECK (default_gst_rate_bps IS NULL OR default_gst_rate_bps BETWEEN 0 AND 10000),
+  availability_schedule   TEXT,
+  display_order           INTEGER NOT NULL DEFAULT 1,
+  is_active               INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+  version                 INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_menu_categories_order ON menu_categories(is_active, display_order);
 
@@ -208,9 +208,11 @@ CREATE TABLE IF NOT EXISTS menu_items (
   category_name         TEXT NOT NULL,
   name                  TEXT NOT NULL,
   short_code            TEXT,
+  kot_print_name        TEXT,
+  barcode               TEXT,
+  mrp_minor             INTEGER CHECK (mrp_minor IS NULL OR mrp_minor >= 0),
   description           TEXT NOT NULL DEFAULT '',
   image_url             TEXT,
-  item_type             TEXT NOT NULL DEFAULT 'SINGLE' CHECK (item_type IN ('SINGLE', 'COMBO')),
   item_kind             TEXT NOT NULL DEFAULT 'PREPARED' CHECK (item_kind IN ('PREPARED', 'PACKAGED')),
   dietary_type          TEXT NOT NULL DEFAULT 'VEG' CHECK (dietary_type IN ('VEG', 'NON_VEG', 'EGG')),
   tags                  TEXT NOT NULL DEFAULT '[]',
@@ -227,27 +229,31 @@ CREATE TABLE IF NOT EXISTS menu_items (
   kitchen_station       TEXT NOT NULL DEFAULT 'KITCHEN',
   availability_schedule TEXT,
   has_variations        INTEGER NOT NULL DEFAULT 0 CHECK (has_variations IN (0, 1)),
-  has_variation_addons  INTEGER NOT NULL DEFAULT 0 CHECK (has_variation_addons IN (0, 1)),
   is_favorite           INTEGER NOT NULL DEFAULT 0 CHECK (is_favorite IN (0, 1)),
   is_discountable       INTEGER NOT NULL DEFAULT 1 CHECK (is_discountable IN (0, 1)),
   is_open_price         INTEGER NOT NULL DEFAULT 0 CHECK (is_open_price IN (0, 1)),
   is_available          INTEGER NOT NULL DEFAULT 1 CHECK (is_available IN (0, 1)),
-  auto_turn_on_at       TEXT,
-  display_order         INTEGER NOT NULL DEFAULT 1,
+  auto_turn_on_at          TEXT,
+  direct_inventory_item_id TEXT,
+  display_order            INTEGER NOT NULL DEFAULT 1,
   is_active             INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
   version               INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_menu_items_category ON menu_items(category_id, is_active, display_order);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_menu_items_short_code
   ON menu_items(lower(short_code)) WHERE short_code IS NOT NULL AND is_active = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_menu_items_barcode
+  ON menu_items(lower(barcode)) WHERE barcode IS NOT NULL AND is_active = 1;
 CREATE INDEX IF NOT EXISTS idx_menu_items_avail ON menu_items(is_active, is_available);
-CREATE INDEX IF NOT EXISTS idx_menu_items_86_expiry ON menu_items(auto_turn_on_at) WHERE is_available = 0 AND auto_turn_on_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_menu_items_unavailable_expiry ON menu_items(auto_turn_on_at) WHERE is_available = 0 AND auto_turn_on_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS menu_item_variations (
   id                     TEXT PRIMARY KEY,
   menu_item_id           TEXT NOT NULL REFERENCES menu_items(id) ON DELETE CASCADE,
   name                   TEXT NOT NULL,
   short_code             TEXT,
+  barcode                TEXT,
+  mrp_minor              INTEGER CHECK (mrp_minor IS NULL OR mrp_minor >= 0),
   price_minor            INTEGER NOT NULL DEFAULT 0 CHECK (price_minor >= 0),
   packing_charge_minor   INTEGER CHECK (packing_charge_minor IS NULL OR packing_charge_minor >= 0),
   gst_rate_bps           INTEGER CHECK (gst_rate_bps IS NULL OR gst_rate_bps BETWEEN 0 AND 10000),
@@ -262,27 +268,24 @@ CREATE TABLE IF NOT EXISTS menu_item_variations (
 CREATE INDEX IF NOT EXISTS idx_menu_item_variations_item ON menu_item_variations(menu_item_id, is_active, display_order);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_menu_item_variations_short_code
   ON menu_item_variations(lower(short_code)) WHERE short_code IS NOT NULL AND is_active = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_menu_item_variations_barcode
+  ON menu_item_variations(lower(barcode)) WHERE barcode IS NOT NULL AND is_active = 1;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_menu_item_variations_one_default
   ON menu_item_variations(menu_item_id) WHERE is_default = 1 AND is_active = 1;
-CREATE INDEX IF NOT EXISTS idx_menu_item_variations_86_expiry ON menu_item_variations(auto_turn_on_at) WHERE is_available = 0 AND auto_turn_on_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_menu_item_variations_unavailable_expiry ON menu_item_variations(auto_turn_on_at) WHERE is_available = 0 AND auto_turn_on_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS addon_groups (
-  id                        TEXT PRIMARY KEY,
-  menu_item_id              TEXT NOT NULL REFERENCES menu_items(id) ON DELETE CASCADE,
-  menu_item_variation_id    TEXT REFERENCES menu_item_variations(id) ON DELETE CASCADE,
-  name                      TEXT NOT NULL,
-  min_select                INTEGER NOT NULL DEFAULT 0 CHECK (min_select >= 0),
-  max_select                INTEGER NOT NULL DEFAULT 0 CHECK (max_select = 0 OR max_select >= min_select),
-  allow_multiple_per_option INTEGER NOT NULL DEFAULT 0 CHECK (allow_multiple_per_option IN (0, 1)),
-  max_quantity_per_option   INTEGER NOT NULL DEFAULT 1 CHECK (max_quantity_per_option >= 1),
-  display_order             INTEGER NOT NULL DEFAULT 1,
-  is_active                 INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-  version                   INTEGER NOT NULL DEFAULT 1
+  id           TEXT PRIMARY KEY,
+  name         TEXT NOT NULL,
+  is_required  INTEGER NOT NULL DEFAULT 0 CHECK (is_required IN (0, 1)),
+  max_choices  INTEGER CHECK (max_choices IS NULL OR max_choices >= 1),
+  allow_repeat INTEGER NOT NULL DEFAULT 0 CHECK (allow_repeat IN (0, 1)),
+  is_active    INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+  version      INTEGER NOT NULL DEFAULT 1
 );
-CREATE INDEX IF NOT EXISTS idx_addon_groups_item ON addon_groups(menu_item_id, is_active, display_order) WHERE menu_item_variation_id IS NULL;
-CREATE INDEX IF NOT EXISTS idx_addon_groups_variation ON addon_groups(menu_item_variation_id, is_active, display_order) WHERE menu_item_variation_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_addon_groups_name ON addon_groups(is_active, name);
 
-CREATE TABLE IF NOT EXISTS addon_items (
+CREATE TABLE IF NOT EXISTS addon_options (
   id              TEXT PRIMARY KEY,
   addon_group_id  TEXT NOT NULL REFERENCES addon_groups(id) ON DELETE CASCADE,
   name            TEXT NOT NULL,
@@ -295,32 +298,22 @@ CREATE TABLE IF NOT EXISTS addon_items (
   display_order   INTEGER NOT NULL DEFAULT 1,
   version         INTEGER NOT NULL DEFAULT 1
 );
-CREATE INDEX IF NOT EXISTS idx_addon_items_group ON addon_items(addon_group_id, is_active, display_order);
-CREATE INDEX IF NOT EXISTS idx_addon_items_86_expiry ON addon_items(auto_turn_on_at) WHERE is_available = 0 AND auto_turn_on_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_addon_options_group ON addon_options(addon_group_id, is_active, display_order);
+CREATE INDEX IF NOT EXISTS idx_addon_options_unavailable_expiry ON addon_options(auto_turn_on_at) WHERE is_available = 0 AND auto_turn_on_at IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS menu_item_combo_groups (
-  id                 TEXT PRIMARY KEY,
-  combo_menu_item_id TEXT NOT NULL REFERENCES menu_items(id) ON DELETE CASCADE,
-  name               TEXT NOT NULL,
-  min_select         INTEGER NOT NULL DEFAULT 1 CHECK (min_select >= 0),
-  max_select         INTEGER NOT NULL DEFAULT 1 CHECK (max_select = 0 OR max_select >= min_select),
-  display_order      INTEGER NOT NULL DEFAULT 1
-);
-CREATE INDEX IF NOT EXISTS idx_menu_item_combo_groups_item ON menu_item_combo_groups(combo_menu_item_id, display_order);
-
-CREATE TABLE IF NOT EXISTS menu_item_combo_options (
+CREATE TABLE IF NOT EXISTS menu_item_addon_groups (
   id                     TEXT PRIMARY KEY,
-  combo_group_id         TEXT NOT NULL REFERENCES menu_item_combo_groups(id) ON DELETE CASCADE,
   menu_item_id           TEXT NOT NULL REFERENCES menu_items(id) ON DELETE CASCADE,
-  menu_item_variation_id TEXT REFERENCES menu_item_variations(id) ON DELETE SET NULL,
-  price_delta_minor      INTEGER NOT NULL DEFAULT 0 CHECK (price_delta_minor >= 0),
-  is_default             INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
+  menu_item_variation_id TEXT REFERENCES menu_item_variations(id) ON DELETE CASCADE,
+  addon_group_id         TEXT NOT NULL REFERENCES addon_groups(id) ON DELETE CASCADE,
   display_order          INTEGER NOT NULL DEFAULT 1
 );
-CREATE INDEX IF NOT EXISTS idx_menu_item_combo_options_group ON menu_item_combo_options(combo_group_id, display_order);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_menu_item_addon_groups_unique
+  ON menu_item_addon_groups(menu_item_id, COALESCE(menu_item_variation_id, ''), addon_group_id);
+CREATE INDEX IF NOT EXISTS idx_menu_item_addon_groups_item ON menu_item_addon_groups(menu_item_id, display_order);
 
 CREATE TABLE IF NOT EXISTS pending_availability_updates (
-  target_type     TEXT NOT NULL CHECK (target_type IN ('ITEM', 'VARIATION', 'ADDON_ITEM')),
+  target_type     TEXT NOT NULL CHECK (target_type IN ('ITEM', 'VARIATION', 'ADDON_OPTION')),
   target_id       TEXT NOT NULL,
   is_available    INTEGER NOT NULL CHECK (is_available IN (0, 1)),
   auto_turn_on_at TEXT,
@@ -422,9 +415,13 @@ CREATE TABLE IF NOT EXISTS orders (
   guest_phone          TEXT NOT NULL DEFAULT '',
   delivery_address     TEXT NOT NULL DEFAULT '',
   status               TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('HOLD', 'OPEN', 'BILLED', 'CLOSED', 'CANCELLED')),
+  parent_order_id      TEXT,
   merged_into_order_id TEXT,
   discount_minor       INTEGER NOT NULL DEFAULT 0 CHECK (discount_minor >= 0),
   charges_minor        INTEGER NOT NULL DEFAULT 0 CHECK (charges_minor >= 0),
+  applied_charges      TEXT NOT NULL DEFAULT '[]',
+  packing_waived       INTEGER NOT NULL DEFAULT 0 CHECK (packing_waived IN (0, 1)),
+  estimate_print_count INTEGER NOT NULL DEFAULT 0 CHECK (estimate_print_count >= 0),
   notes                TEXT NOT NULL DEFAULT '',
   created_by_name      TEXT NOT NULL DEFAULT '',
   created_at           INTEGER NOT NULL,
@@ -447,8 +444,6 @@ CREATE TABLE IF NOT EXISTS order_items (
   packing_charge_minor          INTEGER NOT NULL DEFAULT 0 CHECK (packing_charge_minor >= 0),
   packing_charge_mode           TEXT NOT NULL DEFAULT 'PER_ITEM' CHECK (packing_charge_mode IN ('PER_ITEM', 'FLAT')),
   quantity_thousandths          INTEGER NOT NULL CHECK (quantity_thousandths >= 0),
-  invoiced_quantity_thousandths INTEGER NOT NULL DEFAULT 0 CHECK (invoiced_quantity_thousandths >= 0),
-  tax_regime                    TEXT NOT NULL DEFAULT 'GST',
   tax_rate_bps                  INTEGER NOT NULL DEFAULT 0 CHECK (tax_rate_bps BETWEEN 0 AND 10000),
   is_tax_inclusive              INTEGER CHECK (is_tax_inclusive IS NULL OR is_tax_inclusive IN (0, 1)),
   is_discountable               INTEGER NOT NULL DEFAULT 1 CHECK (is_discountable IN (0, 1)),
@@ -459,16 +454,18 @@ CREATE TABLE IF NOT EXISTS order_items (
                                 CHECK (kitchen_status IN ('STAGED', 'PENDING', 'PREPARING', 'READY', 'SERVED', 'VOID')),
   void_reason                   TEXT,
   approved_by_name              TEXT,
+  kot_id                        TEXT,
   created_at                    INTEGER NOT NULL,
-  updated_at                    INTEGER NOT NULL,
-  CHECK (invoiced_quantity_thousandths <= quantity_thousandths)
+  updated_at                    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_order_items_order_status ON order_items(order_id, kitchen_status);
+CREATE INDEX IF NOT EXISTS idx_order_items_kot ON order_items(kot_id) WHERE kot_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS kitchen_order_tickets (
   id              TEXT PRIMARY KEY,
   order_id        TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
   kot_number      TEXT NOT NULL UNIQUE,
+  station_code    TEXT NOT NULL DEFAULT 'KITCHEN' CHECK (station_code = upper(station_code)),
   kot_type        TEXT NOT NULL CHECK (kot_type IN ('NEW', 'ADDON', 'VOID')),
   kitchen_status  TEXT NOT NULL DEFAULT 'PENDING' CHECK (kitchen_status IN ('PENDING', 'PREPARING', 'READY', 'SERVED', 'VOID')),
   reprint_count   INTEGER NOT NULL DEFAULT 0 CHECK (reprint_count >= 0),
@@ -477,6 +474,8 @@ CREATE TABLE IF NOT EXISTS kitchen_order_tickets (
   created_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_kot_order ON kitchen_order_tickets(order_id);
+CREATE INDEX IF NOT EXISTS idx_kot_station_status ON kitchen_order_tickets(station_code, kitchen_status, created_at DESC)
+  WHERE kitchen_status IN ('PENDING', 'PREPARING', 'READY');
 CREATE INDEX IF NOT EXISTS idx_kot_active_status ON kitchen_order_tickets(kitchen_status, created_at DESC)
   WHERE kitchen_status IN ('PENDING', 'PREPARING', 'READY');
 
@@ -486,11 +485,10 @@ CREATE TABLE IF NOT EXISTS invoices (
   invoice_number      TEXT NOT NULL UNIQUE,
   invoice_type        TEXT NOT NULL DEFAULT 'BILL_OF_SUPPLY'
                       CHECK (invoice_type IN ('TAX_INVOICE', 'BILL_OF_SUPPLY', 'CREDIT_NOTE')),
-  split_group_id      TEXT,
-  split_label         TEXT,
   subtotal_minor      INTEGER NOT NULL DEFAULT 0 CHECK (subtotal_minor >= 0),
   discount_minor      INTEGER NOT NULL DEFAULT 0 CHECK (discount_minor >= 0),
   charges_minor       INTEGER NOT NULL DEFAULT 0 CHECK (charges_minor >= 0),
+  charges_breakdown   TEXT NOT NULL DEFAULT '[]',
   tax_minor           INTEGER NOT NULL DEFAULT 0 CHECK (tax_minor >= 0),
   round_off_minor     INTEGER NOT NULL DEFAULT 0,
   grand_total_minor   INTEGER NOT NULL DEFAULT 0 CHECK (grand_total_minor >= 0),
@@ -512,6 +510,9 @@ CREATE TABLE IF NOT EXISTS invoices (
   created_by_name     TEXT NOT NULL DEFAULT '',
   created_at          INTEGER NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_one_active_per_order
+  ON invoices(order_id)
+  WHERE status != 'CANCELLED' AND invoice_type != 'CREDIT_NOTE';
 CREATE INDEX IF NOT EXISTS idx_invoices_order_status ON invoices(order_id, status);
 CREATE INDEX IF NOT EXISTS idx_invoices_created ON invoices(created_at DESC);
 
@@ -636,48 +637,67 @@ CREATE TABLE IF NOT EXISTS lan_clients (
 );
 
 -- =====================================================================
--- Track 2: Local Inventory & Recipes Mirror (Bill-Settle Deduction)
+-- Track 2 v2: Decoupled Local Inventory Mirror & Append-Only Ledger
+-- Live stock = cloud_stock_th + SUM(local_stock_ledger WHERE synced = 0)
 -- =====================================================================
 
-CREATE TABLE IF NOT EXISTS raw_materials (
-  id                        TEXT PRIMARY KEY,
-  name                      TEXT NOT NULL,
-  category                  TEXT NOT NULL DEFAULT 'General',
-  base_unit_code            TEXT NOT NULL DEFAULT 'g',
-  current_stock_thousandths INTEGER NOT NULL DEFAULT 0,
-  reorder_level_thousandths INTEGER NOT NULL DEFAULT 0,
-  avg_unit_cost_milli_paise INTEGER NOT NULL DEFAULT 0,
-  version                   INTEGER NOT NULL DEFAULT 1
+CREATE TABLE IF NOT EXISTS inventory_items (
+  id                TEXT PRIMARY KEY,
+  name              TEXT NOT NULL,
+  category          TEXT NOT NULL DEFAULT 'General',
+  item_class        TEXT NOT NULL DEFAULT 'RAW'
+                    CHECK (item_class IN ('RAW', 'SEMI_FINISHED', 'PACKAGED', 'CONSUMABLE')),
+  base_unit_code    TEXT NOT NULL DEFAULT 'g',
+  cloud_stock_th    INTEGER NOT NULL DEFAULT 0,
+  reorder_level_th  INTEGER NOT NULL DEFAULT 0,
+  avg_unit_cost_mp  INTEGER NOT NULL DEFAULT 0,
+  track_expiry      INTEGER NOT NULL DEFAULT 0 CHECK (track_expiry IN (0, 1)),
+  version           INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS inventory_item_units (
+  inventory_item_id TEXT NOT NULL REFERENCES inventory_items(id) ON DELETE CASCADE,
+  unit_code         TEXT NOT NULL,
+  factor_to_base_th INTEGER NOT NULL CHECK (factor_to_base_th >= 1),
+  PRIMARY KEY (inventory_item_id, unit_code)
 );
 
 CREATE TABLE IF NOT EXISTS recipes (
-  id                         TEXT PRIMARY KEY,
-  menu_item_id               TEXT,
-  menu_item_variation_id     TEXT,
-  addon_item_id              TEXT,
-  yield_quantity_thousandths INTEGER NOT NULL DEFAULT 1000,
-  version                    INTEGER NOT NULL DEFAULT 1
+  id              TEXT PRIMARY KEY,
+  target_type     TEXT NOT NULL CHECK (target_type IN ('MENU_ITEM', 'VARIATION', 'ADDON_OPTION', 'INVENTORY_ITEM')),
+  target_id       TEXT NOT NULL,
+  yield_qty_th    INTEGER NOT NULL DEFAULT 1000,
+  yield_unit_code TEXT NOT NULL DEFAULT 'pcs',
+  version         INTEGER NOT NULL DEFAULT 1
 );
-CREATE INDEX IF NOT EXISTS idx_local_recipes_item ON recipes(menu_item_id);
-CREATE INDEX IF NOT EXISTS idx_local_recipes_var ON recipes(menu_item_variation_id);
-CREATE INDEX IF NOT EXISTS idx_local_recipes_addon ON recipes(addon_item_id);
+CREATE INDEX IF NOT EXISTS idx_local_recipes_target ON recipes(target_type, target_id);
 
-CREATE TABLE IF NOT EXISTS recipe_ingredients (
-  recipe_id            TEXT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
-  raw_material_id      TEXT NOT NULL REFERENCES raw_materials(id) ON DELETE CASCADE,
-  quantity_thousandths INTEGER NOT NULL,
-  wastage_pct_bps      INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (recipe_id, raw_material_id)
+CREATE TABLE IF NOT EXISTS recipe_lines (
+  recipe_id         TEXT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+  inventory_item_id TEXT NOT NULL REFERENCES inventory_items(id) ON DELETE CASCADE,
+  unit_code         TEXT NOT NULL,
+  input_qty_th      INTEGER NOT NULL,
+  base_qty_th       INTEGER NOT NULL,
+  yield_loss_bps    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (recipe_id, inventory_item_id)
 );
 
-CREATE TABLE IF NOT EXISTS local_stock_movements (
-  id                         TEXT PRIMARY KEY,
-  raw_material_id            TEXT NOT NULL,
-  movement_type              TEXT NOT NULL,
-  quantity_delta_thousandths INTEGER NOT NULL,
-  cost_minor                 INTEGER NOT NULL DEFAULT 0,
-  reference_id               TEXT,
-  notes                      TEXT NOT NULL DEFAULT '',
-  created_at                 INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS local_stock_ledger (
+  id                TEXT PRIMARY KEY,
+  idempotency_key   TEXT NOT NULL UNIQUE,
+  inventory_item_id TEXT NOT NULL,
+  movement_type     TEXT NOT NULL,
+  unit_code         TEXT NOT NULL,
+  input_qty_th      INTEGER NOT NULL,
+  base_delta_th     INTEGER NOT NULL,
+  unit_cost_mp      INTEGER NOT NULL DEFAULT 0,
+  total_cost_minor  INTEGER NOT NULL DEFAULT 0,
+  reference_type    TEXT NOT NULL DEFAULT 'MANUAL',
+  reference_id      TEXT,
+  notes             TEXT NOT NULL DEFAULT '',
+  actor_name        TEXT NOT NULL DEFAULT '',
+  synced            INTEGER NOT NULL DEFAULT 0 CHECK (synced IN (-1, 0, 1)),
+  created_at        INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_local_stock_mv_ref ON local_stock_movements(reference_id);
+CREATE INDEX IF NOT EXISTS idx_local_stock_ledger_item ON local_stock_ledger(inventory_item_id, synced);
+CREATE INDEX IF NOT EXISTS idx_local_stock_ledger_ref ON local_stock_ledger(reference_id);

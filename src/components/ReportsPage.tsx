@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { AlertDialog } from '@astryxdesign/core/AlertDialog';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -68,6 +69,7 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
   const [countedCloseRs, setCountedCloseRs] = useState(0);
 
   const [denoms, setDenoms] = useState<Record<string, number>>({});
+  const [confirmDayEnd, setConfirmDayEnd] = useState(false);
   const [zPage, setZPage] = useState(1);
   const [zPageSize, setZPageSize] = useState(10);
 
@@ -79,9 +81,7 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
     ]);
     if (sRes.ok && sRes.data) {
       setOpenShift(sRes.data.open_shift);
-      if (sRes.data.open_shift) {
-        setCountedCloseRs(sRes.data.open_shift.expected_cash_minor / 100);
-      }
+      // Blind close: intentionally do NOT pre-fill counted cash with expected_cash_minor.
     }
     if (zRes.ok && zRes.data) setZReports(zRes.data.reports);
   }, [electron]);
@@ -154,11 +154,11 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
       },
     });
     if (!res.ok || !res.data) {
-      toast({ type: 'error', body: res.error?.message || 'Z-Report failed' });
+      toast({ type: 'error', body: res.error?.message || 'Fiscal Day-Close failed' });
       return;
     }
     setDenoms({});
-    toast({ type: 'info', body: `Z-Report saved, print queued & syncing (${res.data.bill_count} bills).` });
+    toast({ type: 'info', body: `Fiscal Day-Close sealed, print queued & syncing (${res.data.bill_count} invoices).` });
     await load();
     onChanged();
   }
@@ -195,7 +195,7 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
     <VStack gap={4}>
       <SegmentedControl label="Report mode" value={tab} onChange={(v) => setTab(v as 'shift' | 'dayend')}>
         <SegmentedControlItem label="Cash Shift (X-Report)" value="shift" />
-        <SegmentedControlItem label={`Day-End Z-Report (${zReports.length})`} value="dayend" />
+        <SegmentedControlItem label={`Fiscal Day-Close (${zReports.length})`} value="dayend" />
       </SegmentedControl>
 
       {tab === 'shift' ? (
@@ -285,20 +285,42 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
               <HStack justify="between" vAlign="center">
                 <Heading level={5}>Counted Cash: {formatINR(countedDenomRs * 100)}</Heading>
                 <Button
-                  label="Generate Z-Report & Print"
+                  label="Seal Day-Close & Print"
                   variant="primary"
                   icon={<Icon icon={Printer} size="sm" />}
-                  clickAction={handleRunDayEnd}
+                  onClick={() => {
+                    if (openShift) {
+                      toast({
+                        type: 'error',
+                        body: 'Close the active cash shift before sealing Fiscal Day-Close (Z-Close).',
+                      });
+                      return;
+                    }
+                    setConfirmDayEnd(true);
+                  }}
                 />
               </HStack>
             </VStack>
           </Card>
 
+          <AlertDialog
+            isOpen={confirmDayEnd}
+            onOpenChange={setConfirmDayEnd}
+            title="Seal Fiscal Day-Close (Z-Close)?"
+            description={`This permanently seals today's Z-Report with counted cash of ${formatINR(countedDenomRs * 100)}. This action cannot be undone.`}
+            cancelLabel="Cancel"
+            actionLabel="Seal Day-Close"
+            onAction={async () => {
+              setConfirmDayEnd(false);
+              await handleRunDayEnd();
+            }}
+          />
+
           <Section variant="section" padding={0}>
             <VStack gap={0}>
               <HStack gap={2} vAlign="center" padding={4}>
                 <Icon icon={FileCheck2} />
-                <Heading level={4}>Z-Report History</Heading>
+                <Heading level={4}>Fiscal Day-Close History</Heading>
               </HStack>
               <Table
                 data={paginateData(zReports, Math.min(zPage, Math.max(1, Math.ceil(zReports.length / zPageSize))), zPageSize)}

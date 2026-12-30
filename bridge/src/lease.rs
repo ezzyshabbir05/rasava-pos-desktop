@@ -11,8 +11,21 @@ use uuid::Uuid;
 /// Live Rasava Cloud Ed25519 public key (safe to embed in client binary).
 /// Supports adding future `kid` entries for zero-downtime key rotation.
 pub const PINNED_SERVER_KID: &str = "rasava-ed25519-v1";
-pub const PINNED_SERVER_PUBKEY_B64: &str = "gAQmOJF2QvtZDjOK6_Oe0-u99mybTdoa5jqaxTJ3BPQ";
-pub const DEFAULT_API_BASE_URL: &str = "https://api.rasava.in";
+pub const PINNED_SERVER_PUBKEY_B64: &str = "HMkDdrEMLmEJdtv1o_u0fi5z0aw433KGssrTWqK0GtY";
+pub const DEFAULT_API_BASE_URL: &str = "https://app.rasava.in";
+
+/// Resolves the Cloud API base URL, allowing `RASAVA_API_BASE_URL` for staging/local testing.
+pub fn api_base_url() -> String {
+    std::env::var("RASAVA_API_BASE_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| {
+            s.starts_with("https://")
+                || s.starts_with("http://localhost")
+                || s.starts_with("http://127.0.0.1")
+        })
+        .unwrap_or_else(|| DEFAULT_API_BASE_URL.to_string())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseHeader {
@@ -30,6 +43,9 @@ pub enum LicenseStatus {
     Expired,
     Suspended,
     Cancelled,
+    /// Forward-compatibility fallback so new cloud license statuses never trigger TAMPERED_LOCK.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,7 +302,7 @@ pub fn evaluate_offline_state(
         LicenseStatus::Suspended => "SUSPENDED",
         LicenseStatus::Cancelled => "CANCELLED",
         LicenseStatus::PendingActivation => "PENDING_ACTIVATION",
-        LicenseStatus::Active | LicenseStatus::GracePeriod | LicenseStatus::Expired => {
+        LicenseStatus::Active | LicenseStatus::GracePeriod | LicenseStatus::Expired | LicenseStatus::Unknown => {
             if now_utc <= claims.valid_until_utc {
                 "ACTIVE"
             } else if now_utc <= claims.grace_until_utc {
@@ -398,5 +414,41 @@ mod tests {
             merged.get(PINNED_SERVER_KID).unwrap().to_bytes(),
             verifying_key_from_b64(PINNED_SERVER_PUBKEY_B64).unwrap().to_bytes()
         );
+    }
+
+    #[test]
+    fn unknown_future_license_status_does_not_tamper_lock() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let pub_b64 = URL_SAFE_NO_PAD.encode(sk.verifying_key().to_bytes());
+        let mut trusted = HashMap::new();
+        trusted.insert("k1".into(), verifying_key_from_b64(&pub_b64).unwrap());
+        let now = 1_800_000_000;
+        let hdr = LeaseHeader {
+            alg: "EdDSA".into(),
+            typ: "RASAVA-LEASE".into(),
+            kid: "k1".into(),
+        };
+        let payload = serde_json::json!({
+            "iss": "rasava-cloud",
+            "station_id": Uuid::now_v7(),
+            "station_code": "STN-1",
+            "tenant_id": Uuid::now_v7(),
+            "outlet_id": Uuid::now_v7(),
+            "status": "TRIAL_PROMO_V2",
+            "plan_code": "PRO",
+            "plan_name": "Pro",
+            "valid_until_utc": now + 86_400,
+            "grace_until_utc": now + 172_800,
+            "license_version": 2,
+            "issued_at_utc": now,
+            "refresh_after_utc": now + 3_600
+        });
+        let h_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&hdr).unwrap());
+        let p_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+        let sig = sk.sign(format!("{h_b64}.{p_b64}").as_bytes());
+        let jwt = format!("{h_b64}.{p_b64}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()));
+        let (state, _, parsed, _) = evaluate_offline_state(&jwt, "ACTIVE", now, now, &trusted);
+        assert_eq!(state, "ACTIVE");
+        assert_eq!(parsed.unwrap().status, LicenseStatus::Unknown);
     }
 }

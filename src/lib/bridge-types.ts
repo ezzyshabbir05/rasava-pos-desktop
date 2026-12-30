@@ -6,6 +6,11 @@ export interface BackupInfo {
 
 export interface LocalStatus {
   paired: boolean;
+  app_version?: string;
+  protocol_version?: number;
+  min_protocol_version?: number;
+  schema_version?: number;
+  pending_full_resync?: boolean;
   license_state: string;
   revoked_reason?: string | null;
   days_remaining?: number;
@@ -18,9 +23,15 @@ export interface LocalStatus {
     staff_version: number;
     catalog_version: number;
     tables_version: number;
+    inventory_version?: number;
   };
   clock_skew_secs?: number;
-  app_update?: { status?: string };
+  app_update?: {
+    status?: string;
+    min_version?: string;
+    latest_version?: string;
+    download_url?: string;
+  };
   staff_count?: number;
   menu_count?: number;
   lease_kid?: string;
@@ -93,6 +104,8 @@ export interface MdnsStatus {
   instance_name: string | null;
 }
 
+import type { DiscountPreset } from './pos-types.ts';
+
 export interface PairingPollResult {
   status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED';
   reason?: string | null;
@@ -115,6 +128,11 @@ export interface LocalConfig {
     print_upi_qr?: boolean;
     auto_print_kot?: boolean;
     auto_print_bill?: boolean;
+    receipt_show_hsn?: boolean;
+    receipt_show_breakup?: boolean;
+    bill_copies?: number;
+    kot_show_guest_name?: boolean;
+    require_void_reason?: boolean;
   } | null;
   tax_slabs?: Array<{ code: string; label: string; rate_bps: number }>;
   payment_methods?: Array<{
@@ -128,6 +146,7 @@ export interface LocalConfig {
   }>;
   kitchen_stations: Array<{ id: string; code: string; name: string }>;
   cooking_instructions: Array<{ id: string; text: string }>;
+  discounts?: DiscountPreset[];
   staff_count: number;
   roles_count: number;
 }

@@ -97,7 +97,7 @@ fn bad_req(e: anyhow::Error) -> (StatusCode, Json<BridgeError>) {
 }
 
 pub(crate) async fn local_current_shift(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let _actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
     Ok(Json(state.db.current_shift_x_report()))
 }
 
@@ -206,7 +206,7 @@ pub(crate) async fn local_create_day_end(
 }
 
 pub(crate) async fn local_list_printers(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let _actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
     Ok(Json(json!({ "printers": state.db.list_printers() })))
 }
 
@@ -285,7 +285,7 @@ pub(crate) async fn local_delete_printer(
 }
 
 pub(crate) async fn local_list_print_jobs(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let _actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
     Ok(Json(json!({
         "failed_count": state.db.failed_print_jobs_count(),
         "jobs": state.db.list_print_jobs(50),
@@ -297,10 +297,12 @@ pub(crate) async fn local_enqueue_print_job(
     headers: HeaderMap,
     Json(req): Json<EnqueuePrintReq>,
 ) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
+    let now_ts = Utc::now().timestamp();
+    let actor = require_staff_session(&headers, &state, now_ts)?;
+    require_any_perm(&actor, &["pos.order", "pos.bill", "settings.manage"])?;
     let out = state
         .db
-        .enqueue_print_job(&req.job_type, req.printer_id.as_deref(), req.reference_id.as_deref(), &req.payload_text, Utc::now().timestamp())
+        .enqueue_print_job(&req.job_type, req.printer_id.as_deref(), req.reference_id.as_deref(), &req.payload_text, now_ts)
         .map_err(bad_req)?;
     state.emit_local("PRINT_QUEUE_UPDATED");
     Ok(Json(out))
@@ -356,14 +358,19 @@ pub(crate) async fn local_lan_approve_request(
     let now = Utc::now().timestamp();
     let actor = require_staff_session(&headers, &state, now)?;
     require_perm(&actor, "settings.manage")?;
-    let Some(device_name) = state.lan_pair_requests.take_pending_device_name(&id, now) else {
+    let Some((device_name, app_version, protocol_version)) =
+        state.lan_pair_requests.take_pending_device_info(&id, now)
+    else {
         return Err(json_err(
             StatusCode::NOT_FOUND,
             "PAIR_REQUEST_EXPIRED",
             "Pairing request was not found or has expired.",
         ));
     };
-    let mut client = state.db.create_lan_client(&device_name, now).map_err(bad_req)?;
+    let mut client = state
+        .db
+        .create_lan_client(&device_name, app_version.as_deref(), protocol_version, now)
+        .map_err(bad_req)?;
     if let Some(outlet) = state.db.load_outlet().ok().flatten() {
         client["outlet_code"] = json!(outlet.outlet_code);
         client["outlet_name"] = json!(outlet.trade_name);
@@ -401,32 +408,30 @@ pub(crate) async fn local_lan_revoke_client(
     let actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
     require_perm(&actor, "settings.manage")?;
     state.db.revoke_lan_client(&id);
-    let _ = state.local_events.send(json!({
-        "type": "LAN_CLIENT_REVOKED",
-        "client_id": id,
-        "seq": state.event_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
-        "ts": Utc::now().timestamp(),
-    }));
+    state.emit_local_extra("LAN_CLIENT_REVOKED", json!({ "client_id": id }));
     Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct LocalWastageReq {
-    pub raw_material_id: String,
-    pub quantity_thousandths: i64,
+    pub inventory_item_id: String,
+    #[serde(default)]
+    pub unit_code: String,
+    pub input_qty_th: i64,
     pub reason: String,
     #[serde(default)]
     pub notes: String,
 }
 
 pub(crate) async fn local_inventory_materials(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
-    Ok(Json(json!({ "materials": state.db.list_all_materials() })))
+    let _actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
+    let tracked = state.db.is_inventory_tracked();
+    Ok(Json(json!({ "inventory_tracked": tracked, "items": state.db.list_all_items() })))
 }
 
 pub(crate) async fn local_inventory_low_stock(State(state): State<AppState>, headers: HeaderMap) -> ApiRes {
-    require_bridge_token(&headers, &state.bridge_token)?;
-    Ok(Json(json!({ "low_stock": state.db.list_low_stock_materials() })))
+    let _actor = require_staff_session(&headers, &state, Utc::now().timestamp())?;
+    Ok(Json(json!({ "low_stock": state.db.list_low_stock_items() })))
 }
 
 pub(crate) async fn local_log_wastage(
@@ -440,8 +445,9 @@ pub(crate) async fn local_log_wastage(
     let out = state
         .db
         .log_local_wastage(
-            &req.raw_material_id,
-            req.quantity_thousandths,
+            &req.inventory_item_id,
+            &req.unit_code,
+            req.input_qty_th,
             &req.reason,
             &req.notes,
             &actor.display_label(),

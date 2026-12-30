@@ -21,7 +21,7 @@ const METHODS = [
   { value: 'CASH', label: 'Cash' },
   { value: 'UPI', label: 'UPI / QR' },
   { value: 'CARD', label: 'Card / EDC' },
-  { value: 'CREDIT', label: 'Credit / Khata' },
+  { value: 'CREDIT', label: 'House Credit (Khata)' },
 ];
 
 interface SplitTender {
@@ -79,6 +79,7 @@ export function SettlePaymentDialog({
   const dueMinor = invoice ? Math.max(0, invoice.grand_total_minor - invoice.paid_minor) : 0;
   const dueRs = Number((dueMinor / 100).toFixed(2));
 
+  const invoiceId = invoice?.id ?? null;
   useEffect(() => {
     if (!invoice) return;
     setMode('single');
@@ -94,7 +95,8 @@ export function SettlePaymentDialog({
       { id: 's1', tenderType: 'CASH', amountRs: half, pspRef: '' },
       { id: 's2', tenderType: 'UPI', amountRs: rest, pspRef: '' },
     ]);
-  }, [defaultCustomerId, dueMinor, invoice]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [invoiceId]);
 
   const selectedCustomer = useMemo(
     () => customers.find((c) => c.id === customerId) ?? null,
@@ -108,7 +110,7 @@ export function SettlePaymentDialog({
 
   const creditError = useMemo(() => {
     if (creditMinor <= 0) return null;
-    if (!selectedCustomer) return 'Select a customer account for Credit / Khata.';
+    if (!selectedCustomer) return 'Select a guest for House Credit (Khata).';
     if (selectedCustomer.is_blocked) return `${selectedCustomer.display_name} is blocked from credit.`;
     if (!selectedCustomer.is_credit_allowed) return `Credit is disabled for ${selectedCustomer.display_name}.`;
     if (
@@ -122,7 +124,16 @@ export function SettlePaymentDialog({
 
   const splitSumMinor = splits.reduce((sum, s) => sum + Math.round((s.amountRs || 0) * 100), 0);
   const splitRemainingMinor = dueMinor - splitSumMinor;
-  const splitValid = mode !== 'split' || (splits.length >= 2 && Math.abs(splitRemainingMinor) <= 1);
+  const splitValid =
+    mode !== 'split' ||
+    (splits.length >= 2 &&
+      splits.every((s) => Math.round((s.amountRs || 0) * 100) > 0) &&
+      Math.abs(splitRemainingMinor) <= 1);
+  const cashUnderpaid =
+    mode === 'single' &&
+    method === 'CASH' &&
+    cashTenderedRs !== undefined &&
+    Math.round(cashTenderedRs * 100) < dueMinor;
   const cashChangeMinor =
     mode === 'single' && method === 'CASH' && cashTenderedRs !== undefined
       ? Math.max(0, Math.round(cashTenderedRs * 100) - dueMinor)
@@ -146,6 +157,14 @@ export function SettlePaymentDialog({
   if (!invoice) return null;
 
   const activeMethodMeta = availableMethods.find((m) => m.value === method);
+
+  const refValid =
+    mode === 'single'
+      ? !activeMethodMeta?.requiresReference || pspRef.trim().length > 0
+      : splits.every((s) => {
+          const meta = availableMethods.find((m) => m.value === s.tenderType);
+          return !meta?.requiresReference || s.pspRef.trim().length > 0;
+        });
 
   return (
     <Dialog isOpen={Boolean(invoice)} onOpenChange={(o) => !o && onClose()} width={500} purpose="form">
@@ -212,6 +231,39 @@ export function SettlePaymentDialog({
               </VStack>
             ) : (
               <VStack gap={2}>
+                <HStack justify="between" vAlign="center" wrap="wrap" gap={2}>
+                  <Text type="supporting" size="xsm" color="secondary" weight="semibold">
+                    Split equally on this invoice
+                  </Text>
+                  <HStack gap={1}>
+                    {[2, 3, 4].map((n) => (
+                      <Button
+                        key={n}
+                        label={`${n}-way`}
+                        size="sm"
+                        variant={splits.length === n ? 'secondary' : 'ghost'}
+                        onClick={() => {
+                          const base = Math.floor(dueMinor / n);
+                          const defaultTypes = ['CASH', 'UPI', 'CARD', 'CASH'];
+                          const next: SplitTender[] = Array.from({ length: n }, (_, idx) => {
+                            const amtMinor = idx === n - 1 ? dueMinor - base * (n - 1) : base;
+                            const fallback = defaultTypes[idx % defaultTypes.length]!;
+                            const chosen = availableMethods.some((m) => m.value === fallback)
+                              ? fallback
+                              : (availableMethods[0]?.value ?? 'CASH');
+                            return {
+                              id: `eq-${n}-${idx}-${Date.now()}`,
+                              tenderType: splits[idx]?.tenderType || chosen,
+                              amountRs: Number((amtMinor / 100).toFixed(2)),
+                              pspRef: splits[idx]?.pspRef || '',
+                            };
+                          });
+                          setSplits(next);
+                        }}
+                      />
+                    ))}
+                  </HStack>
+                </HStack>
                 {splits.map((s) => (
                   <HStack key={s.id} gap={2} vAlign="end">
                     <Selector
@@ -271,7 +323,7 @@ export function SettlePaymentDialog({
             {creditMinor > 0 && (
               <VStack gap={2}>
                 <Selector
-                  label="Khata Customer Account"
+                  label="House Credit Guest"
                   options={[
                     { value: '', label: 'Select customer...' },
                     ...customers.map((c) => ({
@@ -309,7 +361,7 @@ export function SettlePaymentDialog({
               variant="primary"
               icon={<Icon icon={CreditCard} size="sm" />}
               isLoading={isSettling}
-              isDisabled={!splitValid || Boolean(creditError)}
+              isDisabled={!splitValid || Boolean(creditError) || cashUnderpaid || !refValid}
               onClick={() =>
                 onConfirm({
                   customer_id: customerId || null,

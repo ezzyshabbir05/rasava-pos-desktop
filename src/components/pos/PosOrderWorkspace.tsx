@@ -43,11 +43,13 @@ import {
 } from '../icons.tsx';
 import { DietaryIcon } from '../DietaryIcon.tsx';
 import {
+  estimateUnbilledPackingMinor,
   formatINR,
   getApplicableAddonGroups,
   getItemPriceLabel,
   isScheduleActiveNow,
   type CustomerDto,
+  type DiscountPreset,
   type InvoiceRecord,
   type LocalMenuItem,
   type LocalMenuPayload,
@@ -71,6 +73,7 @@ import { ItemCustomizeDialog } from './ItemCustomizeDialog.tsx';
 import { ItemDetailsDialog, type ExtendedMenuItem } from './ItemDetailsDialog.tsx';
 import { ManagerApprovalDialog } from './ManagerApprovalDialog.tsx';
 import { MergeTransferDialog } from './MergeTransferDialog.tsx';
+import { CheckChargesDialog, type CheckChargeAction } from './CheckChargesDialog.tsx';
 import { OrderBillingPanel } from './OrderBillingPanel.tsx';
 import { ReceiptPreviewDialog } from './ReceiptPreviewDialog.tsx';
 import { SettlePaymentDialog } from './SettlePaymentDialog.tsx';
@@ -249,6 +252,7 @@ export function PosOrderWorkspace({
   allOrders,
   customers,
   paymentMethods,
+  discounts,
   cookingPresets,
   actorName,
   outletName,
@@ -271,6 +275,7 @@ export function PosOrderWorkspace({
     requires_customer: boolean;
     is_active: boolean;
   }>;
+  discounts?: DiscountPreset[];
   cookingPresets: string[];
   actorName: string;
   outletName: string;
@@ -314,11 +319,15 @@ export function PosOrderWorkspace({
   const [detailsItem, setDetailsItem] = useState<ExtendedMenuItem | null>(null);
   const [cancelTarget, setCancelTarget] = useState<CancelItemTarget | null>(null);
   const [splitOpen, setSplitOpen] = useState(false);
+  const [chargesOpen, setChargesOpen] = useState(false);
+  const [estimatePreview, setEstimatePreview] = useState<import('../../lib/pos-types.ts').EstimatePreview | null>(null);
   const [mergeOpen, setMergeOpen] = useState(false);
   const [moveOpen, setMoveOpen] = useState(false);
   const [targetTableId, setTargetTableId] = useState('');
   const [cancelInvTarget, setCancelInvTarget] = useState<InvoiceRecord | null>(null);
   const [cancelInvReason, setCancelInvReason] = useState('');
+  const [reopenOpen, setReopenOpen] = useState(false);
+  const [reopenReason, setReopenReason] = useState('');
   const [settleInvoice, setSettleInvoice] = useState<InvoiceRecord | null>(null);
   const [previewInvoice, setPreviewInvoice] = useState<InvoiceRecord | null>(null);
   const [pinAction, setPinAction] = useState<{
@@ -434,7 +443,10 @@ export function PosOrderWorkspace({
         .reduce((sum, i) => sum + Math.round((i.unit_price_minor * i.quantity_thousandths) / 1000), 0),
     [order.items],
   );
-  const grandTotalMinor = Math.max(0, subtotalMinor - order.discount_minor + order.charges_minor);
+  const activeInvForFooter = order.invoices?.find((i) => i.status !== 'CANCELLED' && i.invoice_type !== 'CREDIT_NOTE');
+  const grandTotalMinor = activeInvForFooter
+    ? activeInvForFooter.grand_total_minor
+    : Math.max(0, subtotalMinor - order.discount_minor + order.charges_minor + estimateUnbilledPackingMinor(order));
   const totalOrderQty = useMemo(
     () => order.items.filter((i) => i.kitchen_status !== 'VOID').reduce((s, i) => s + i.quantity_thousandths / 1000, 0),
     [order.items],
@@ -452,27 +464,37 @@ export function PosOrderWorkspace({
   const vacantTables = floorplan.tables.filter((t) => !occupiedTableIds.has(t.id));
   const isLockedForPunch = order.status === 'CLOSED' || order.status === 'CANCELLED' || order.status === 'BILLED';
 
+  const createOrderPromiseRef = useRef<Promise<string | null> | null>(null);
   const ensureOrderId = useCallback(async (): Promise<string | null> => {
     if (order.id) return order.id;
     if (!electron) return null;
-    const createRes = await electron.bridge<OrderDetail>('/local/orders', {
-      method: 'POST',
-      body: {
-        order_channel_code: order.order_channel_code,
-        table_id: order.table_id,
-        customer_id: order.customer_id,
-        guest_name: order.guest_name,
-        guest_phone: order.guest_phone,
-        delivery_address: order.delivery_address,
-        actor_name: actorName,
-      },
-    });
-    if (!createRes.ok || !createRes.data) {
-      toast({ type: 'error', body: createRes.error?.message || 'Failed to create order' });
-      return null;
-    }
-    onOrderUpdated(createRes.data);
-    return createRes.data.id;
+    if (createOrderPromiseRef.current) return createOrderPromiseRef.current;
+    const p = (async () => {
+      try {
+        const createRes = await electron.bridge<OrderDetail>('/local/orders', {
+          method: 'POST',
+          body: {
+            order_channel_code: order.order_channel_code,
+            table_id: order.table_id,
+            customer_id: order.customer_id,
+            guest_name: order.guest_name,
+            guest_phone: order.guest_phone,
+            delivery_address: order.delivery_address,
+            actor_name: actorName,
+          },
+        });
+        if (!createRes.ok || !createRes.data) {
+          toast({ type: 'error', body: createRes.error?.message || 'Failed to create order' });
+          return null;
+        }
+        onOrderUpdated(createRes.data);
+        return createRes.data.id;
+      } finally {
+        createOrderPromiseRef.current = null;
+      }
+    })();
+    createOrderPromiseRef.current = p;
+    return p;
   }, [actorName, electron, onOrderUpdated, order.customer_id, order.delivery_address, order.guest_name, order.guest_phone, order.id, order.order_channel_code, order.table_id, toast]);
 
   const addItemToOrder = useCallback(
@@ -519,10 +541,9 @@ export function PosOrderWorkspace({
         toast({ body: order.status === 'BILLED' ? 'Bill is locked — click Reopen to add items.' : 'Order is closed.' });
         return;
       }
-      const hasAnyAddons = menu.addon_groups.some((g) => g.is_active && g.menu_item_id === item.id);
+      const hasAnyAddons = menu.menu_item_addon_groups.some((l) => l.menu_item_id === item.id);
       const needsDialog =
         item.has_variations ||
-        item.item_type === 'COMBO' ||
         item.is_open_price ||
         item.allow_decimals ||
         hasAnyAddons;
@@ -532,7 +553,7 @@ export function PosOrderWorkspace({
         void addItemToOrder(item.id, 1000, [], '');
       }
     },
-    [addItemToOrder, isLockedForPunch, menu.addon_groups, order.status, toast],
+    [addItemToOrder, isLockedForPunch, menu.menu_item_addon_groups, order.status, toast],
   );
 
   const handleDecrementMenuItem = useCallback(
@@ -579,6 +600,7 @@ export function PosOrderWorkspace({
     }
     const norm = parsed.code.toLowerCase();
     const varMatch =
+      menu.menu_item_variations.find((v) => v.is_active && v.is_available && v.barcode?.toLowerCase() === norm) ??
       menu.menu_item_variations.find((v) => v.is_active && v.is_available && v.short_code?.toLowerCase() === norm) ??
       menu.menu_item_variations.find((v) => v.is_active && v.is_available && v.short_code?.toLowerCase().startsWith(norm));
     if (varMatch) {
@@ -587,7 +609,7 @@ export function PosOrderWorkspace({
         setShortCode('');
         setShortCodeError(null);
         const varAddons = getApplicableAddonGroups(menu, parentItem.id, varMatch.id);
-        if (parentItem.is_open_price || parentItem.item_type === 'COMBO' || varAddons.length > 0) {
+        if (parentItem.is_open_price || varAddons.length > 0) {
           setCustomState({ item: parentItem, initialQty: parsed.qty, initialVariationId: varMatch.id });
           return;
         }
@@ -597,6 +619,7 @@ export function PosOrderWorkspace({
       }
     }
     const match =
+      menu.items.find((i) => i.is_available && i.barcode?.toLowerCase() === norm) ??
       menu.items.find((i) => i.is_available && i.short_code?.toLowerCase() === norm) ??
       menu.items.find((i) => i.is_available && i.short_code?.toLowerCase().startsWith(norm));
     if (!match) {
@@ -605,8 +628,8 @@ export function PosOrderWorkspace({
     }
     setShortCode('');
     setShortCodeError(null);
-    const hasAnyAddons = menu.addon_groups.some((g) => g.is_active && g.menu_item_id === match.id);
-    if (match.has_variations || match.is_open_price || match.item_type === 'COMBO' || match.allow_decimals || hasAnyAddons) {
+    const hasAnyAddons = menu.menu_item_addon_groups.some((l) => l.menu_item_id === match.id);
+    if (match.has_variations || match.is_open_price || match.allow_decimals || hasAnyAddons) {
       setCustomState({ item: match, initialQty: parsed.qty });
       return;
     }
@@ -654,7 +677,7 @@ export function PosOrderWorkspace({
     if (!electron) return;
     setBusy(true);
     try {
-      const res = await electron.bridge<OrderDetail>(`/local/invoices/${inv.id}/cancel`, {
+      const res = await electron.bridge<OrderDetail | { ok?: boolean }>(`/local/invoices/${inv.id}/cancel`, {
         method: 'POST',
         body: { reason: reason.trim() || 'Cancelled by cashier', approval_token: approvalToken },
       });
@@ -662,7 +685,12 @@ export function PosOrderWorkspace({
         toast({ type: 'error', body: res.error?.message || 'Cancel failed' });
         return;
       }
-      onOrderUpdated(res.data);
+      if ('items' in res.data && Array.isArray(res.data.items)) {
+        onOrderUpdated(res.data as OrderDetail);
+      } else {
+        const refreshed = await electron.bridge<OrderDetail>(`/local/orders/${order.id}`);
+        if (refreshed.ok && refreshed.data) onOrderUpdated(refreshed.data);
+      }
       setCancelInvTarget(null);
       setCancelInvReason('');
       toast({ type: 'info', body: `Cancelled ${inv.invoice_number}.` });
@@ -671,26 +699,127 @@ export function PosOrderWorkspace({
     }
   }
 
-  async function handleGenerateBill(splitLabel?: string, splitItems?: Array<{ order_item_id: string; quantity_thousandths: number }>) {
+  async function handleOpenCharges() {
+    if (!electron || !order.id) return;
+    setBusy(true);
+    try {
+      const res = await electron.bridge<import('../../lib/pos-types.ts').EstimatePreview>(
+        `/local/orders/${order.id}/estimate`,
+        { method: 'POST', body: {} },
+      );
+      if (!res.ok || !res.data) {
+        toast({ type: 'error', body: res.error?.message || 'Could not load check charges' });
+        return;
+      }
+      setEstimatePreview(res.data);
+      setChargesOpen(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePrintEstimate() {
+    if (!electron || !order.id) return;
+    setBusy(true);
+    try {
+      const res = await electron.bridge<{ ok: boolean; estimate: import('../../lib/pos-types.ts').EstimatePreview }>(
+        `/local/orders/${order.id}/estimate/print`,
+        { method: 'POST', body: {} },
+      );
+      if (!res.ok || !res.data) {
+        toast({ type: 'error', body: res.error?.message || 'Estimate print failed' });
+        return;
+      }
+      setEstimatePreview(res.data.estimate);
+      onOrderUpdated({
+        ...order,
+        estimate_print_count: res.data.estimate.estimate_print_count,
+      });
+      toast({
+        type: 'info',
+        body: `Printed Estimate #${res.data.estimate.estimate_print_count} (not a Tax Invoice).`,
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function applyCheckCharge(payload: CheckChargeAction, approvalToken?: string) {
+    if (!electron || !order.id) return;
+    const needsWaive =
+      (payload.action === 'toggle_outlet_charge' && !payload.applied) ||
+      (payload.action === 'set_packing_waived' && payload.waived) ||
+      payload.action === 'remove_manual_charge';
+    if (needsWaive && !approvalToken && !hasPermission(session, 'pos.waive_charge')) {
+      setPinAction({
+        title: 'Authorize waiving check charge',
+        requiredPermission: 'pos.waive_charge',
+        run: async (tok) => {
+          await applyCheckCharge(payload, tok);
+        },
+      });
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await electron.bridge<{
+        order: OrderDetail;
+        estimate: import('../../lib/pos-types.ts').EstimatePreview;
+      }>(`/local/orders/${order.id}/charges`, {
+        method: 'POST',
+        body: approvalToken ? { ...payload, approval_token: approvalToken } : payload,
+      });
+      if (!res.ok || !res.data) {
+        toast({ type: 'error', body: res.error?.message || 'Could not update charges' });
+        return;
+      }
+      onOrderUpdated(res.data.order);
+      setEstimatePreview(res.data.estimate);
+      toast({ type: 'info', body: 'Check charges updated.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleGenerateBill() {
     if (!electron) return;
     setBusy(true);
     try {
       const res = await electron.bridge<{ invoice_id: string; invoice_number: string; order: OrderDetail }>(
         `/local/orders/${order.id}/bill`,
-        {
-          method: 'POST',
-          body: { split_label: splitLabel, split_items: splitItems, actor_name: actorName },
-        },
+        { method: 'POST', body: {} },
       );
       if (!res.ok || !res.data) {
         toast({ type: 'error', body: res.error?.message || 'Bill generation failed' });
         return;
       }
       onOrderUpdated(res.data.order);
-      setSplitOpen(false);
       toast({ type: 'info', body: `Generated ${res.data.invoice_number}` });
       const created = res.data.order.invoices.find((x) => x.id === res.data!.invoice_id);
       if (created) setSettleInvoice(created);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSplitItems(lines: Array<{ order_item_id: string; quantity_thousandths: number }>) {
+    if (!electron) return;
+    setBusy(true);
+    try {
+      const res = await electron.bridge<{ source: OrderDetail; sibling: OrderDetail }>(
+        `/local/orders/${order.id}/split`,
+        { method: 'POST', body: { items: lines } },
+      );
+      if (!res.ok || !res.data) {
+        toast({ type: 'error', body: res.error?.message || 'Could not split order' });
+        return;
+      }
+      setSplitOpen(false);
+      onOrderUpdated(res.data.source);
+      toast({
+        type: 'info',
+        body: `Created split order ${res.data.sibling.order_number}${order.table_code ? ` on Table ${order.table_code}` : ''}.`,
+      });
     } finally {
       setBusy(false);
     }
@@ -772,9 +901,8 @@ export function PosOrderWorkspace({
               priceLabel={getItemPriceLabel(menu, item, activeSectionId, order.order_channel_code)}
               hasCustomizations={
                 item.has_variations ||
-                item.item_type === 'COMBO' ||
                 item.is_open_price ||
-                getApplicableAddonGroups(menu, item.id, null).length > 0
+                menu.menu_item_addon_groups.some((l) => l.menu_item_id === item.id)
               }
               stagedQty={stagedQtyByMenuId[item.id] ?? 0}
               isFavorite={favoriteIds.has(item.id) || item.is_favorite}
@@ -794,6 +922,7 @@ export function PosOrderWorkspace({
   const billingPanelProps = {
     order,
     customers,
+    discounts,
     isBusy: busy,
     canMoveTable: Boolean(order.table_id && vacantTables.length > 0),
     onSaveGuest: async (payload: {
@@ -838,7 +967,7 @@ export function PosOrderWorkspace({
         toast({ type: 'info', body: 'Order details saved.' });
       }
     },
-    onApplyDiscount: (discountMinor: number) => {
+    onApplyDiscount: (discountMinor: number, opts?: { forceApproval?: boolean; approvalTitle?: string }) => {
       if (discountMinor === 0) {
         if (!hasPermission(session, 'pos.discount') && !hasPermission(session, 'pos.settle')) {
           setPinAction({
@@ -853,9 +982,9 @@ export function PosOrderWorkspace({
         return;
       }
       const discountBps = subtotalMinor > 0 ? Math.round((discountMinor * 10000) / subtotalMinor) : 0;
-      if (!canApplyDiscountBps(session, discountBps)) {
+      if (opts?.forceApproval || !canApplyDiscountBps(session, discountBps)) {
         setPinAction({
-          title: `Authorize ${(discountBps / 100).toFixed(1)}% Discount`,
+          title: opts?.approvalTitle || `Authorize ${(discountBps / 100).toFixed(1)}% Discount`,
           requiredPermission: 'pos.discount',
           requestedBps: discountBps,
           run: (token) => applyDiscount(discountMinor, token),
@@ -883,34 +1012,9 @@ export function PosOrderWorkspace({
       setTargetTableId(vacantTables[0]?.id ?? '');
       setMoveOpen(true);
     },
-    onReopenOrder: async () => {
-      if (!electron) return;
-      const runReopen = async (approvalToken?: string) => {
-        setBusy(true);
-        try {
-          const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/reopen`, {
-            method: 'POST',
-            body: { approval_token: approvalToken },
-          });
-          if (res.ok && res.data) {
-            onOrderUpdated(res.data);
-            toast({ type: 'info', body: 'Order reopened for additional items.' });
-          } else {
-            toast({ type: 'error', body: res.error?.message || 'Could not reopen order' });
-          }
-        } finally {
-          setBusy(false);
-        }
-      };
-      if (!hasPermission(session, 'pos.reopen')) {
-        setPinAction({
-          title: 'Authorize Reopen Order',
-          requiredPermission: 'pos.reopen',
-          run: runReopen,
-        });
-        return;
-      }
-      await runReopen();
+    onReopenOrder: () => {
+      setReopenReason('');
+      setReopenOpen(true);
     },
     onUpdateStagedQty: async (item: OrderDetail['items'][number], nextQtyTh: number) => {
       if (!electron) return;
@@ -963,11 +1067,13 @@ export function PosOrderWorkspace({
         orderId: order.id,
         orderItemId: it.id,
         itemName: it.item_name,
-        maxQty: Math.round((it.quantity_thousandths - it.invoiced_quantity_thousandths) / 1000) || 1,
+        maxQty: Math.max(1, Math.round(it.quantity_thousandths / 1000)),
         kotStatus: it.kitchen_status,
       });
     },
     onOpenSplit: () => setSplitOpen(true),
+    onOpenCharges: () => void handleOpenCharges(),
+    onPrintEstimate: () => void handlePrintEstimate(),
     onOpenMergeTransfer: () => setMergeOpen(true),
     onGenerateBill: () => void handleGenerateBill(),
     onPrintInvoice: (inv: InvoiceRecord) => {
@@ -1005,7 +1111,7 @@ export function PosOrderWorkspace({
                   variant={order.status === 'CLOSED' ? 'success' : order.status === 'BILLED' ? 'error' : order.status === 'HOLD' ? 'warning' : 'info'}
                 />
                 <Button
-                  label="Back to Orders"
+                  label="Back to Checks"
                   size="sm"
                   variant="secondary"
                   icon={<Icon icon={ArrowLeft} size="sm" />}
@@ -1190,51 +1296,57 @@ export function PosOrderWorkspace({
         isLoading={busy}
         onClose={() => setCancelTarget(null)}
         onConfirm={async ({ cancelQty, reason, managerUsername, managerPassword }) => {
-          if (!electron || !cancelTarget) return;
-          const itemUnit = order.items.find((x) => x.id === cancelTarget.orderItemId)?.unit_price_minor ?? 0;
-          const requestedMinor = itemUnit * cancelQty;
-          let approvalToken: string | undefined;
-          if (!canVoidAmountMinor(session, requestedMinor)) {
-            const verify = await electron.bridge<{ approval_token: string }>(
-              '/local/staff/verify-approval',
+          if (!electron || !cancelTarget || busy) return;
+          setBusy(true);
+          try {
+            const itemUnit = order.items.find((x) => x.id === cancelTarget.orderItemId)?.unit_price_minor ?? 0;
+            const requestedMinor = itemUnit * cancelQty;
+            let approvalToken: string | undefined;
+            if (!canVoidAmountMinor(session, requestedMinor)) {
+              const verify = await electron.bridge<{ approval_token: string }>(
+                '/local/staff/verify-approval',
+                {
+                  method: 'POST',
+                  body: {
+                    username: managerUsername,
+                    password: managerPassword,
+                    required_permission: 'pos.void_item',
+                    requested_amount_minor: requestedMinor,
+                  },
+                },
+              );
+              if (!verify.ok || !verify.data?.approval_token) {
+                toast({ type: 'error', body: verify.error?.message || 'Manager approval denied' });
+                return;
+              }
+              approvalToken = verify.data.approval_token;
+            }
+            const res = await electron.bridge<OrderDetail>(
+              `/local/orders/${cancelTarget.orderId}/items/${cancelTarget.orderItemId}/void`,
               {
                 method: 'POST',
-                body: {
-                  username: managerUsername,
-                  password: managerPassword,
-                  required_permission: 'pos.void_item',
-                  requested_amount_minor: requestedMinor,
-                },
+                body: { cancel_qty_th: cancelQty * 1000, reason, approval_token: approvalToken },
               },
             );
-            if (!verify.ok || !verify.data?.approval_token) {
-              toast({ type: 'error', body: verify.error?.message || 'Manager approval denied' });
+            if (!res.ok || !res.data) {
+              toast({ type: 'error', body: res.error?.message || 'Void failed' });
               return;
             }
-            approvalToken = verify.data.approval_token;
+            onOrderUpdated(res.data);
+            setCancelTarget(null);
+            toast({ type: 'info', body: 'Item voided & Void KOT logged.' });
+          } finally {
+            setBusy(false);
           }
-          const res = await electron.bridge<OrderDetail>(
-            `/local/orders/${cancelTarget.orderId}/items/${cancelTarget.orderItemId}/void`,
-            {
-              method: 'POST',
-              body: { cancel_qty_th: cancelQty * 1000, reason, approval_token: approvalToken },
-            },
-          );
-          if (!res.ok || !res.data) {
-            toast({ type: 'error', body: res.error?.message || 'Void failed' });
-            return;
-          }
-          onOrderUpdated(res.data);
-          setCancelTarget(null);
-          toast({ type: 'info', body: 'Item voided & Void KOT logged.' });
         }}
       />
 
       <SplitBillDialog
         isOpen={splitOpen}
         items={order.items}
+        menuItems={menu.items}
         onClose={() => setSplitOpen(false)}
-        onConfirm={(label, lines) => void handleGenerateBill(label, lines)}
+        onConfirm={(lines) => void handleSplitItems(lines)}
       />
 
       <MergeTransferDialog
@@ -1319,6 +1431,15 @@ export function PosOrderWorkspace({
         onClose={() => setPreviewInvoice(null)}
       />
 
+      <CheckChargesDialog
+        isOpen={chargesOpen}
+        estimate={estimatePreview}
+        canWaive={hasPermission(session, 'pos.waive_charge')}
+        isBusy={busy}
+        onClose={() => setChargesOpen(false)}
+        onApply={(payload) => void applyCheckCharge(payload)}
+      />
+
       <FormDialog
         isOpen={moveOpen}
         onClose={() => setMoveOpen(false)}
@@ -1391,7 +1512,7 @@ export function PosOrderWorkspace({
           setCancelInvReason('');
         }}
         title={`Cancel ${cancelInvTarget?.invoice_number ?? 'Invoice'}?`}
-        subtitle="Only this bill's items will be released back to the order."
+        subtitle="Only unpaid bills can be cancelled; the order reopens for edits."
         width={420}
         submitLabel="Cancel Invoice"
         submitVariant="destructive"
@@ -1415,14 +1536,85 @@ export function PosOrderWorkspace({
       >
         <Banner
           status="warning"
-          title="Split-bill safe cancellation"
-          description="Sibling split bills on the same order remain untouched."
+          title="GST invoice number preserved"
+          description="Per GST Rule 46(b), the cancelled number stays in sequence and cannot be reused."
         />
         <TextInput
           label="Cancellation Reason"
           placeholder="e.g. Wrong table, guest modified order"
           value={cancelInvReason}
           onChange={setCancelInvReason}
+          isRequired
+        />
+      </FormDialog>
+
+      <FormDialog
+        isOpen={reopenOpen}
+        onClose={() => {
+          setReopenOpen(false);
+          setReopenReason('');
+        }}
+        title="Reopen Check?"
+        subtitle="Cancels the unpaid tax invoice (preserving its sequential GST number) and unlocks this check for edits."
+        width={420}
+        submitLabel="Reopen Check"
+        submitVariant="destructive"
+        isSubmitting={busy}
+        isSubmitDisabled={reopenReason.trim().length < 2}
+        onSubmit={() => {
+          if (!electron) return;
+          const reason = reopenReason.trim();
+          const runReopen = async (approvalToken?: string) => {
+            setBusy(true);
+            try {
+              const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/reopen`, {
+                method: 'POST',
+                body: { reason, approval_token: approvalToken },
+              });
+              if (res.ok && res.data) {
+                onOrderUpdated(res.data);
+                setReopenOpen(false);
+                setReopenReason('');
+                toast({ type: 'info', body: 'Check reopened for edits.' });
+              } else {
+                toast({ type: 'error', body: res.error?.message || 'Could not reopen order' });
+              }
+            } finally {
+              setBusy(false);
+            }
+          };
+          if (!hasPermission(session, 'pos.reopen')) {
+            setReopenOpen(false);
+            setPinAction({
+              title: 'Authorize Reopen Check',
+              requiredPermission: 'pos.reopen',
+              run: runReopen,
+            });
+            return;
+          }
+          void runReopen();
+        }}
+      >
+        {(() => {
+          const activeInv = order.invoices.find(
+            (i) => i.status !== 'CANCELLED' && i.invoice_type !== 'CREDIT_NOTE',
+          );
+          if (activeInv?.original_printed_at) {
+            return (
+              <Banner
+                status="warning"
+                title="Printed bill alert"
+                description={`${activeInv.invoice_number} was already printed. Reopening cancels it (number preserved per GST Rule 46(b)) and logs an alert in Variance & Risk Audit.`}
+              />
+            );
+          }
+          return null;
+        })()}
+        <TextInput
+          label="Reason for Reopening"
+          placeholder="e.g. Guest added more items"
+          value={reopenReason}
+          onChange={setReopenReason}
           isRequired
         />
       </FormDialog>

@@ -10,6 +10,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Minus, Plus } from '../icons.tsx';
 import {
+  formatAddonRuleLabel,
   formatINR,
   getApplicableAddonGroups,
   resolveDisplayPrice,
@@ -39,6 +40,8 @@ export interface ItemCustomizeDialogProps {
   onConfirm: (payload: ItemCustomizeConfirm) => void;
 }
 
+const MAX_REPEAT_QTY = 10;
+
 export function ItemCustomizeDialog({
   item,
   menu,
@@ -52,10 +55,7 @@ export function ItemCustomizeDialog({
 }: ItemCustomizeDialogProps) {
   const [qtyStr, setQtyStr] = useState('1');
   const [variationId, setVariationId] = useState<string | null>(null);
-  // addon_id -> selected qty
   const [addonQty, setAddonQty] = useState<Record<string, number>>({});
-  // combo_group_id -> selected combo_group_item ids
-  const [comboSel, setComboSel] = useState<Record<string, string[]>>({});
   const [openPriceStr, setOpenPriceStr] = useState('');
   const [note, setNote] = useState('');
 
@@ -67,16 +67,6 @@ export function ItemCustomizeDialog({
             .sort((a, b) => a.display_order - b.display_order)
         : [],
     [item, menu.menu_item_variations],
-  );
-
-  const comboGroups = useMemo(
-    () =>
-      item && item.item_type === 'COMBO'
-        ? menu.menu_item_combo_groups
-            .filter((g) => g.combo_menu_item_id === item.id)
-            .sort((a, b) => a.display_order - b.display_order)
-        : [],
-    [item, menu.menu_item_combo_groups],
   );
 
   useEffect(() => {
@@ -99,27 +89,23 @@ export function ItemCustomizeDialog({
       vars[0];
     setVariationId(defaultVar ? defaultVar.id : null);
 
-    // Pre-select default add-on items
+    // Pre-select default add-on options
     const nextAddons: Record<string, number> = {};
     const groups = getApplicableAddonGroups(menu, item.id, defaultVar ? defaultVar.id : null);
     for (const g of groups) {
-      const defaults = menu.addon_items.filter((a) => a.addon_group_id === g.id && a.is_active && a.is_available && a.is_default);
+      const defaults = menu.addon_options.filter(
+        (a) => a.addon_group_id === g.id && a.is_active && a.is_available && a.is_default,
+      );
+      let added = 0;
       for (const d of defaults) {
-        if (g.max_select > 0 && Object.keys(nextAddons).filter((id) => menu.addon_items.find((a) => a.id === id)?.addon_group_id === g.id).length >= g.max_select) break;
+        if (g.max_choices !== null && added >= g.max_choices) break;
         nextAddons[d.id] = 1;
+        added += 1;
       }
     }
     setAddonQty(nextAddons);
-
-    // Pre-select default combo items
-    const nextCombo: Record<string, string[]> = {};
-    for (const cg of menu.menu_item_combo_groups.filter((g) => g.combo_menu_item_id === item.id)) {
-      const opts = menu.menu_item_combo_options.filter((ci) => ci.combo_group_id === cg.id).sort((a, b) => a.display_order - b.display_order);
-      const defs = opts.filter((ci) => ci.is_default).slice(0, cg.max_select || 1).map((ci) => ci.id);
-      nextCombo[cg.id] = defs;
-    }
-    setComboSel(nextCombo);
-  }, [item, menu, initialQty, initialVariationId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item?.id, initialQty, initialVariationId]);
 
   const addonGroups = useMemo(
     () => (item ? getApplicableAddonGroups(menu, item.id, variationId) : []),
@@ -128,67 +114,62 @@ export function ItemCustomizeDialog({
 
   const handleSelectVariation = (vid: string) => {
     setVariationId(vid);
-    if (!item || !item.has_variation_addons) return;
+    if (!item) return;
     const validGroupIds = new Set(getApplicableAddonGroups(menu, item.id, vid).map((g) => g.id));
     setAddonQty((prev) => {
       const next: Record<string, number> = {};
-      for (const [aid, q] of Object.entries(prev)) {
-        const ai = menu.addon_items.find((a) => a.id === aid);
-        if (ai && validGroupIds.has(ai.addon_group_id)) next[aid] = q;
+      for (const [oid, q] of Object.entries(prev)) {
+        const ao = menu.addon_options.find((a) => a.id === oid);
+        if (ao && validGroupIds.has(ao.addon_group_id)) next[oid] = q;
       }
       return next;
     });
   };
 
   const groupSelectedCount = (groupId: string) =>
-    menu.addon_items
+    menu.addon_options
       .filter((a) => a.addon_group_id === groupId)
       .reduce((sum, a) => sum + (addonQty[a.id] ?? 0), 0);
 
-  const setAddonCount = (groupId: string, addonId: string, nextVal: number, maxSelect: number, allowMultiple: boolean, maxQtyPerOpt: number) => {
+  const setAddonCount = (
+    groupId: string,
+    optionId: string,
+    nextVal: number,
+    maxChoices: number | null,
+    allowRepeat: boolean,
+  ) => {
     setAddonQty((prev) => {
       const next = { ...prev };
-      const curr = prev[addonId] ?? 0;
-      if (maxSelect === 1 && !allowMultiple) {
-        // Radio behavior
-        for (const a of menu.addon_items) {
+      const curr = prev[optionId] ?? 0;
+      if (maxChoices === 1 && !allowRepeat) {
+        for (const a of menu.addon_options) {
           if (a.addon_group_id === groupId) delete next[a.id];
         }
-        if (nextVal > 0) next[addonId] = 1;
+        if (nextVal > 0) next[optionId] = 1;
         return next;
       }
-      const clamped = Math.max(0, Math.min(allowMultiple ? maxQtyPerOpt : 1, nextVal));
-      const othersTotal = menu.addon_items
-        .filter((a) => a.addon_group_id === groupId && a.id !== addonId)
+      const clamped = Math.max(0, Math.min(allowRepeat ? MAX_REPEAT_QTY : 1, nextVal));
+      const othersTotal = menu.addon_options
+        .filter((a) => a.addon_group_id === groupId && a.id !== optionId)
         .reduce((sum, a) => sum + (prev[a.id] ?? 0), 0);
-      if (maxSelect > 0 && othersTotal + clamped > maxSelect && clamped > curr) {
+      if (maxChoices !== null && othersTotal + clamped > maxChoices && clamped > curr) {
         return prev;
       }
-      if (clamped === 0) delete next[addonId];
-      else next[addonId] = clamped;
+      if (clamped === 0) delete next[optionId];
+      else next[optionId] = clamped;
       return next;
-    });
-  };
-
-  const toggleComboOption = (groupId: string, optionId: string, maxSelect: number) => {
-    setComboSel((prev) => {
-      const curr = prev[groupId] ?? [];
-      if (curr.includes(optionId)) return { ...prev, [groupId]: curr.filter((x) => x !== optionId) };
-      if (maxSelect <= 1) return { ...prev, [groupId]: [optionId] };
-      if (curr.length >= maxSelect) return prev;
-      return { ...prev, [groupId]: [...curr, optionId] };
     });
   };
 
   const chosenModifiers = useMemo<SelectedModifier[]>(() => {
     const out: SelectedModifier[] = [];
     for (const g of addonGroups) {
-      const items = menu.addon_items.filter((a) => a.addon_group_id === g.id && a.is_active);
-      for (const a of items) {
+      const opts = menu.addon_options.filter((a) => a.addon_group_id === g.id && a.is_active);
+      for (const a of opts) {
         const q = addonQty[a.id] ?? 0;
         if (q > 0) {
           out.push({
-            addon_id: a.id,
+            addon_option_id: a.id,
             group_id: g.id,
             group_name: g.name,
             name: a.name,
@@ -198,26 +179,8 @@ export function ItemCustomizeDialog({
         }
       }
     }
-    for (const cg of comboGroups) {
-      const picked = comboSel[cg.id] ?? [];
-      for (const cid of picked) {
-        const ci = menu.menu_item_combo_options.find((x) => x.id === cid);
-        if (!ci) continue;
-        const baseItem = menu.items.find((i) => i.id === ci.menu_item_id);
-        const baseVar = ci.menu_item_variation_id ? menu.menu_item_variations.find((v) => v.id === ci.menu_item_variation_id) : undefined;
-        const label = baseVar ? `${baseItem?.name ?? 'Item'} (${baseVar.name})` : baseItem?.name ?? 'Item';
-        out.push({
-          combo_group_id: cg.id,
-          combo_group_item_id: ci.id,
-          group_name: cg.name,
-          name: label,
-          price_delta_minor: ci.price_delta_minor,
-          qty: 1,
-        });
-      }
-    }
     return out;
-  }, [addonGroups, addonQty, comboGroups, comboSel, menu]);
+  }, [addonGroups, addonQty, menu.addon_options]);
 
   if (!item) return null;
 
@@ -239,45 +202,29 @@ export function ItemCustomizeDialog({
   const variationValid = !item.has_variations || Boolean(selectedVar && selectedVar.is_available);
   const addonsValid = addonGroups.every((g) => {
     const count = groupSelectedCount(g.id);
-    if (g.min_select > 0 && count < g.min_select) return false;
-    if (g.max_select > 0 && count > g.max_select) return false;
+    if (g.is_required && count < 1) return false;
+    if (g.max_choices !== null && count > g.max_choices) return false;
     return true;
-  });
-  const combosValid = comboGroups.every((cg) => {
-    const count = (comboSel[cg.id] ?? []).length;
-    return count >= cg.min_select && (cg.max_select === 0 || count <= cg.max_select);
   });
   const openPriceValid = !item.is_open_price || (openPriceParsed !== null && openPriceParsed >= 0);
 
-  const canConfirm = variationValid && addonsValid && combosValid && openPriceValid && qtyThousandths > 0;
+  const canConfirm = variationValid && addonsValid && openPriceValid && qtyThousandths > 0;
   let disabledReason: string | null = null;
   if (!openPriceValid) {
     disabledReason = 'Enter a valid item price';
   } else if (!variationValid) {
-    disabledReason = 'Select an available size / variant';
+    disabledReason = 'Select an available size';
   } else {
-    const missingCombo = comboGroups.find((cg) => {
-      const count = (comboSel[cg.id] ?? []).length;
-      return count < cg.min_select || (cg.max_select > 0 && count > cg.max_select);
+    const missingAddon = addonGroups.find((g) => {
+      const count = groupSelectedCount(g.id);
+      return (g.is_required && count < 1) || (g.max_choices !== null && count > g.max_choices);
     });
-    if (missingCombo) {
-      const count = (comboSel[missingCombo.id] ?? []).length;
+    if (missingAddon) {
+      const count = groupSelectedCount(missingAddon.id);
       disabledReason =
-        count < missingCombo.min_select
-          ? `Pick at least ${missingCombo.min_select} in ${missingCombo.name}`
-          : `Pick at most ${missingCombo.max_select} in ${missingCombo.name}`;
-    } else {
-      const missingAddon = addonGroups.find((g) => {
-        const count = groupSelectedCount(g.id);
-        return (g.min_select > 0 && count < g.min_select) || (g.max_select > 0 && count > g.max_select);
-      });
-      if (missingAddon) {
-        const count = groupSelectedCount(missingAddon.id);
-        disabledReason =
-          missingAddon.min_select > 0 && count < missingAddon.min_select
-            ? `Pick at least ${missingAddon.min_select} in ${missingAddon.name}`
-            : `Pick at most ${missingAddon.max_select} in ${missingAddon.name}`;
-      }
+        missingAddon.is_required && count < 1
+          ? `Choose an option in ${missingAddon.name}`
+          : `Pick up to ${missingAddon.max_choices} in ${missingAddon.name}`;
     }
   }
 
@@ -293,257 +240,217 @@ export function ItemCustomizeDialog({
         }
         content={
           <LayoutContent>
-          <VStack gap={4}>
-            {item.is_open_price && (
-              <TextInput
-                label="Item Price (₹)"
-                placeholder="e.g. 450"
-                value={openPriceStr}
-                onChange={setOpenPriceStr}
-                width="100%"
-              />
-            )}
+            <VStack gap={4}>
+              {item.is_open_price && (
+                <TextInput
+                  label="Item Price (₹)"
+                  placeholder="e.g. 450"
+                  value={openPriceStr}
+                  onChange={setOpenPriceStr}
+                  width="100%"
+                />
+              )}
 
-            {variations.length > 0 && (
-              <Card variant="muted" padding={3}>
-                <VStack gap={2}>
-                  <HStack justify="between" vAlign="center">
-                    <Text weight="semibold" size="sm">Choose Size / Variant</Text>
-                    <Badge label="Required" variant="warning" />
-                  </HStack>
-                  <HStack gap={1.5} wrap="wrap">
-                    {variations.map((v) => {
-                      const active = variationId === v.id;
-                      const vPrice = resolveDisplayPrice(menu, item, v.id, sectionId, channelCode);
-                      return (
-                        <Button
-                          key={v.id}
-                          label={v.is_available ? `${v.name} · ${formatINR(vPrice)}` : `${v.name} (Out)`}
-                          size="sm"
-                          variant={active ? 'primary' : 'secondary'}
-                          isDisabled={!v.is_available}
-                          onClick={() => handleSelectVariation(v.id)}
-                        />
-                      );
-                    })}
-                  </HStack>
-                </VStack>
-              </Card>
-            )}
-
-            {comboGroups.map((cg) => {
-              const opts = menu.menu_item_combo_options
-                .filter((ci) => ci.combo_group_id === cg.id)
-                .sort((a, b) => a.display_order - b.display_order);
-              const picked = comboSel[cg.id] ?? [];
-              return (
-                <Card key={cg.id} variant="muted" padding={3}>
+              {variations.length > 0 && (
+                <Card variant="muted" padding={3}>
                   <VStack gap={2}>
                     <HStack justify="between" vAlign="center">
-                      <Text weight="semibold" size="sm">{cg.name}</Text>
-                      <Badge
-                        label={cg.min_select > 0 ? `Pick ${cg.min_select}${cg.max_select > cg.min_select ? `–${cg.max_select}` : ''}` : `Optional`}
-                        variant={picked.length < cg.min_select ? 'warning' : 'neutral'}
-                      />
+                      <Text weight="semibold" size="sm">Choose Size</Text>
+                      <Badge label="Required" variant="warning" />
                     </HStack>
                     <HStack gap={1.5} wrap="wrap">
-                      {opts.map((ci) => {
-                        const baseItem = menu.items.find((i) => i.id === ci.menu_item_id);
-                        const baseVar = ci.menu_item_variation_id ? menu.menu_item_variations.find((v) => v.id === ci.menu_item_variation_id) : undefined;
-                        const choiceOut =
-                          !baseItem || !baseItem.is_available || Boolean(baseVar && !baseVar.is_available);
-                        const label = `${baseItem?.name ?? 'Item'}${baseVar ? ` (${baseVar.name})` : ''}${ci.price_delta_minor > 0 ? ` +${formatINR(ci.price_delta_minor)}` : ''}${choiceOut ? ' (Out)' : ''}`;
-                        const active = picked.includes(ci.id);
+                      {variations.map((v) => {
+                        const active = variationId === v.id;
+                        const vPrice = resolveDisplayPrice(menu, item, v.id, sectionId, channelCode);
                         return (
                           <Button
-                            key={ci.id}
-                            label={label}
+                            key={v.id}
+                            label={v.is_available ? `${v.name} · ${formatINR(vPrice)}` : `${v.name} (Unavailable)`}
                             size="sm"
                             variant={active ? 'primary' : 'secondary'}
-                            isDisabled={choiceOut}
-                            onClick={() => toggleComboOption(cg.id, ci.id, cg.max_select || 1)}
+                            isDisabled={!v.is_available}
+                            onClick={() => handleSelectVariation(v.id)}
                           />
                         );
                       })}
                     </HStack>
                   </VStack>
                 </Card>
-              );
-            })}
+              )}
 
-            {addonGroups.map((g) => {
-              const opts = menu.addon_items
-                .filter((a) => a.addon_group_id === g.id && a.is_active)
-                .sort((a, b) => a.display_order - b.display_order);
-              const pickedCount = groupSelectedCount(g.id);
-              const limitLabel =
-                g.min_select > 0
-                  ? `Required · min ${g.min_select}${g.max_select > 0 ? `, max ${g.max_select}` : ''}`
-                  : g.max_select > 0
-                    ? `Optional · max ${g.max_select}`
-                    : 'Optional';
-              return (
-                <Card key={g.id} variant="muted" padding={3}>
-                  <VStack gap={2}>
-                    <HStack justify="between" vAlign="center">
-                      <Text weight="semibold" size="sm">{g.name}</Text>
-                      <Badge
-                        label={limitLabel}
-                        variant={g.min_select > 0 && pickedCount < g.min_select ? 'warning' : 'neutral'}
-                      />
-                    </HStack>
-                    {g.allow_multiple_per_option ? (
-                      <VStack gap={1.5} width="100%">
-                        {opts.map((opt) => {
-                          const q = addonQty[opt.id] ?? 0;
-                          return (
-                            <HStack key={opt.id} justify="between" vAlign="center" width="100%">
-                              <HStack gap={1.5} vAlign="center">
-                                <DietaryIcon type={opt.dietary_type} size="xsm" />
-                                <Text size="sm" color={opt.is_available ? 'primary' : 'secondary'}>
-                                  {opt.name}{opt.price_minor > 0 ? ` (+${formatINR(opt.price_minor)})` : ''}{!opt.is_available ? ' — Out' : ''}
-                                </Text>
-                              </HStack>
-                              <HStack gap={1} vAlign="center">
-                                <IconButton
-                                  icon={<Icon icon={Minus} size="xsm" />}
-                                  label={`Remove ${opt.name}`}
-                                  size="sm"
-                                  variant="secondary"
-                                  isDisabled={!opt.is_available || q <= 0}
-                                  onClick={() => setAddonCount(g.id, opt.id, q - 1, g.max_select, true, g.max_quantity_per_option)}
-                                />
-                                <Text size="sm" weight="semibold" hasTabularNumbers>{q}</Text>
-                                <IconButton
-                                  icon={<Icon icon={Plus} size="xsm" />}
-                                  label={`Add ${opt.name}`}
-                                  size="sm"
-                                  variant="secondary"
-                                  isDisabled={!opt.is_available || q >= g.max_quantity_per_option || (g.max_select > 0 && pickedCount >= g.max_select)}
-                                  onClick={() => setAddonCount(g.id, opt.id, q + 1, g.max_select, true, g.max_quantity_per_option)}
-                                />
-                              </HStack>
-                            </HStack>
-                          );
-                        })}
-                      </VStack>
-                    ) : (
-                      <HStack gap={1.5} wrap="wrap">
-                        {opts.map((opt) => {
-                          const active = (addonQty[opt.id] ?? 0) > 0;
-                          const label = opt.price_minor > 0 ? `${opt.name} (+${formatINR(opt.price_minor)})` : opt.name;
-                          return (
-                            <Button
-                              key={opt.id}
-                              label={opt.is_available ? label : `${opt.name} (Out)`}
-                              size="sm"
-                              variant={active ? 'primary' : 'secondary'}
-                              isDisabled={!opt.is_available}
-                              onClick={() => setAddonCount(g.id, opt.id, active ? 0 : 1, g.max_select, false, 1)}
-                            />
-                          );
-                        })}
+              {addonGroups.map((g) => {
+                const opts = menu.addon_options
+                  .filter((a) => a.addon_group_id === g.id && a.is_active)
+                  .sort((a, b) => a.display_order - b.display_order);
+                const pickedCount = groupSelectedCount(g.id);
+                return (
+                  <Card key={g.id} variant="muted" padding={3}>
+                    <VStack gap={2}>
+                      <HStack justify="between" vAlign="center">
+                        <Text weight="semibold" size="sm">{g.name}</Text>
+                        <Badge
+                          label={formatAddonRuleLabel(g)}
+                          variant={g.is_required && pickedCount < 1 ? 'warning' : 'neutral'}
+                        />
                       </HStack>
-                    )}
-                  </VStack>
-                </Card>
-              );
-            })}
+                      {g.allow_repeat ? (
+                        <VStack gap={1.5} width="100%">
+                          {opts.map((opt) => {
+                            const q = addonQty[opt.id] ?? 0;
+                            return (
+                              <HStack key={opt.id} justify="between" vAlign="center" width="100%">
+                                <HStack gap={1.5} vAlign="center">
+                                  <DietaryIcon type={opt.dietary_type} size="xsm" />
+                                  <Text size="sm" color={opt.is_available ? 'primary' : 'secondary'}>
+                                    {opt.name}
+                                    {opt.price_minor > 0 ? ` (+${formatINR(opt.price_minor)})` : ''}
+                                    {!opt.is_available ? ' — Unavailable' : ''}
+                                  </Text>
+                                </HStack>
+                                <HStack gap={1} vAlign="center">
+                                  <IconButton
+                                    icon={<Icon icon={Minus} size="xsm" />}
+                                    label={`Remove ${opt.name}`}
+                                    size="sm"
+                                    variant="secondary"
+                                    isDisabled={!opt.is_available || q <= 0}
+                                    onClick={() => setAddonCount(g.id, opt.id, q - 1, g.max_choices, true)}
+                                  />
+                                  <Text size="sm" weight="semibold" hasTabularNumbers>{q}</Text>
+                                  <IconButton
+                                    icon={<Icon icon={Plus} size="xsm" />}
+                                    label={`Add ${opt.name}`}
+                                    size="sm"
+                                    variant="secondary"
+                                    isDisabled={
+                                      !opt.is_available ||
+                                      q >= MAX_REPEAT_QTY ||
+                                      (g.max_choices !== null && pickedCount >= g.max_choices)
+                                    }
+                                    onClick={() => setAddonCount(g.id, opt.id, q + 1, g.max_choices, true)}
+                                  />
+                                </HStack>
+                              </HStack>
+                            );
+                          })}
+                        </VStack>
+                      ) : (
+                        <HStack gap={1.5} wrap="wrap">
+                          {opts.map((opt) => {
+                            const active = (addonQty[opt.id] ?? 0) > 0;
+                            const label = opt.price_minor > 0 ? `${opt.name} (+${formatINR(opt.price_minor)})` : opt.name;
+                            return (
+                              <Button
+                                key={opt.id}
+                                label={opt.is_available ? label : `${opt.name} (Unavailable)`}
+                                size="sm"
+                                variant={active ? 'primary' : 'secondary'}
+                                isDisabled={!opt.is_available}
+                                onClick={() => setAddonCount(g.id, opt.id, active ? 0 : 1, g.max_choices, false)}
+                              />
+                            );
+                          })}
+                        </HStack>
+                      )}
+                    </VStack>
+                  </Card>
+                );
+              })}
 
-            <VStack gap={1.5}>
-              <Text type="label" weight="medium">Cooking Instructions</Text>
-              {cookingPresets.length > 0 && (
-                <HStack gap={1.5} wrap="wrap">
-                  {cookingPresets.map((preset) => (
-                    <Button
-                      key={preset}
-                      label={preset}
-                      size="sm"
-                      variant={note.includes(preset) ? 'primary' : 'secondary'}
-                      onClick={() =>
-                        setNote((prev) =>
-                          prev.includes(preset)
-                            ? prev
-                                .split(',')
-                                .map((s) => s.trim())
-                                .filter((s) => s && s !== preset)
-                                .join(', ')
-                            : [prev.trim(), preset].filter(Boolean).join(', '),
-                        )
-                      }
-                    />
-                  ))}
-                </HStack>
-              )}
-              <TextInput
-                label="Kitchen Note"
-                isOptional
-                placeholder="e.g. Less spicy, serve together..."
-                value={note}
-                onChange={setNote}
-                width="100%"
-              />
-            </VStack>
-
-            <HStack justify="between" vAlign="center">
-              <Text weight="semibold">Quantity ({item.unit_label || 'pcs'})</Text>
-              {item.allow_decimals ? (
+              <VStack gap={1.5}>
+                <Text type="label" weight="medium">Cooking Instructions</Text>
+                {cookingPresets.length > 0 && (
+                  <HStack gap={1.5} wrap="wrap">
+                    {cookingPresets.map((preset) => (
+                      <Button
+                        key={preset}
+                        label={preset}
+                        size="sm"
+                        variant={note.includes(preset) ? 'primary' : 'secondary'}
+                        onClick={() =>
+                          setNote((prev) =>
+                            prev.includes(preset)
+                              ? prev
+                                  .split(',')
+                                  .map((s) => s.trim())
+                                  .filter((s) => s && s !== preset)
+                                  .join(', ')
+                              : [prev.trim(), preset].filter(Boolean).join(', '),
+                          )
+                        }
+                      />
+                    ))}
+                  </HStack>
+                )}
                 <TextInput
-                  label="Weight / Qty"
-                  isLabelHidden
-                  value={qtyStr}
-                  onChange={setQtyStr}
-                  width={120}
+                  label="Kitchen Note"
+                  isOptional
+                  placeholder="e.g. Less spicy, serve together..."
+                  value={note}
+                  onChange={setNote}
+                  width="100%"
                 />
-              ) : (
-                <HStack gap={2} vAlign="center">
-                  <IconButton
-                    icon={<Icon icon={Minus} size="sm" />}
-                    label="Decrease quantity"
-                    variant="secondary"
-                    size="sm"
-                    isDisabled={qtyNum <= 1}
-                    onClick={() => setQtyStr(String(Math.max(1, Math.round(qtyNum) - 1)))}
+              </VStack>
+
+              <HStack justify="between" vAlign="center">
+                <Text weight="semibold">Quantity ({item.unit_label || 'pcs'})</Text>
+                {item.allow_decimals ? (
+                  <TextInput
+                    label="Weight / Qty"
+                    isLabelHidden
+                    value={qtyStr}
+                    onChange={setQtyStr}
+                    width={120}
                   />
-                  <Text weight="bold" hasTabularNumbers>{Math.round(qtyNum)}</Text>
-                  <IconButton
-                    icon={<Icon icon={Plus} size="sm" />}
-                    label="Increase quantity"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => setQtyStr(String(Math.round(qtyNum) + 1))}
-                  />
-                </HStack>
-              )}
-            </HStack>
-          </VStack>
-        </LayoutContent>
+                ) : (
+                  <HStack gap={2} vAlign="center">
+                    <IconButton
+                      icon={<Icon icon={Minus} size="sm" />}
+                      label="Decrease quantity"
+                      variant="secondary"
+                      size="sm"
+                      isDisabled={qtyNum <= 1}
+                      onClick={() => setQtyStr(String(Math.max(1, Math.round(qtyNum) - 1)))}
+                    />
+                    <Text weight="bold" hasTabularNumbers>{Math.round(qtyNum)}</Text>
+                    <IconButton
+                      icon={<Icon icon={Plus} size="sm" />}
+                      label="Increase quantity"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => setQtyStr(String(Math.round(qtyNum) + 1))}
+                    />
+                  </HStack>
+                )}
+              </HStack>
+            </VStack>
+          </LayoutContent>
         }
         footer={
-        <LayoutFooter>
-          <HStack gap={2} justify="between" vAlign="center" width="100%">
-            <Text size="xsm" color="secondary">
-              {disabledReason ?? ''}
-            </Text>
-            <HStack gap={2} hAlign="end">
-              <Button label="Cancel" variant="secondary" onClick={onClose} />
-              <Button
-                label={`Add · ${formatINR(lineTotalMinor)}`}
-                variant="primary"
-                isDisabled={!canConfirm}
-                onClick={() =>
-                  onConfirm({
-                    variationId,
-                    openPriceMinor: item.is_open_price ? Math.max(0, openPriceParsed ?? 0) : null,
-                    qtyThousandths,
-                    modifiers: chosenModifiers,
-                    note: note.trim(),
-                  })
-                }
-              />
+          <LayoutFooter>
+            <HStack gap={2} justify="between" vAlign="center" width="100%">
+              <Text size="xsm" color="secondary">
+                {disabledReason ?? ''}
+              </Text>
+              <HStack gap={2} hAlign="end">
+                <Button label="Cancel" variant="secondary" onClick={onClose} />
+                <Button
+                  label={`Add · ${formatINR(lineTotalMinor)}`}
+                  variant="primary"
+                  isDisabled={!canConfirm}
+                  onClick={() =>
+                    onConfirm({
+                      variationId,
+                      openPriceMinor: item.is_open_price ? Math.max(0, openPriceParsed ?? 0) : null,
+                      qtyThousandths,
+                      modifiers: chosenModifiers,
+                      note: note.trim(),
+                    })
+                  }
+                />
+              </HStack>
             </HStack>
-          </HStack>
-        </LayoutFooter>
+          </LayoutFooter>
         }
       />
     </Dialog>

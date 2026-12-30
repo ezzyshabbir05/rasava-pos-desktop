@@ -431,9 +431,9 @@ impl LocalDb {
         let conn = self.conn();
         conn.query_row(
             r#"
-            SELECT COALESCE(SUM((unit_price_minor * quantity_thousandths) / 1000), 0)
+            SELECT COALESCE(SUM((unit_price_minor * quantity_thousandths + 500) / 1000), 0)
             FROM order_items
-            WHERE order_id = ?1 AND is_complimentary = 0 AND kitchen_status != 'VOID'
+            WHERE order_id = ?1 AND is_complimentary = 0 AND is_discountable = 1 AND kitchen_status != 'VOID'
             "#,
             params![order_id],
             |r| r.get(0),
@@ -451,7 +451,7 @@ impl LocalDb {
             )
             .optional()
             .ok()??;
-        Some((unit.saturating_mul(cancel_qty_th.max(0))) / 1000)
+        Some(((unit as i128 * cancel_qty_th.max(0) as i128 + 500) / 1000) as i64)
     }
 
     pub fn invoice_has_been_printed(&self, invoice_id: &str) -> Option<bool> {

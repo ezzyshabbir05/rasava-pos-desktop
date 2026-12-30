@@ -93,7 +93,7 @@ fn send_windows_raw(printer_name: &str, bytes: &[u8]) -> Result<(), String> {
     }
 
     let name_w: Vec<u16> = printer_name.encode_utf16().chain(once(0)).collect();
-    let doc_name_w: Vec<u16> = "Rasava POS".encode_utf16().chain(once(0)).collect();
+    let doc_name_w: Vec<u16> = "Rasava Orbit".encode_utf16().chain(once(0)).collect();
     let raw_w: Vec<u16> = "RAW".encode_utf16().chain(once(0)).collect();
 
     unsafe {

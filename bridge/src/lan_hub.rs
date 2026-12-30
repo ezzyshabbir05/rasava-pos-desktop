@@ -1,5 +1,6 @@
+use axum::body::to_bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
-use axum::http::{header, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -14,7 +15,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::{json_err, AppState, BridgeError};
+use crate::{json_err, AppState};
 
 const LAN_MAX_BODY_BYTES: usize = 256 * 1024;
 const PAIR_REQUEST_TTL_SECS: i64 = 120;
@@ -32,6 +33,8 @@ enum PairStatus {
 struct PendingPairEntry {
     id: String,
     device_name: String,
+    app_version: Option<String>,
+    protocol_version: Option<u32>,
     ip: String,
     match_code: String,
     poll_secret_hash: String,
@@ -51,7 +54,14 @@ impl PendingLanRequests {
         map.retain(|_, e| e.expires_at > now_ts);
     }
 
-    pub fn create(&self, device_name: &str, ip: IpAddr, now_ts: i64) -> Result<Value, &'static str> {
+    pub fn create(
+        &self,
+        device_name: &str,
+        app_version: Option<String>,
+        protocol_version: Option<u32>,
+        ip: IpAddr,
+        now_ts: i64,
+    ) -> Result<Value, &'static str> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune(&mut guard, now_ts);
 
@@ -64,12 +74,12 @@ impl PendingLanRequests {
             return Err("Too many pending pairing requests from this device. Wait for approval or try again shortly.");
         }
         if guard.len() >= PAIR_MAX_PENDING {
-            return Err("Too many pending pairing requests on the Master Station. Try again shortly.");
+            return Err("Too many pending link requests on the Host Terminal. Try again shortly.");
         }
 
         let trimmed = device_name.trim();
         let clean_name = if trimmed.is_empty() {
-            "Secondary Terminal".to_string()
+            "Node Terminal".to_string()
         } else {
             trimmed.chars().take(64).collect()
         };
@@ -83,6 +93,8 @@ impl PendingLanRequests {
             PendingPairEntry {
                 id: id.clone(),
                 device_name: clean_name.clone(),
+                app_version,
+                protocol_version,
                 ip: ip_str,
                 match_code: match_code.clone(),
                 poll_secret_hash: crate::db::sha256_hex(&poll_secret),
@@ -114,6 +126,8 @@ impl PendingLanRequests {
                 json!({
                     "id": e.id,
                     "device_name": e.device_name,
+                    "app_version": e.app_version,
+                    "protocol_version": e.protocol_version,
                     "ip": e.ip,
                     "match_code": e.match_code,
                     "created_at": e.created_at,
@@ -123,12 +137,20 @@ impl PendingLanRequests {
             .collect()
     }
 
-    pub fn take_pending_device_name(&self, id: &str, now_ts: i64) -> Option<String> {
+    pub fn take_pending_device_info(
+        &self,
+        id: &str,
+        now_ts: i64,
+    ) -> Option<(String, Option<String>, Option<u32>)> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune(&mut guard, now_ts);
         let entry = guard.get(id)?;
         if matches!(entry.status, PairStatus::Pending) {
-            Some(entry.device_name.clone())
+            Some((
+                entry.device_name.clone(),
+                entry.app_version.clone(),
+                entry.protocol_version,
+            ))
         } else {
             None
         }
@@ -195,16 +217,95 @@ impl PendingLanRequests {
     }
 }
 
+fn attach_lan_version_headers(resp: &mut Response) {
+    let h = resp.headers_mut();
+    h.insert(
+        HeaderName::from_static(crate::protocol::PROTOCOL_HEADER),
+        HeaderValue::from_str(&crate::protocol::PROTOCOL_VERSION.to_string())
+            .unwrap_or_else(|_| HeaderValue::from_static("1")),
+    );
+    h.insert(
+        HeaderName::from_static(crate::protocol::MIN_PROTOCOL_HEADER),
+        HeaderValue::from_str(&crate::protocol::MIN_LAN_PROTOCOL_VERSION.to_string())
+            .unwrap_or_else(|_| HeaderValue::from_static("1")),
+    );
+    if let Ok(hv) = HeaderValue::from_str(env!("CARGO_PKG_VERSION")) {
+        h.insert(HeaderName::from_static(crate::protocol::APP_VERSION_HEADER), hv);
+    }
+    h.insert(
+        HeaderName::from_static(crate::protocol::CLIENT_KIND_HEADER),
+        HeaderValue::from_static("master"),
+    );
+}
+
+fn lan_upgrade_required_response(msg: &str, client_proto: Option<u32>) -> Response {
+    let mut resp = (
+        StatusCode::UPGRADE_REQUIRED,
+        Json(json!({
+            "error": {
+                "code": "PROTOCOL_UPGRADE_REQUIRED",
+                "message": msg,
+                "details": {
+                    "target": "secondary",
+                    "client_protocol_version": client_proto,
+                    "protocol_version": crate::protocol::PROTOCOL_VERSION,
+                    "min_protocol_version": crate::protocol::MIN_LAN_PROTOCOL_VERSION,
+                    "master_app_version": env!("CARGO_PKG_VERSION"),
+                }
+            }
+        })),
+    )
+        .into_response();
+    attach_lan_version_headers(&mut resp);
+    resp
+}
+
 /// Authenticates every LAN POS request using `X-Lan-Token` (or `Authorization: Bearer rlan_...`),
-/// strips any spoofed `X-Bridge-Token`, and injects the server's internal bridge token so the
-/// exact same POS handlers run identically on loopback and LAN without duplicating routes.
+/// enforces `X-Rasava-Protocol`, tracks peer app versions, implements `lan_idempotency_v1`,
+/// strips any spoofed `X-Bridge-Token`, and injects the server's internal bridge token.
 async fn lan_device_auth_middleware(
     State(state): State<AppState>,
     mut req: Request,
     next: Next,
 ) -> Response {
+    let req_method = req.method().clone();
+    let req_path = req.uri().path().to_string();
     let headers = req.headers_mut();
     headers.remove("x-bridge-token");
+
+    // 1. Block Master-only routes from Secondary terminals even if they know the path
+    if matches!(
+        req_path.as_str(),
+        "/local/sync" | "/local/outbox" | "/local/outbox/flush" | "/local/backup" | "/local/unlink" | "/local/shutdown"
+    ) {
+        let mut resp = json_err(
+            StatusCode::FORBIDDEN,
+            "MASTER_ONLY_ROUTE",
+            "This operation can only be run on the Host Terminal.",
+        )
+        .into_response();
+        attach_lan_version_headers(&mut resp);
+        return resp;
+    }
+
+    // 2. Enforce minimum LAN protocol version (wiring up `check_lan_protocol_compat`)
+    let client_proto = headers
+        .get(crate::protocol::PROTOCOL_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    if let Err(msg) = crate::protocol::check_lan_protocol_compat(client_proto) {
+        return lan_upgrade_required_response(msg, client_proto);
+    }
+    let client_app_ver = headers
+        .get(crate::protocol::APP_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().chars().take(40).collect::<String>())
+        .filter(|s| !s.is_empty());
+    let idem_key = headers
+        .get(crate::protocol::IDEMPOTENCY_KEY_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().chars().take(128).collect::<String>())
+        .filter(|s| !s.is_empty());
 
     let raw_token = headers
         .get("x-lan-token")
@@ -218,33 +319,87 @@ async fn lan_device_auth_middleware(
         .unwrap_or("")
         .to_string();
 
-    if state.db.verify_lan_token(&raw_token, Utc::now().timestamp()).is_none() {
-        let (st, Json(err)) = json_err(
+    let now_ts = Utc::now().timestamp();
+    let Some((client_id, _name)) = state.db.verify_lan_token_with_meta(
+        &raw_token,
+        client_app_ver.as_deref(),
+        client_proto,
+        now_ts,
+    ) else {
+        let mut resp = json_err(
             StatusCode::UNAUTHORIZED,
             "LAN_DEVICE_REVOKED",
-            "This terminal is not authorized or was disconnected by the Master Station.",
-        );
-        return (st, Json(err)).into_response();
+            "This Node Terminal is not authorized or was disconnected by the Host Terminal.",
+        )
+        .into_response();
+        attach_lan_version_headers(&mut resp);
+        return resp;
+    };
+
+    // 3. Replay cached response for retried mutating LAN requests carrying `Idempotency-Key`
+    let is_mutation = matches!(req_method, Method::POST | Method::PUT | Method::PATCH);
+    if is_mutation && let Some(ref key) = idem_key
+        && let Some((st_code, cached_body)) = state.db.lookup_lan_idempotency(&client_id, key)
+    {
+        let status = StatusCode::from_u16(st_code).unwrap_or(StatusCode::OK);
+        let mut resp = (
+            status,
+            [(header::CONTENT_TYPE, "application/json"), (HeaderName::from_static("x-idempotent-replay"), "true")],
+            cached_body,
+        )
+            .into_response();
+        attach_lan_version_headers(&mut resp);
+        return resp;
     }
 
     if let Ok(val) = HeaderValue::from_str(&state.bridge_token) {
-        headers.insert(HeaderName::from_static("x-bridge-token"), val);
+        req.headers_mut().insert(HeaderName::from_static("x-bridge-token"), val);
     }
-    next.run(req).await
+
+    let mut resp = next.run(req).await;
+
+    // 4. Cache successful 2xx JSON mutation responses when `Idempotency-Key` is provided
+    if is_mutation && let Some(key) = idem_key && resp.status().is_success() {
+        let status = resp.status();
+        let headers_copy = resp.headers().clone();
+        if let Ok(bytes) = to_bytes(resp.into_body(), LAN_MAX_BODY_BYTES).await {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                state.db.save_lan_idempotency(
+                    &client_id,
+                    &key,
+                    req_method.as_str(),
+                    &req_path,
+                    status.as_u16(),
+                    text,
+                    now_ts,
+                );
+            }
+            let mut rebuilt = Response::new(axum::body::Body::from(bytes));
+            *rebuilt.status_mut() = status;
+            *rebuilt.headers_mut() = headers_copy;
+            attach_lan_version_headers(&mut rebuilt);
+            return rebuilt;
+        }
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
+    attach_lan_version_headers(&mut resp);
+    resp
 }
 
-async fn lan_health(State(state): State<AppState>) -> Json<Value> {
+async fn lan_health(State(state): State<AppState>) -> Response {
     let outlet_name = state.db.load_outlet().ok().flatten().map(|o| o.trade_name);
     let outlet_code = state.db.load_outlet().ok().flatten().map(|o| o.outlet_code);
     let station_code = state.db.load_identity().ok().flatten().map(|i| i.device_code);
     let port = state.lan_port.load(Ordering::Relaxed);
     let event_seq = state.event_seq.load(Ordering::Relaxed);
-    Json(json!({
+    let mut resp = Json(json!({
         "status": "ok",
         "service": "rasava-lan-hub",
         "app_version": env!("CARGO_PKG_VERSION"),
         "protocol_version": crate::protocol::PROTOCOL_VERSION,
         "min_protocol_version": crate::protocol::MIN_LAN_PROTOCOL_VERSION,
+        "schema_version": state.db.schema_version(),
         "capabilities": crate::protocol::TERMINAL_CAPABILITIES,
         "event_seq": event_seq,
         "outlet_code": outlet_code,
@@ -252,23 +407,71 @@ async fn lan_health(State(state): State<AppState>) -> Json<Value> {
         "station_code": station_code,
         "port": port,
     }))
+    .into_response();
+    attach_lan_version_headers(&mut resp);
+    resp
+}
+
+/// Sanitized status payload for paired Secondary terminals (never exposes Master's `db.path`).
+async fn lan_status(State(state): State<AppState>) -> Response {
+    let mut status = crate::build_status_payload(&state);
+    if let Some(db_obj) = status.get_mut("db").and_then(|v| v.as_object_mut()) {
+        db_obj.remove("path");
+    }
+    let mut resp = Json(status).into_response();
+    attach_lan_version_headers(&mut resp);
+    resp
 }
 
 #[derive(Debug, Deserialize)]
 struct LanPairRequestBody {
     device_name: String,
+    #[serde(default)]
+    app_version: Option<String>,
+    #[serde(default)]
+    protocol_version: Option<u32>,
 }
 
 async fn lan_pair_request(
     State(state): State<AppState>,
+    headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(req): Json<LanPairRequestBody>,
-) -> Result<Json<Value>, (StatusCode, Json<BridgeError>)> {
+) -> Response {
+    let proto = req.protocol_version.or_else(|| {
+        headers
+            .get(crate::protocol::PROTOCOL_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u32>().ok())
+    });
+    if let Err(msg) = crate::protocol::check_lan_protocol_compat(proto) {
+        return lan_upgrade_required_response(msg, proto);
+    }
+    let app_ver = req
+        .app_version
+        .or_else(|| {
+            headers
+                .get(crate::protocol::APP_VERSION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty());
+
     let now = Utc::now().timestamp();
-    let mut out = state
+    let mut out = match state
         .lan_pair_requests
-        .create(&req.device_name, addr.ip(), now)
-        .map_err(|msg| json_err(StatusCode::TOO_MANY_REQUESTS, "PAIR_RATE_LIMITED", msg))?;
+        .create(&req.device_name, app_ver, proto, addr.ip(), now)
+    {
+        Ok(v) => v,
+        Err(msg) => {
+            let mut r = json_err(StatusCode::TOO_MANY_REQUESTS, "PAIR_RATE_LIMITED", msg).into_response();
+            attach_lan_version_headers(&mut r);
+            return r;
+        }
+    };
+    out["master_app_version"] = json!(env!("CARGO_PKG_VERSION"));
+    out["master_protocol_version"] = json!(crate::protocol::PROTOCOL_VERSION);
+    out["min_protocol_version"] = json!(crate::protocol::MIN_LAN_PROTOCOL_VERSION);
     if let Some(outlet) = state.db.load_outlet().ok().flatten() {
         out["outlet_code"] = json!(outlet.outlet_code);
         out["outlet_name"] = json!(outlet.trade_name);
@@ -277,7 +480,9 @@ async fn lan_pair_request(
         out["station_code"] = json!(ident.device_code);
     }
     state.emit_local("LAN_PAIR_REQUESTED");
-    Ok(Json(out))
+    let mut resp = Json(out).into_response();
+    attach_lan_version_headers(&mut resp);
+    resp
 }
 
 #[derive(Debug, Deserialize)]
@@ -307,10 +512,12 @@ pub(crate) fn detect_lan_ip() -> String {
 /// Builds the LAN Router: public discovery + Tap-to-Approve pairing routes,
 /// plus the exact same shared POS routes mounted behind `X-Lan-Token` device auth.
 pub(crate) fn build_lan_router(state: AppState) -> Router {
-    let protected_pos = crate::shared_pos_routes().layer(middleware::from_fn_with_state(
-        state.clone(),
-        lan_device_auth_middleware,
-    ));
+    let protected_pos = crate::shared_pos_routes()
+        .route("/lan/status", get(lan_status))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            lan_device_auth_middleware,
+        ));
     Router::new()
         .route("/lan/health", get(lan_health))
         .route("/lan/pair/request", post(lan_pair_request))
@@ -403,7 +610,7 @@ mod tests {
         let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
         let now = 1_800_000_000;
 
-        let req = store.create("Counter 2", ip, now).unwrap();
+        let req = store.create("Counter 2", Some("0.1.0".into()), Some(crate::protocol::PROTOCOL_VERSION), ip, now).unwrap();
         let id = req["request_id"].as_str().unwrap();
         let secret = req["poll_secret"].as_str().unwrap();
         assert_eq!(req["match_code"].as_str().unwrap().len(), 4);
@@ -423,7 +630,7 @@ mod tests {
         assert_eq!(store.poll(id, secret, now + 4)["status"], "EXPIRED");
 
         // Reject flow
-        let req2 = store.create("Bar Tablet", ip, now + 5).unwrap();
+        let req2 = store.create("Bar Tablet", Some("0.1.0".into()), Some(crate::protocol::PROTOCOL_VERSION), ip, now + 5).unwrap();
         let id2 = req2["request_id"].as_str().unwrap();
         let secret2 = req2["poll_secret"].as_str().unwrap();
         assert!(store.mark_rejected(id2, now + 6));

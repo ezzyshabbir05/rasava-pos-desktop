@@ -81,7 +81,11 @@ export function ReservationsPage({ mode }: { mode: 'reservations' | 'waitlist' }
   async function setStatus(id: string, status: string) {
     if (!electron) return;
     const url = mode === 'reservations' ? `/local/reservations/${id}/status` : `/local/waitlist/${id}/status`;
-    await electron.bridge(url, { method: 'POST', body: { status } });
+    const res = await electron.bridge(url, { method: 'POST', body: { status } });
+    if (!res.ok) {
+      toast({ type: 'error', body: res.error?.message || 'Failed to update status.' });
+      return;
+    }
     await load();
   }
 

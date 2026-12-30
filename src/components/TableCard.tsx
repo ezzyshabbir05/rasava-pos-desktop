@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Badge } from '@astryxdesign/core/Badge';
 import { ClickableCard } from '@astryxdesign/core/ClickableCard';
 import { ContextMenu, type ContextMenuOption } from '@astryxdesign/core/ContextMenu';
 import type { DropdownMenuOption } from '@astryxdesign/core/DropdownMenu';
@@ -26,6 +27,7 @@ export interface LocalDiningTable {
   status?: NormalizedTableStatus;
   running_total_minor?: number;
   order_number?: string | null;
+  active_order_count?: number;
   guest_name?: string | null;
   guest_phone?: string | null;
   party_size?: number | null;
@@ -159,9 +161,14 @@ export function TableCard({
       >
         <HStack justify="between" vAlign="start" width="100%">
           <VStack gap={0.5}>
-            <Heading level={3} weight="bold" style={{ lineHeight: 1.15 }}>
-              {table.table_code}
-            </Heading>
+            <HStack gap={1.5} vAlign="center">
+              <Heading level={3} weight="bold" style={{ lineHeight: 1.15 }}>
+                {table.table_code}
+              </Heading>
+              {(table.active_order_count ?? 0) > 1 && (
+                <Badge label={`${table.active_order_count} checks`} variant="info" />
+              )}
+            </HStack>
             <Text
               type="supporting"
               size="xsm"

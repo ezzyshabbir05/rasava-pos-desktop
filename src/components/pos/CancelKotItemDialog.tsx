@@ -76,8 +76,8 @@ export function CancelKotItemDialog({
       <Layout
         header={
           <DialogHeader
-            title={`Cancel ${target.itemName}`}
-            subtitle="Logged to Void KOT & POS Audit Log"
+            title={`Void ${target.itemName}`}
+            subtitle="Logged to Void Prep Ticket & Audit Log"
             onOpenChange={(o) => !o && onClose()}
           />
         }

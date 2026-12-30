@@ -46,10 +46,8 @@ export function SetupRequiredScreen({
     if (!onAutoCheck) return;
     const handleFocus = () => onAutoCheck();
     window.addEventListener('focus', handleFocus);
-    const id = window.setInterval(() => onAutoCheck(), 8000);
     return () => {
       window.removeEventListener('focus', handleFocus);
-      window.clearInterval(id);
     };
   }, [onAutoCheck]);
 
@@ -72,7 +70,7 @@ export function SetupRequiredScreen({
         { label: 'Outlet setup', status: hasStaff ? 'success' : 'warning' },
       ]}
       activeStep={2}
-      footnote="Checking automatically once a staff account is added."
+      footnote="Checking automatically once a crew member login is added."
       footerStart={
         <Button
           label="Unlink This PC"
@@ -104,7 +102,7 @@ export function SetupRequiredScreen({
           <Code>{deviceCode}</Code>
         </HStack>
         <Text color="secondary">
-          {outletName} is linked. Add at least one staff account on{' '}
+          {outletName} is linked. Add at least one crew member login on{' '}
           <Link href={DASHBOARD_URL} isExternalLink>
             app.rasava.in
           </Link>{' '}
@@ -124,19 +122,19 @@ export function SetupRequiredScreen({
       <List hasDividers density="balanced" edge="flush">
         <ListItem
           align="first-line"
-          label="Master Station linked"
+          label="Host Terminal linked"
           description={`Connected to ${outletName} as ${deviceCode}`}
           startContent={<Icon icon={CheckCircle2} size="sm" color="accent" />}
           endContent={<Text type="supporting" color="secondary">Done</Text>}
         />
         <ListItem
           align="first-line"
-          label="Staff account"
+          label="Crew member login"
           description={
             <Text type="supporting" color="secondary">
               {hasStaff
-                ? `${staffCount} staff account(s) synced`
-                : 'Open Dashboard → Staff Accounts and add a Manager or Cashier login.'}
+                ? `${staffCount} crew member(s) synced`
+                : 'Open Rasava Meridian → Crew Roster and add a Manager or Cashier login.'}
             </Text>
           }
           startContent={
@@ -211,7 +209,7 @@ export function SetupLinkedScreen({
         startContent={<Icon icon={CheckCircle2} size="lg" color="accent" />}
         label={
           <Heading level={2} weight="bold">
-            Master Station linked
+            Host Terminal linked
           </Heading>
         }
         description={`This computer is connected to ${outletName} and ready for service.`}

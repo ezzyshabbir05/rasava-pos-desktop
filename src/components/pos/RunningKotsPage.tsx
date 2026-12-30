@@ -6,19 +6,29 @@ import { Divider } from '@astryxdesign/core/Divider';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Grid } from '@astryxdesign/core/Grid';
 import { Icon } from '@astryxdesign/core/Icon';
+import { IconButton } from '@astryxdesign/core/IconButton';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Heading, Text } from '@astryxdesign/core/Text';
-import { Flame } from '../icons.tsx';
+import { useToast } from '@astryxdesign/core/Toast';
+import { Flame, Printer } from '../icons.tsx';
 import { formatQty, type KotRecord } from '../../lib/pos-types.ts';
 import { formatElapsedFromUnix, getChannelLabel, getKotStatusDisplay } from '../../lib/presenters.ts';
 
 type KotFilter = 'active' | 'PENDING' | 'PREPARING' | 'READY' | 'SERVED';
 
-export function RunningKotsPage({ onChanged }: { onChanged: () => void }) {
+export function RunningKotsPage({
+  kitchenStations = [],
+  onChanged,
+}: {
+  kitchenStations?: Array<{ id: string; code: string; name: string }>;
+  onChanged: () => void;
+}) {
+  const toast = useToast();
   const electron = window.rasavaElectron;
   const [kots, setKots] = useState<KotRecord[]>([]);
   const [filter, setFilter] = useState<KotFilter>('active');
+  const [stationFilter, setStationFilter] = useState<string>('ALL');
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const load = useCallback(async () => {
@@ -29,7 +39,11 @@ export function RunningKotsPage({ onChanged }: { onChanged: () => void }) {
 
   useEffect(() => {
     void load();
-  }, [load]);
+    if (!electron) return;
+    return electron.onRealtimeEvent((ev) => {
+      if (ev.type === 'POS_UPDATED' || ev.type === 'SYNCED') void load();
+    });
+  }, [electron, load]);
 
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 30_000);
@@ -42,37 +56,83 @@ export function RunningKotsPage({ onChanged }: { onChanged: () => void }) {
       method: 'POST',
       body: { status: nextStatus },
     });
+    if (!res.ok) {
+      toast({ type: 'error', body: res.error?.message || 'Could not update KOT status.' });
+      return;
+    }
+    await load();
+    onChanged();
+  }
+
+  async function reprintKot(kotId: string, kotNumber: string) {
+    if (!electron) return;
+    const res = await electron.bridge(`/local/kitchen_order_tickets/${kotId}/reprint`, {
+      method: 'POST',
+    });
     if (res.ok) {
+      toast({ type: 'info', body: `Reprinted prep ticket ${kotNumber}.` });
       await load();
       onChanged();
+    } else {
+      toast({ type: 'error', body: res.error?.message || 'Could not reprint prep ticket' });
     }
   }
 
   const nonVoid = useMemo(() => kots.filter((k) => k.kot_type !== 'VOID'), [kots]);
-  const filtered = useMemo(() => {
-    if (filter === 'active') return nonVoid.filter((k) => k.kitchen_status !== 'SERVED');
-    return nonVoid.filter((k) => k.kitchen_status === filter);
-  }, [filter, nonVoid]);
+  const stationOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of kitchenStations) {
+      if (s.code) map.set(s.code.toUpperCase(), s.name || s.code.toUpperCase());
+    }
+    for (const k of nonVoid) {
+      const code = (k.station_code || 'KITCHEN').toUpperCase();
+      if (!map.has(code)) map.set(code, code);
+    }
+    return Array.from(map.entries()).map(([code, name]) => ({ code, name }));
+  }, [kitchenStations, nonVoid]);
 
-  const activeCount = nonVoid.filter((k) => k.kitchen_status !== 'SERVED').length;
-  const pendingCount = nonVoid.filter((k) => k.kitchen_status === 'PENDING').length;
-  const prepCount = nonVoid.filter((k) => k.kitchen_status === 'PREPARING').length;
-  const readyCount = nonVoid.filter((k) => k.kitchen_status === 'READY').length;
+  const stationScoped = useMemo(
+    () =>
+      stationFilter === 'ALL'
+        ? nonVoid
+        : nonVoid.filter((k) => (k.station_code || 'KITCHEN').toUpperCase() === stationFilter),
+    [nonVoid, stationFilter],
+  );
+  const filtered = useMemo(() => {
+    if (filter === 'active') return stationScoped.filter((k) => k.kitchen_status !== 'SERVED');
+    return stationScoped.filter((k) => k.kitchen_status === filter);
+  }, [filter, stationScoped]);
+
+  const activeCount = stationScoped.filter((k) => k.kitchen_status !== 'SERVED').length;
+  const pendingCount = stationScoped.filter((k) => k.kitchen_status === 'PENDING').length;
+  const prepCount = stationScoped.filter((k) => k.kitchen_status === 'PREPARING').length;
+  const readyCount = stationScoped.filter((k) => k.kitchen_status === 'READY').length;
 
   return (
     <VStack gap={4}>
-      <SegmentedControl label="KOT status" value={filter} onChange={(v) => setFilter(v as KotFilter)}>
-        <SegmentedControlItem label={`Active (${activeCount})`} value="active" />
-        <SegmentedControlItem label={`Pending (${pendingCount})`} value="PENDING" />
-        <SegmentedControlItem label={`Preparing (${prepCount})`} value="PREPARING" />
-        <SegmentedControlItem label={`Ready (${readyCount})`} value="READY" />
-        <SegmentedControlItem label="Served" value="SERVED" />
-      </SegmentedControl>
+      <HStack justify="between" vAlign="center" wrap="wrap" gap={3}>
+        <SegmentedControl label="Prep ticket status" value={filter} onChange={(v) => setFilter(v as KotFilter)}>
+          <SegmentedControlItem label={`Active (${activeCount})`} value="active" />
+          <SegmentedControlItem label={`Pending (${pendingCount})`} value="PENDING" />
+          <SegmentedControlItem label={`Preparing (${prepCount})`} value="PREPARING" />
+          <SegmentedControlItem label={`Ready (${readyCount})`} value="READY" />
+          <SegmentedControlItem label="Served" value="SERVED" />
+        </SegmentedControl>
+
+        {stationOptions.length > 1 && (
+          <SegmentedControl label="Prep station" value={stationFilter} onChange={setStationFilter} size="sm">
+            <SegmentedControlItem label="All Stations" value="ALL" />
+            {stationOptions.map((st) => (
+              <SegmentedControlItem key={st.code} label={st.name} value={st.code} />
+            ))}
+          </SegmentedControl>
+        )}
+      </HStack>
 
       {filtered.length === 0 ? (
         <EmptyState
-          title="Kitchen Queue Clear"
-          description="Active KOTs appear here as soon as you fire orders from Dining Tables or Orders."
+          title="Kitchen Pass Clear"
+          description="Active prep tickets appear here as soon as dishes are fired from Floor Matrix or Checks & Invoices."
           icon={<Icon icon={Flame} size="lg" />}
         />
       ) : (
@@ -86,13 +146,25 @@ export function RunningKotsPage({ onChanged }: { onChanged: () => void }) {
                   <VStack gap={2}>
                     <HStack justify="between" vAlign="start" gap={2}>
                       <VStack gap={0.5}>
-                        <Heading level={5}>{k.kot_number}</Heading>
+                        <HStack gap={1.5} vAlign="center">
+                          <Heading level={5}>{k.kot_number}</Heading>
+                          <Badge label={k.station_code || 'KITCHEN'} variant="neutral" />
+                        </HStack>
                         <Text type="supporting" size="xsm" color="secondary">
                           {k.table_code ? `Table ${k.table_code}` : getChannelLabel(k.order_channel_code ?? 'TAKEAWAY')}
                           {elapsed ? ` · ${elapsed} ago` : ''}
                         </Text>
                       </VStack>
-                      <Badge label={st.label} variant={st.variant} />
+                      <HStack gap={1} vAlign="center">
+                        <IconButton
+                          icon={<Icon icon={Printer} size="xsm" />}
+                          label={`Reprint ${k.kot_number}`}
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => void reprintKot(k.id, k.kot_number)}
+                        />
+                        <Badge label={st.label} variant={st.variant} />
+                      </HStack>
                     </HStack>
 
                     <Divider />

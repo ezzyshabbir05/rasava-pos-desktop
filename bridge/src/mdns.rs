@@ -173,7 +173,7 @@ impl MdnsManager {
                     let props = resolved.get_properties();
                     let outlet_name = props
                         .get_property_val_str("outlet_name")
-                        .unwrap_or("Rasava Master Station")
+                        .unwrap_or("Rasava Host Terminal")
                         .to_string();
                     let outlet_code = props
                         .get_property_val_str("outlet_code")
@@ -259,6 +259,8 @@ fn build_txt_properties(outlet_code: &str, outlet_name: &str, station_code: &str
         ("outlet_name", outlet_name.trim().chars().take(120).collect()),
         ("station_code", station_code.trim().to_string()),
         ("ver", env!("CARGO_PKG_VERSION").to_string()),
+        ("proto", crate::protocol::PROTOCOL_VERSION.to_string()),
+        ("min_proto", crate::protocol::MIN_LAN_PROTOCOL_VERSION.to_string()),
     ]
 }
 
@@ -295,9 +297,12 @@ mod tests {
     #[test]
     fn txt_properties_contain_only_public_metadata() {
         let props = build_txt_properties("OUT-1", "Rasava Main", "STN-01");
-        assert_eq!(props.len(), 4);
+        assert_eq!(props.len(), 6);
         assert!(props.iter().any(|(k, v)| *k == "outlet_code" && v == "OUT-1"));
         assert!(props.iter().any(|(k, v)| *k == "outlet_name" && v == "Rasava Main"));
         assert!(props.iter().any(|(k, v)| *k == "station_code" && v == "STN-01"));
+        assert!(props.iter().any(|(k, _)| *k == "ver"));
+        assert!(props.iter().any(|(k, _)| *k == "proto"));
+        assert!(props.iter().any(|(k, _)| *k == "min_proto"));
     }
 }

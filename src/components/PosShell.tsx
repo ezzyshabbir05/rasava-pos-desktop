@@ -83,6 +83,9 @@ export interface PosShellProps {
   runningKotsCount?: number;
   failedPrintJobsCount?: number;
   appUpdateStatus?: string;
+  appUpdateLatestVersion?: string;
+  appUpdateDownloadUrl?: string;
+  onCheckUpdate?: () => void;
   onRetryPrintJobs?: () => void;
   onDismissPrintJobs?: () => void;
   onSelectRoute: (route: WorkspaceRouteId) => void;
@@ -331,6 +334,9 @@ export function PosShell({
   runningKotsCount = 0,
   failedPrintJobsCount = 0,
   appUpdateStatus = 'OK',
+  appUpdateLatestVersion,
+  appUpdateDownloadUrl,
+  onCheckUpdate,
   onRetryPrintJobs,
   onDismissPrintJobs,
   onSelectRoute,
@@ -399,7 +405,7 @@ export function PosShell({
                 status="error"
                 container="section"
                 title="Sync issue"
-                description={lastSyncError || 'Unable to sync with Rasava Cloud right now.'}
+                description={lastSyncError || 'Unable to sync with Rasava Meridian right now.'}
                 endContent={
                   <Button label="Retry" size="sm" variant="secondary" isLoading={syncBusy} clickAction={onSyncNow} />
                 }
@@ -440,8 +446,33 @@ export function PosShell({
               <Banner
                 status={appUpdateStatus === 'REQUIRED' ? 'error' : 'info'}
                 container="section"
-                title={appUpdateStatus === 'REQUIRED' ? 'Update required' : 'Update available'}
-                description="Install the latest version to stay up to date."
+                title={
+                  appUpdateStatus === 'REQUIRED'
+                    ? `Update required${appUpdateLatestVersion ? ` (v${appUpdateLatestVersion})` : ''}`
+                    : `Update available${appUpdateLatestVersion ? ` (v${appUpdateLatestVersion})` : ''}`
+                }
+                description={
+                  appUpdateStatus === 'REQUIRED'
+                    ? 'Please update soon to keep cloud sync and new features working smoothly.'
+                    : 'A newer version of Rasava Orbit is ready.'
+                }
+                endContent={
+                  onCheckUpdate || appUpdateDownloadUrl ? (
+                    <HStack gap={1.5}>
+                      {onCheckUpdate && (
+                        <Button label="Update" size="sm" variant="secondary" clickAction={onCheckUpdate} />
+                      )}
+                      {appUpdateDownloadUrl && (
+                        <Button
+                          label="Download"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => window.open(appUpdateDownloadUrl, '_blank', 'noopener,noreferrer')}
+                        />
+                      )}
+                    </HStack>
+                  ) : undefined
+                }
               />
             )}
           </VStack>

@@ -89,7 +89,7 @@ pub(crate) async fn local_staff_login(
         return Err(json_err(
             StatusCode::UNAUTHORIZED,
             "NO_STAFF_SYNCED",
-            "No staff accounts are synced on this station yet. Re-sync or check your outlet staff list.",
+            "No crew accounts are synced on this Host Terminal yet. Re-sync or check your Crew Roster.",
         ));
     }
     match state.db.login_staff_password(username, &req.password, now) {

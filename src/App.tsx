@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertDialog } from '@astryxdesign/core/AlertDialog';
+import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Center } from '@astryxdesign/core/Center';
+import { ClickableCard } from '@astryxdesign/core/ClickableCard';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { useToast } from '@astryxdesign/core/Toast';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
-import { HStack, Layout, LayoutContent, LayoutFooter } from '@astryxdesign/core/Layout';
+import { HStack, Layout, LayoutContent, LayoutFooter, VStack } from '@astryxdesign/core/Layout';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { LoginBackground } from './components/LoginBackground.tsx';
 import { LogoLoading } from './components/LogoLoading.tsx';
@@ -37,6 +39,7 @@ import type {
 } from './lib/bridge-types.ts';
 import {
   EMPTY_LOCAL_MENU,
+  formatINR,
   makeDraftOrder,
   type CustomerDto,
   type LocalMenuPayload,
@@ -44,6 +47,7 @@ import {
   type PosOverviewState,
   type TableSession,
 } from './lib/pos-types.ts';
+import { getOrderStatusDisplay } from './lib/presenters.ts';
 import { formatUnixIST } from './lib/format.ts';
 import {
   firstAllowedRoute,
@@ -54,15 +58,15 @@ import {
 import type { BridgeLifecycleState, DesktopSettings, SecondaryTerminalConfig } from './vite-env.d.ts';
 
 const ROUTE_TITLES: Record<WorkspaceRouteId, string> = {
-  tables: 'Tables',
-  orders: 'Orders',
-  kots: 'Kitchen Tickets',
-  customers: 'Customers',
-  reservations: 'Reservations',
-  waitlist: 'Waitlist',
-  menu: 'Menu',
-  reports: 'Reports',
-  settings: 'Settings',
+  tables: 'Floor Matrix',
+  orders: 'Checks & Invoices',
+  kots: 'Kitchen Pass',
+  customers: 'Guest Directory',
+  reservations: 'Table Bookings',
+  waitlist: 'Wait Queue',
+  menu: 'Menu Studio',
+  reports: 'Revenue Insights',
+  settings: 'Terminal Setup',
 };
 
 const EMPTY_POS_STATE: PosOverviewState = {
@@ -105,7 +109,12 @@ export default function App() {
   const [posState, setPosState] = useState<PosOverviewState>(EMPTY_POS_STATE);
   const [customers, setCustomers] = useState<CustomerDto[]>([]);
   const [activeOrder, setActiveOrder] = useState<OrderDetail | null>(null);
+  const activeOrderIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    activeOrderIdRef.current = activeOrder?.id ?? null;
+  }, [activeOrder?.id]);
   const [seatDialogTable, setSeatDialogTable] = useState<LocalDiningTable | null>(null);
+  const [pickOrderTable, setPickOrderTable] = useState<LocalDiningTable | null>(null);
   const [failedPrintJobs, setFailedPrintJobs] = useState(0);
   const [staffSession, setStaffSession] = useState<StaffSession | null>(null);
   const [route, setRoute] = useState<WorkspaceRouteId>('tables');
@@ -142,20 +151,21 @@ export default function App() {
     if (res.ok && res.data) {
       setStatus(res.data);
       if (res.data.paired) {
+        const hasStaff = Boolean(readStaffSessionToken());
         const [cfgRes, menuRes, floorRes, posRes, custRes, pjRes] = await Promise.all([
           electron.bridge<LocalConfig>('/local/config'),
           electron.bridge<LocalMenuPayload>('/local/menu'),
           electron.bridge<LocalFloorplanPayload>('/local/floorplan'),
-          electron.bridge<PosOverviewState>('/local/pos/state'),
-          electron.bridge<{ customers: CustomerDto[] }>('/local/customers'),
-          electron.bridge<{ failed_count: number }>('/local/print-jobs'),
+          hasStaff ? electron.bridge<PosOverviewState>('/local/pos/state') : Promise.resolve(null),
+          hasStaff ? electron.bridge<{ customers: CustomerDto[] }>('/local/customers') : Promise.resolve(null),
+          hasStaff ? electron.bridge<{ failed_count: number }>('/local/print-jobs') : Promise.resolve(null),
         ]);
         if (cfgRes.ok && cfgRes.data) setConfig(cfgRes.data);
         if (menuRes.ok && menuRes.data) setMenu(menuRes.data);
         if (floorRes.ok && floorRes.data) setFloorplan(floorRes.data);
-        if (posRes.ok && posRes.data) setPosState(posRes.data);
-        if (custRes.ok && custRes.data) setCustomers(custRes.data.customers);
-        if (pjRes.ok && pjRes.data) setFailedPrintJobs(pjRes.data.failed_count);
+        if (posRes?.ok && posRes.data) setPosState(posRes.data);
+        if (custRes?.ok && custRes.data) setCustomers(custRes.data.customers);
+        if (pjRes?.ok && pjRes.data) setFailedPrintJobs(pjRes.data.failed_count);
       }
     }
   }, [electron]);
@@ -205,12 +215,32 @@ export default function App() {
       if (next === 'ready') void loadAll();
     });
     const unsubRt = electron.onRealtimeEvent((ev) => {
-      void loadAll();
+      if (ev.type === 'OUTBOX_UPDATED' || ev.type === 'PRINT_QUEUE_UPDATED') {
+        if (ev.type === 'PRINT_QUEUE_UPDATED' && readStaffSessionToken()) {
+          void electron.bridge<{ failed_count: number }>('/local/print-jobs').then((r) => {
+            if (r.ok && r.data) setFailedPrintJobs(r.data.failed_count);
+          });
+        }
+        return;
+      }
+      if (ev.type !== 'CLOCK_SKEW') {
+        void loadAll();
+      }
+      if (ev.type === 'POS_UPDATED' || ev.type === 'SYNCED') {
+        const oid = activeOrderIdRef.current;
+        if (oid) {
+          void electron.bridge<OrderDetail>(`/local/orders/${oid}`).then((r) => {
+            if (r.ok && r.data && activeOrderIdRef.current === r.data.id) {
+              setActiveOrder(r.data);
+            }
+          });
+        }
+      }
       if (ev.type === 'STATION_REVOKED') {
         saveStaffSessionToken(null);
         setStaffSession(null);
         setActiveOrder(null);
-        toast({ type: 'error', body: 'This Master Station was revoked or transferred.' });
+        toast({ type: 'error', body: 'This Host Terminal was revoked or transferred.' });
       }
       if (ev.type === 'LAN_DEVICE_REVOKED') {
         saveStaffSessionToken(null);
@@ -218,7 +248,7 @@ export default function App() {
         setActiveOrder(null);
         setSecondaryMaster(null);
         setStatus(null);
-        toast({ type: 'error', body: 'This terminal was disconnected by the Master Station.' });
+        toast({ type: 'error', body: 'This Node Terminal was disconnected by the Host Terminal.' });
       }
       if (ev.type === 'LAN_PAIR_REQUESTED' && !secondaryMaster) {
         void electron
@@ -253,16 +283,24 @@ export default function App() {
         }
       }
     });
+    const unsubVer = electron.onVersionMismatch?.((ev) => {
+      toast({
+        type: 'error',
+        body: ev.message || 'An app update is required for compatibility.',
+      });
+    });
     const handleOnline = () => {
+      if (secondaryMaster) return;
       void electron.bridge<LocalStatus>('/local/sync', { method: 'POST' }).then(() => loadAll());
     };
     window.addEventListener('online', handleOnline);
     return () => {
       unsub();
       unsubRt();
+      unsubVer?.();
       window.removeEventListener('online', handleOnline);
     };
-  }, [electron, loadAll, toast]);
+  }, [electron, loadAll, secondaryMaster, toast]);
 
   const handleStartPairing = useCallback(async () => {
     if (!electron) return;
@@ -285,14 +323,14 @@ export default function App() {
       }
       if (!res.ok || !res.data) {
         setPairingSession(null);
-        setPairError(res.error?.message || 'Could not reach Rasava Cloud to generate a link code.');
+        setPairError(res.error?.message || 'Could not reach Rasava Meridian to generate a link code.');
         return;
       }
       setPairingSession(res.data);
     } catch {
       if (seq === pairReqSeqRef.current) {
         setPairingSession(null);
-        setPairError('Could not reach Rasava Cloud. Check your internet connection and try again.');
+        setPairError('Could not reach Rasava Meridian. Check your internet connection and try again.');
       }
     } finally {
       if (seq === pairReqSeqRef.current) {
@@ -321,7 +359,7 @@ export default function App() {
       });
       if (seq !== pairReqSeqRef.current) return;
       if (!res.ok || !res.data) {
-        setPollError(res.error?.message || 'Unable to reach Rasava Cloud. Retrying automatically…');
+        setPollError(res.error?.message || 'Unable to reach Rasava Meridian. Retrying automatically…');
         return;
       }
       setPollError(null);
@@ -333,11 +371,11 @@ export default function App() {
         await loadAll();
         toast({
           type: 'info',
-          body: `Linked as ${res.data.device?.device_code || 'Master Station'}`,
+          body: `Linked as ${res.data.device?.device_code || 'Host Terminal'}`,
         });
       } else if (res.data.status === 'REJECTED') {
         setPairingSession(null);
-        setPairError(res.data.reason || 'Link request was declined in Rasava Cloud.');
+        setPairError(res.data.reason || 'Link request was declined in Rasava Meridian.');
       } else if (res.data.status === 'EXPIRED') {
         setPairingExpired(true);
         setPollError(null);
@@ -354,7 +392,7 @@ export default function App() {
     saveStaffSessionToken(null);
     setStaffSession(null);
     setActiveOrder(null);
-    toast({ type: 'info', body: `Connected to Master Station as ${sec.deviceName}.` });
+    toast({ type: 'info', body: `Connected to Host Terminal as ${sec.deviceName}.` });
     void loadAll();
   }
 
@@ -366,7 +404,7 @@ export default function App() {
     setActiveOrder(null);
     setSecondaryMaster(null);
     setStatus(null);
-    toast({ type: 'info', body: 'Disconnected from Master Station.' });
+    toast({ type: 'info', body: 'Disconnected from Host Terminal.' });
   }
 
   async function handleApprovePendingLan(approve: boolean) {
@@ -416,7 +454,7 @@ export default function App() {
       await loadAll();
       toast({
         type: res.data.online === false ? 'error' : 'info',
-        body: res.data.sync_message || 'Synced with Rasava Cloud',
+        body: res.data.sync_message || 'Synced with Rasava Meridian',
       });
     } finally {
       setSyncBusy(false);
@@ -491,11 +529,15 @@ export default function App() {
   }
 
   async function handleSelectTable(table: LocalDiningTable) {
-    const activeOrd = posState.orders.find(
+    const activeOrds = posState.orders.filter(
       (o) => o.table_id === table.id && ['OPEN', 'BILLED', 'HOLD'].includes(o.status),
     );
-    if (activeOrd) {
-      await handleOpenOrder(activeOrd.id);
+    if (activeOrds.length > 1) {
+      setPickOrderTable(table);
+      return;
+    }
+    if (activeOrds.length === 1) {
+      await handleOpenOrder(activeOrds[0]!.id);
       return;
     }
     const existingSession = posState.table_sessions.find((s) => s.table_id === table.id);
@@ -554,7 +596,7 @@ export default function App() {
     return (
       <Center axis="both" height="100%">
         <Card padding={6}>
-          <Heading level={4}>Rasava POS</Heading>
+          <Heading level={4}>Rasava Orbit</Heading>
           <Text color="secondary">Open this screen from the installed desktop application.</Text>
         </Card>
       </Center>
@@ -595,7 +637,7 @@ export default function App() {
         <Center axis="both" height="100%">
           <Card padding={6}>
             <HStack gap={3} vAlign="center">
-              <LogoLoading label={`Connecting to ${secondaryMaster?.outletName || 'Master Station'}...`} />
+              <LogoLoading label={`Connecting to ${secondaryMaster?.outletName || 'Host Terminal'}...`} />
               <Button
                 label="Disconnect"
                 variant="secondary"
@@ -631,7 +673,7 @@ export default function App() {
         header={
           <DialogHeader
             title="Unlink while offline?"
-            subtitle="Rasava Cloud could not be reached to release this computer cleanly."
+            subtitle="Rasava Meridian could not be reached to release this computer cleanly."
             onOpenChange={(open) => {
               setConfirmUnlink(open);
               if (!open) setUnlinkNeedsForce(null);
@@ -716,6 +758,7 @@ export default function App() {
           setStaffSession(sess);
           setActiveOrder(null);
           setRoute(firstAllowedRoute(sess) ?? 'tables');
+          void loadAll();
         }}
       />
     );
@@ -742,6 +785,27 @@ export default function App() {
       runningKotsCount={posState.running_kots_count}
       failedPrintJobsCount={failedPrintJobs}
       appUpdateStatus={status.app_update?.status ?? 'OK'}
+      appUpdateLatestVersion={status.app_update?.latest_version}
+      appUpdateDownloadUrl={status.app_update?.download_url}
+      onCheckUpdate={async () => {
+        const res = await electron.checkForUpdates?.();
+        if (!res) return;
+        if (res.status === 'AVAILABLE') {
+          toast({ type: 'info', body: `Downloading update v${res.latestVersion}…` });
+          const dl = await electron.downloadUpdate?.();
+          if (dl?.ok) {
+            await electron.installUpdate?.();
+          } else {
+            toast({ type: 'error', body: dl?.error || 'Could not download update.' });
+          }
+        } else if (res.status === 'DEV_MODE') {
+          toast({ type: 'info', body: `Running dev build v${res.currentVersion}` });
+        } else if (res.status === 'UP_TO_DATE') {
+          toast({ type: 'info', body: `Up to date (v${res.currentVersion})` });
+        } else {
+          toast({ type: 'error', body: res.error || 'Update check unavailable.' });
+        }
+      }}
       onRetryPrintJobs={async () => {
         await electron.bridge('/local/print-jobs/retry', { method: 'POST' });
         void loadAll();
@@ -776,6 +840,7 @@ export default function App() {
           allOrders={posState.orders}
           customers={customers}
           paymentMethods={config?.payment_methods}
+          discounts={config?.discounts}
           cookingPresets={(config?.cooking_instructions ?? []).map((p) => p.text)}
           actorName={actorName}
           outletName={outlet.trade_name}
@@ -848,7 +913,12 @@ export default function App() {
               />
             )}
 
-            {route === 'kots' && <RunningKotsPage onChanged={() => void loadAll()} />}
+            {route === 'kots' && (
+              <RunningKotsPage
+                kitchenStations={config?.kitchen_stations ?? []}
+                onChanged={() => void loadAll()}
+              />
+            )}
             {route === 'customers' && (
               <CustomersPage
                 customers={customers}
@@ -861,6 +931,7 @@ export default function App() {
             {route === 'menu' && (
               <MenuPage
                 menu={menu}
+                actorName={actorName}
                 onToggleAvailability={async (itemId, nextAvail, autoTurnOnAt) => {
                   const res = await electron.bridge<{ synced_cloud: boolean }>(
                     `/local/menu/${itemId}/availability`,
@@ -912,6 +983,72 @@ export default function App() {
           toast({ type: 'info', body: 'Table released.' });
         }}
       />
+
+      <Dialog
+        isOpen={Boolean(pickOrderTable)}
+        onOpenChange={(open) => !open && setPickOrderTable(null)}
+        width={420}
+        purpose="form"
+      >
+        <Layout
+          header={
+            <DialogHeader
+              title={pickOrderTable ? `Table ${pickOrderTable.table_code} — Active Orders` : 'Active Orders'}
+              subtitle="Select a bill to open."
+              onOpenChange={(open) => !open && setPickOrderTable(null)}
+            />
+          }
+          content={
+            <LayoutContent>
+              <VStack gap={2} width="100%">
+                {pickOrderTable &&
+                  posState.orders
+                    .filter((o) => o.table_id === pickOrderTable.id && ['OPEN', 'BILLED', 'HOLD'].includes(o.status))
+                    .map((ord) => {
+                      const st = getOrderStatusDisplay(ord.status);
+                      return (
+                        <ClickableCard
+                          key={ord.id}
+                          label={`Open ${ord.order_number}`}
+                          padding={3}
+                          width="100%"
+                          variant="muted"
+                          elevation="none"
+                          onClick={() => {
+                            setPickOrderTable(null);
+                            void handleOpenOrder(ord.id);
+                          }}
+                        >
+                          <HStack justify="between" vAlign="center" width="100%">
+                            <VStack gap={0.5}>
+                              <HStack gap={1.5} vAlign="center">
+                                <Text weight="semibold" size="sm">{ord.order_number}</Text>
+                                {ord.parent_order_id && <Badge label="Split" variant="neutral" />}
+                                <Badge label={st.label} variant={st.variant} />
+                              </HStack>
+                              <Text type="supporting" size="xsm" color="secondary">
+                                {ord.guest_name || 'Walk-in guest'}
+                              </Text>
+                            </VStack>
+                            <Text weight="bold" size="sm" hasTabularNumbers>
+                              {formatINR(ord.subtotal_minor)}
+                            </Text>
+                          </HStack>
+                        </ClickableCard>
+                      );
+                    })}
+              </VStack>
+            </LayoutContent>
+          }
+          footer={
+            <LayoutFooter>
+              <HStack gap={2} hAlign="end">
+                <Button label="Cancel" variant="secondary" onClick={() => setPickOrderTable(null)} />
+              </HStack>
+            </LayoutFooter>
+          }
+        />
+      </Dialog>
 
       {!isSecondary && unlinkDialog}
 

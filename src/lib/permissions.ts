@@ -18,6 +18,7 @@ export type PermissionCode =
   | 'pos.reprint'
   | 'pos.reopen'
   | 'pos.discount'
+  | 'pos.waive_charge'
   | 'pos.comp'
   | 'pos.void_item'
   | 'pos.cancel_bill'
@@ -52,21 +53,21 @@ export interface RouteNavMeta {
 }
 
 export const NAV_GROUP_LABELS: Record<Exclude<NavGroupId, 'system'>, string> = {
-  floor: 'Operations',
-  guests: 'Guests',
-  backoffice: 'Management',
+  floor: 'Service Floor',
+  guests: 'Hospitality',
+  backoffice: 'Back Office',
 };
 
 export const ROUTE_MANIFEST: RouteNavMeta[] = [
-  { id: 'tables', title: 'Tables', group: 'floor', requiredAnyPermissions: ['pos.order'] },
-  { id: 'orders', title: 'Orders', group: 'floor', requiredAnyPermissions: ['pos.order', 'pos.settle'] },
-  { id: 'kots', title: 'Kitchen Tickets', group: 'floor', requiredAnyPermissions: ['kds.manage'] },
-  { id: 'customers', title: 'Customers', group: 'guests', requiredAnyPermissions: ['customers.manage'] },
-  { id: 'reservations', title: 'Reservations', group: 'guests', requiredAnyPermissions: ['reservations.manage'] },
-  { id: 'waitlist', title: 'Waitlist', group: 'guests', requiredAnyPermissions: ['reservations.manage'] },
-  { id: 'menu', title: 'Menu', group: 'backoffice', requiredAnyPermissions: ['menu.manage', 'pos.order'] },
-  { id: 'reports', title: 'Reports', group: 'backoffice', requiredAnyPermissions: ['reports.view'] },
-  { id: 'settings', title: 'Settings', group: 'system', requiredAnyPermissions: ['settings.manage'], showInSidebar: false },
+  { id: 'tables', title: 'Floor Matrix', group: 'floor', requiredAnyPermissions: ['pos.order'] },
+  { id: 'orders', title: 'Checks & Invoices', group: 'floor', requiredAnyPermissions: ['pos.order', 'pos.settle'] },
+  { id: 'kots', title: 'Kitchen Pass', group: 'floor', requiredAnyPermissions: ['kds.manage'] },
+  { id: 'customers', title: 'Guest Directory', group: 'guests', requiredAnyPermissions: ['customers.manage'] },
+  { id: 'reservations', title: 'Table Bookings', group: 'guests', requiredAnyPermissions: ['reservations.manage'] },
+  { id: 'waitlist', title: 'Wait Queue', group: 'guests', requiredAnyPermissions: ['reservations.manage'] },
+  { id: 'menu', title: 'Menu Studio', group: 'backoffice', requiredAnyPermissions: ['menu.manage', 'pos.order'] },
+  { id: 'reports', title: 'Revenue Insights', group: 'backoffice', requiredAnyPermissions: ['reports.view'] },
+  { id: 'settings', title: 'Terminal Setup', group: 'system', requiredAnyPermissions: ['settings.manage'], showInSidebar: false },
 ];
 
 export function hasPermission(

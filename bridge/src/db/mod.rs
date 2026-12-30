@@ -1,6 +1,7 @@
 mod catalog;
 mod identity;
 pub(crate) mod inventory;
+pub(crate) mod migrations;
 pub(crate) mod ops;
 pub(crate) mod pos;
 mod staff;
@@ -59,178 +60,38 @@ pub struct LocalDb {
     conn: Mutex<Connection>,
 }
 
-fn sqlite_table_exists(conn: &Connection, table: &str) -> Result<bool> {
-    let exists: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-        params![table],
-        |r| r.get(0),
-    )?;
-    Ok(exists > 0)
-}
-
-fn sqlite_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-    for col in rows {
-        if col? == column {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Idempotent upgrade for existing local POS SQLite databases created before
-/// flat 1-level categories, template removal, and dish-only inline add-ons.
-fn migrate_legacy_menu_schema(conn: &Connection) -> Result<()> {
-    let needs_cat_rebuild = sqlite_table_exists(conn, "menu_categories")?
-        && sqlite_has_column(conn, "menu_categories", "parent_id")?;
-    let needs_var_rebuild = sqlite_table_exists(conn, "menu_item_variations")?
-        && (sqlite_has_column(conn, "menu_item_variations", "variation_template_id")?
-            || sqlite_has_column(conn, "menu_item_variations", "addon_mode")?);
-    let needs_addon_rebuild = sqlite_table_exists(conn, "addon_groups")?
-        && (!sqlite_has_column(conn, "addon_groups", "menu_item_id")?
-            || !sqlite_has_column(conn, "addon_groups", "menu_item_variation_id")?);
-    let needs_item_alter = sqlite_table_exists(conn, "menu_items")?
-        && !sqlite_has_column(conn, "menu_items", "has_variation_addons")?;
-    let has_legacy_tpl = sqlite_table_exists(conn, "variation_templates")?
-        || sqlite_table_exists(conn, "variation_template_options")?;
-    let has_legacy_joins = sqlite_table_exists(conn, "menu_item_addon_groups")?
-        || sqlite_table_exists(conn, "menu_item_variation_addon_groups")?;
-
-    if !needs_cat_rebuild && !needs_var_rebuild && !needs_addon_rebuild && !needs_item_alter && !has_legacy_tpl && !has_legacy_joins {
-        return Ok(());
-    }
-
-    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
-    let result = (|| -> Result<()> {
-        let tx = conn.unchecked_transaction()?;
-
-        if needs_item_alter {
-            tx.execute_batch(
-                "ALTER TABLE menu_items ADD COLUMN has_variation_addons INTEGER NOT NULL DEFAULT 0 CHECK (has_variation_addons IN (0, 1));",
-            )?;
-        }
-
-        if needs_cat_rebuild {
-            tx.execute_batch(
-                r#"
-                CREATE TABLE menu_categories_new (
-                  id                    TEXT PRIMARY KEY,
-                  name                  TEXT NOT NULL,
-                  description           TEXT NOT NULL DEFAULT '',
-                  image_url             TEXT,
-                  availability_schedule TEXT,
-                  display_order         INTEGER NOT NULL DEFAULT 1,
-                  is_active             INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-                  version               INTEGER NOT NULL DEFAULT 1
-                );
-                INSERT INTO menu_categories_new (id, name, description, image_url, availability_schedule, display_order, is_active, version)
-                SELECT id, name, description, image_url, availability_schedule, display_order, is_active, version
-                FROM menu_categories;
-                DROP TABLE menu_categories;
-                ALTER TABLE menu_categories_new RENAME TO menu_categories;
-                "#,
-            )?;
-        }
-
-        if needs_var_rebuild {
-            tx.execute_batch(
-                r#"
-                CREATE TABLE menu_item_variations_new (
-                  id                     TEXT PRIMARY KEY,
-                  menu_item_id           TEXT NOT NULL REFERENCES menu_items(id) ON DELETE CASCADE,
-                  name                   TEXT NOT NULL,
-                  short_code             TEXT,
-                  price_minor            INTEGER NOT NULL DEFAULT 0 CHECK (price_minor >= 0),
-                  packing_charge_minor   INTEGER CHECK (packing_charge_minor IS NULL OR packing_charge_minor >= 0),
-                  gst_rate_bps           INTEGER CHECK (gst_rate_bps IS NULL OR gst_rate_bps IN (0, 500, 1200, 1800, 2800)),
-                  kitchen_station        TEXT,
-                  is_default             INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
-                  is_available           INTEGER NOT NULL DEFAULT 1 CHECK (is_available IN (0, 1)),
-                  auto_turn_on_at        TEXT,
-                  is_active              INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-                  display_order          INTEGER NOT NULL DEFAULT 1,
-                  version                INTEGER NOT NULL DEFAULT 1
-                );
-                INSERT INTO menu_item_variations_new
-                  (id, menu_item_id, name, short_code, price_minor, packing_charge_minor,
-                   gst_rate_bps, kitchen_station, is_default, is_available,
-                   auto_turn_on_at, is_active, display_order, version)
-                SELECT
-                  id, menu_item_id, name, NULLIF(trim(short_code), ''), price_minor, packing_charge_minor,
-                  NULL, kitchen_station, is_default, is_available,
-                  auto_turn_on_at, is_active, display_order, version
-                FROM menu_item_variations;
-                DROP TABLE menu_item_variations;
-                ALTER TABLE menu_item_variations_new RENAME TO menu_item_variations;
-                "#,
-            )?;
-        }
-
-        if needs_addon_rebuild {
-            if sqlite_has_column(&tx, "addon_groups", "menu_item_id")? {
-                // Upgrade from v0004 (has menu_item_id, lacks menu_item_variation_id).
-                tx.execute_batch(
-                    r#"
-                    DROP INDEX IF EXISTS idx_addon_groups_item;
-                    ALTER TABLE addon_groups ADD COLUMN menu_item_variation_id TEXT REFERENCES menu_item_variations(id) ON DELETE CASCADE;
-                    "#,
-                )?;
-            } else {
-                // Upgrade from v0001 shared library -> force a clean catalog resync.
-                tx.execute_batch(
-                    r#"
-                    DROP TABLE IF EXISTS addon_items;
-                    DROP TABLE IF EXISTS addon_groups;
-                    "#,
-                )?;
-                if sqlite_table_exists(&tx, "sync_cursors")? {
-                    tx.execute("UPDATE sync_cursors SET catalog_version = 0 WHERE id = 1", [])?;
-                }
-            }
-        }
-
-        tx.execute_batch(
-            r#"
-            DROP TABLE IF EXISTS menu_item_variation_addon_groups;
-            DROP TABLE IF EXISTS menu_item_addon_groups;
-            DROP TABLE IF EXISTS variation_template_options;
-            DROP TABLE IF EXISTS variation_templates;
-            "#,
-        )?;
-        tx.commit()?;
-        Ok(())
-    })();
-    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
-    result
-}
-
 impl LocalDb {
     pub fn open(db_path: &Path) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path)?;
-        migrate_legacy_menu_schema(&conn)?;
-        if (sqlite_table_exists(&conn, "staff_roles")?
-            && !sqlite_has_column(&conn, "staff_roles", "is_owner_role")?)
-            || (sqlite_table_exists(&conn, "staff_members")?
-                && !sqlite_has_column(&conn, "staff_members", "role_id")?)
-        {
-            conn.execute_batch(
-                "DROP TABLE IF EXISTS staff_approvals;
-                 DROP TABLE IF EXISTS staff_sessions;
-                 DROP TABLE IF EXISTS staff_members;
-                 DROP TABLE IF EXISTS staff_role_permissions;
-                 DROP TABLE IF EXISTS staff_roles;",
-            )?;
-            let _ = conn.execute("UPDATE sync_cursors SET staff_version = 0 WHERE id = 1", []);
-        }
-        conn.execute_batch(include_str!("schema.sql"))?;
+        let mut conn = Connection::open(db_path)?;
+        let report = migrations::run_migrations(&mut conn, db_path)?;
+        tracing::info!(
+            from_schema = report.from_version,
+            to_schema = report.to_version,
+            pending_full_resync = report.pending_full_resync,
+            "SQLite local DB initialized"
+        );
         Ok(Self {
             path: db_path.to_string_lossy().to_string(),
             conn: Mutex::new(conn),
         })
+    }
+
+    pub fn is_pending_full_resync(&self) -> bool {
+        let conn = self.conn();
+        migrations::get_meta(&conn, "pending_full_resync").as_deref() == Some("1")
+    }
+
+    pub fn clear_pending_full_resync(&self) {
+        let conn = self.conn();
+        let _ = migrations::set_meta(&conn, "pending_full_resync", "0");
+    }
+
+    pub fn schema_version(&self) -> i64 {
+        let conn = self.conn();
+        conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap_or(0)
     }
 
     /// Poison-safe connection guard so a panic in one handler cannot wedge the local bridge.
@@ -305,6 +166,10 @@ impl LocalDb {
         let _ = conn.execute(
             "DELETE FROM staff_approvals WHERE expires_at < ?1",
             params![now_ts],
+        );
+        let _ = conn.execute(
+            "DELETE FROM lan_idempotency_keys WHERE created_at < ?1",
+            params![now_ts - 86_400],
         );
         (outbox, prints, sessions)
     }
@@ -388,49 +253,24 @@ impl LocalDb {
 
     pub fn wipe_pairing(&self) -> Result<()> {
         let mut conn = self.conn();
+        // Enumerate tables dynamically so newly added tables can never leak orphaned tenant data.
+        let mut tables = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let name: String = r.get(0)?;
+                if !matches!(name.as_str(), "schema_migrations" | "meta" | "sync_logs") {
+                    tables.push(name);
+                }
+            }
+        }
         let tx = conn.transaction()?;
-        for table in [
-            "device_identity",
-            "outlet_snapshot",
-            "license_state",
-            "sync_cursors",
-            "outlet_settings",
-            "reference_bundles",
-            "staff_approvals",
-            "staff_sessions",
-            "staff_members",
-            "staff_role_permissions",
-            "staff_roles",
-            "menu_item_price_overrides",
-            "menu_item_combo_options",
-            "menu_item_combo_groups",
-            "addon_items",
-            "addon_groups",
-            "menu_item_variations",
-            "menu_items",
-            "menu_categories",
-            "pending_availability_updates",
-            "dining_tables",
-            "floor_sections",
-            "sequence_counters",
-            "customer_ledger_entries",
-            "customers",
-            "reservations",
-            "waitlist_entries",
-            "payments",
-            "invoices",
-            "kitchen_order_tickets",
-            "order_items",
-            "orders",
-            "pos_audit_logs",
-            "sync_outbox",
-            "print_jobs",
-            "printers",
-            "cash_shifts",
-            "day_end_reports",
-            "lan_clients",
-        ] {
-            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+        for table in tables {
+            tx.execute(&format!("DELETE FROM \"{table}\""), [])?;
         }
         tx.commit()?;
         Ok(())
@@ -479,7 +319,7 @@ mod tests {
         let db = LocalDb::open(&tmp_dir.join("local.sqlite")).unwrap();
 
         db.save_tables_bundle(&serde_json::json!({
-            "sections": [{ "id": "s1", "outlet_id": "o1", "name": "AC Dining", "service_charge_enabled": true, "service_charge_bps": 500, "display_order": 1, "is_active": true, "version": 1 }],
+            "sections": [{ "id": "s1", "outlet_id": "o1", "name": "AC Dining", "display_order": 1, "is_active": true, "version": 1 }],
             "tables": [{ "id": "t1", "outlet_id": "o1", "section_id": "s1", "table_code": "T1", "seat_capacity": 4, "display_order": 1, "is_active": true, "version": 1 }]
         }))
         .unwrap();
@@ -496,17 +336,18 @@ mod tests {
                 "id": "v1", "menu_item_id": "i1", "name": "Full", "price_minor": 32900,
                 "is_default": true, "is_available": true, "is_active": true, "display_order": 1, "version": 1
             }],
-            "addon_groups": [{ "id": "ag1", "menu_item_id": "i1", "name": "Toppings", "min_select": 0, "max_select": 2, "allow_multiple_per_option": true, "max_quantity_per_option": 3, "display_order": 1, "is_active": true, "version": 1 }],
-            "addon_items": [{ "id": "ai1", "addon_group_id": "ag1", "name": "Extra Cheese", "dietary_type": "VEG", "price_minor": 4000, "is_default": false, "is_available": true, "is_active": true, "display_order": 1, "version": 1 }],
+            "addon_groups": [{ "id": "ag1", "name": "Toppings", "is_required": false, "max_choices": 2, "allow_repeat": true, "is_active": true, "version": 1 }],
+            "addon_options": [{ "id": "ai1", "addon_group_id": "ag1", "name": "Extra Cheese", "dietary_type": "VEG", "price_minor": 4000, "is_default": false, "is_available": true, "is_active": true, "display_order": 1, "version": 1 }],
+            "menu_item_addon_groups": [{ "id": "l1", "menu_item_id": "i1", "menu_item_variation_id": null, "addon_group_id": "ag1", "display_order": 1 }],
             "price_overrides": [{ "id": "p1", "outlet_id": "o1", "menu_item_id": "i1", "menu_item_variation_id": "v1", "section_id": "s1", "price_minor": 34900 }]
         }))
         .unwrap();
 
         assert!(db.set_target_availability("ITEM", "i1", false, None).unwrap());
-        assert!(db.set_target_availability("ADDON_ITEM", "ai1", false, None).unwrap());
+        assert!(db.set_target_availability("ADDON_OPTION", "ai1", false, None).unwrap());
         let menu = db.load_menu_payload();
         assert_eq!(menu["items"][0]["is_available"], false);
-        assert_eq!(menu["addon_items"][0]["is_available"], false);
+        assert_eq!(menu["addon_options"][0]["is_available"], false);
         assert_eq!(menu["menu_item_variations"].as_array().unwrap().len(), 1);
         assert_eq!(menu["price_overrides"].as_array().unwrap().len(), 1);
         assert_eq!(db.load_floorplan_payload()["tables"][0]["table_code"], "T1");
@@ -519,8 +360,8 @@ mod tests {
     }
 
     #[test]
-    fn offline_86_toggle_survives_catalog_sync_until_flushed() {
-        let tmp_dir = std::env::temp_dir().join(format!("rasava-86-test-{}", Uuid::now_v7()));
+    fn offline_availability_toggle_survives_catalog_sync_until_flushed() {
+        let tmp_dir = std::env::temp_dir().join(format!("rasava-availability-test-{}", Uuid::now_v7()));
         let db = LocalDb::open(&tmp_dir.join("local.sqlite")).unwrap();
 
         let bundle = serde_json::json!({
@@ -553,8 +394,8 @@ mod tests {
     }
 
     #[test]
-    fn offline_expired_86_timers_auto_restore_on_load() {
-        let tmp_dir = std::env::temp_dir().join(format!("rasava-auto86-test-{}", Uuid::now_v7()));
+    fn offline_expired_unavailable_timers_auto_restore_on_load() {
+        let tmp_dir = std::env::temp_dir().join(format!("rasava-auto-avail-test-{}", Uuid::now_v7()));
         let db = LocalDb::open(&tmp_dir.join("local.sqlite")).unwrap();
 
         let past_iso = "2020-01-01T00:00:00Z";
@@ -570,11 +411,12 @@ mod tests {
                 "id": "v1", "menu_item_id": "i1", "name": "Half", "price_minor": 12000,
                 "is_default": true, "is_available": false, "auto_turn_on_at": past_iso, "is_active": true, "display_order": 1, "version": 1
             }],
-            "addon_groups": [{ "id": "ag1", "menu_item_id": "i1", "name": "Extras", "min_select": 0, "max_select": 2, "allow_multiple_per_option": false, "max_quantity_per_option": 1, "display_order": 1, "is_active": true, "version": 1 }],
-            "addon_items": [
+            "addon_groups": [{ "id": "ag1", "name": "Extras", "is_required": false, "max_choices": 2, "allow_repeat": false, "is_active": true, "version": 1 }],
+            "addon_options": [
                 { "id": "ai_exp", "addon_group_id": "ag1", "name": "Expired Addon", "dietary_type": "VEG", "price_minor": 1000, "is_available": false, "auto_turn_on_at": past_iso, "is_active": true, "display_order": 1, "version": 1 },
                 { "id": "ai_fut", "addon_group_id": "ag1", "name": "Future Addon", "dietary_type": "VEG", "price_minor": 1000, "is_available": false, "auto_turn_on_at": future_iso, "is_active": true, "display_order": 2, "version": 1 }
             ],
+            "menu_item_addon_groups": [{ "id": "l1", "menu_item_id": "i1", "menu_item_variation_id": null, "addon_group_id": "ag1", "display_order": 1 }],
             "price_overrides": []
         }))
         .unwrap();
@@ -584,60 +426,11 @@ mod tests {
         assert_eq!(menu["items"][0]["is_available"], true);
         assert!(menu["items"][0]["auto_turn_on_at"].is_null());
         assert_eq!(menu["menu_item_variations"][0]["is_available"], true);
-        let addons = menu["addon_items"].as_array().unwrap();
+        let addons = menu["addon_options"].as_array().unwrap();
         assert_eq!(addons.iter().find(|a| a["id"] == "ai_exp").unwrap()["is_available"], true);
         assert_eq!(addons.iter().find(|a| a["id"] == "ai_fut").unwrap()["is_available"], false);
         assert!(db.list_pending_availability().is_empty());
 
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-    }
-
-    #[test]
-    fn migrates_legacy_sqlite_menu_schema_cleanly() {
-        let tmp_dir = std::env::temp_dir().join(format!("rasava-mig-test-{}", Uuid::now_v7()));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let db_path = tmp_dir.join("local.sqlite");
-
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                r#"
-                CREATE TABLE sync_cursors (id INTEGER PRIMARY KEY CHECK (id = 1), settings_version INTEGER NOT NULL DEFAULT 0, staff_version INTEGER NOT NULL DEFAULT 0, catalog_version INTEGER NOT NULL DEFAULT 5, tables_version INTEGER NOT NULL DEFAULT 0, inventory_version INTEGER NOT NULL DEFAULT 0);
-                INSERT INTO sync_cursors VALUES (1, 0, 0, 5, 0, 0);
-                CREATE TABLE menu_categories (id TEXT PRIMARY KEY, parent_id TEXT, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', image_url TEXT, availability_schedule TEXT, display_order INTEGER NOT NULL DEFAULT 1, is_active INTEGER NOT NULL DEFAULT 1, version INTEGER NOT NULL DEFAULT 1);
-                INSERT INTO menu_categories VALUES ('c1', NULL, 'Mains', '', NULL, NULL, 1, 1, 1);
-                INSERT INTO menu_categories VALUES ('c2', 'c1', 'Curries', '', NULL, NULL, 2, 1, 1);
-                CREATE TABLE variation_templates (id TEXT PRIMARY KEY, name TEXT NOT NULL, display_order INTEGER NOT NULL DEFAULT 1, is_active INTEGER NOT NULL DEFAULT 1, version INTEGER NOT NULL DEFAULT 1);
-                CREATE TABLE variation_template_options (id TEXT PRIMARY KEY, variation_template_id TEXT NOT NULL, name TEXT NOT NULL, display_order INTEGER NOT NULL DEFAULT 1);
-                CREATE TABLE addon_groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, min_select INTEGER NOT NULL DEFAULT 0, max_select INTEGER NOT NULL DEFAULT 1, allow_multiple_per_option INTEGER NOT NULL DEFAULT 0, max_quantity_per_option INTEGER NOT NULL DEFAULT 1, display_order INTEGER NOT NULL DEFAULT 1, is_active INTEGER NOT NULL DEFAULT 1, version INTEGER NOT NULL DEFAULT 1);
-                CREATE TABLE addon_items (id TEXT PRIMARY KEY, addon_group_id TEXT NOT NULL, name TEXT NOT NULL, dietary_type TEXT NOT NULL DEFAULT 'VEG', price_minor INTEGER NOT NULL DEFAULT 0, is_default INTEGER NOT NULL DEFAULT 0, is_available INTEGER NOT NULL DEFAULT 1, auto_turn_on_at TEXT, is_active INTEGER NOT NULL DEFAULT 1, display_order INTEGER NOT NULL DEFAULT 1, version INTEGER NOT NULL DEFAULT 1);
-                CREATE TABLE menu_items (id TEXT PRIMARY KEY, category_id TEXT NOT NULL, category_name TEXT NOT NULL, name TEXT NOT NULL, short_code TEXT, description TEXT NOT NULL DEFAULT '', image_url TEXT, item_type TEXT NOT NULL DEFAULT 'SINGLE', item_kind TEXT NOT NULL DEFAULT 'PREPARED', dietary_type TEXT NOT NULL DEFAULT 'VEG', tags TEXT NOT NULL DEFAULT '[]', order_types TEXT NOT NULL DEFAULT '["DINE_IN"]', prep_time_minutes INTEGER, allow_decimals INTEGER NOT NULL DEFAULT 0, unit_label TEXT NOT NULL DEFAULT 'pcs', base_price_minor INTEGER NOT NULL DEFAULT 1000, packing_charge_minor INTEGER NOT NULL DEFAULT 0, packing_charge_mode TEXT NOT NULL DEFAULT 'PER_ITEM', tax_group_id TEXT, is_tax_inclusive INTEGER, hsn_sac_code TEXT, kitchen_station TEXT NOT NULL DEFAULT 'KITCHEN', availability_schedule TEXT, external_code TEXT, has_variations INTEGER NOT NULL DEFAULT 1, is_favorite INTEGER NOT NULL DEFAULT 0, is_discountable INTEGER NOT NULL DEFAULT 1, is_open_price INTEGER NOT NULL DEFAULT 0, is_available INTEGER NOT NULL DEFAULT 1, auto_turn_on_at TEXT, display_order INTEGER NOT NULL DEFAULT 1, is_active INTEGER NOT NULL DEFAULT 1, version INTEGER NOT NULL DEFAULT 1);
-                INSERT INTO menu_items (id, category_id, category_name, name) VALUES ('i1', 'c2', 'Curries', 'Paneer Tikka');
-                CREATE TABLE menu_item_variations (id TEXT PRIMARY KEY, menu_item_id TEXT NOT NULL, variation_template_id TEXT, name TEXT NOT NULL, short_code TEXT, sku TEXT, price_minor INTEGER NOT NULL DEFAULT 0, packing_charge_minor INTEGER NOT NULL DEFAULT 0, tax_group_id TEXT, kitchen_station TEXT, is_default INTEGER NOT NULL DEFAULT 0, is_available INTEGER NOT NULL DEFAULT 1, auto_turn_on_at TEXT, is_active INTEGER NOT NULL DEFAULT 1, display_order INTEGER NOT NULL DEFAULT 1, version INTEGER NOT NULL DEFAULT 1);
-                INSERT INTO menu_item_variations VALUES ('v1', 'i1', 'tpl1', 'Full', 'PTF', NULL, 25000, 0, NULL, NULL, 1, 1, NULL, 1, 1, 1);
-                CREATE TABLE menu_item_addon_groups (menu_item_id TEXT NOT NULL, addon_group_id TEXT NOT NULL, display_order INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (menu_item_id, addon_group_id));
-                CREATE TABLE menu_item_variation_addon_groups (menu_item_variation_id TEXT NOT NULL, addon_group_id TEXT NOT NULL, display_order INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (menu_item_variation_id, addon_group_id));
-                INSERT INTO menu_item_variation_addon_groups VALUES ('v1', 'ag1', 1);
-                "#,
-            )
-            .unwrap();
-        }
-
-        let db = LocalDb::open(&db_path).unwrap();
-        let conn = db.conn();
-        assert!(!sqlite_has_column(&conn, "menu_categories", "parent_id").unwrap());
-        assert!(!sqlite_table_exists(&conn, "variation_templates").unwrap());
-        assert!(!sqlite_table_exists(&conn, "menu_item_addon_groups").unwrap());
-        assert!(sqlite_has_column(&conn, "addon_groups", "menu_item_id").unwrap());
-        assert!(sqlite_has_column(&conn, "addon_groups", "menu_item_variation_id").unwrap());
-        assert!(sqlite_has_column(&conn, "menu_items", "has_variation_addons").unwrap());
-        assert!(!sqlite_has_column(&conn, "menu_item_variations", "addon_mode").unwrap());
-        let cat_count: i64 = conn.query_row("SELECT COUNT(*) FROM menu_categories", [], |r| r.get(0)).unwrap();
-        assert_eq!(cat_count, 2);
-        let cat_ver: i64 = conn.query_row("SELECT catalog_version FROM sync_cursors WHERE id = 1", [], |r| r.get(0)).unwrap();
-        assert_eq!(cat_ver, 0);
-
-        drop(conn);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

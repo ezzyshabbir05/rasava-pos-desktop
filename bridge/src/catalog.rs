@@ -46,7 +46,7 @@ async fn apply_availability(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<BridgeError>)> {
     let norm_type = match target_type.to_ascii_uppercase().as_str() {
         "VARIATION" => "VARIATION",
-        "ADDON_ITEM" => "ADDON_ITEM",
+        "ADDON_OPTION" => "ADDON_OPTION",
         _ => "ITEM",
     };
     let found = state
@@ -90,7 +90,7 @@ async fn apply_availability(
                 let _ = state.db.clear_pending_availability(norm_type, target_id);
             }
             Ok(r) => {
-                tracing::warn!("cloud 86 push returned HTTP {} (queued locally)", r.status());
+                tracing::warn!("cloud availability push returned HTTP {} (queued locally)", r.status());
                 let _ = state.db.queue_pending_availability(
                     norm_type,
                     target_id,
@@ -100,7 +100,7 @@ async fn apply_availability(
                 );
             }
             Err(e) => {
-                tracing::warn!("cloud 86 push failed (queued locally): {e}");
+                tracing::warn!("cloud availability push failed (queued locally): {e}");
                 let _ = state.db.queue_pending_availability(
                     norm_type,
                     target_id,
@@ -132,7 +132,7 @@ async fn apply_availability(
     })))
 }
 
-/// Offline-safe 86 (Out-of-Stock) toggle for menu items (legacy route shape).
+/// Offline-safe availability toggle for menu items (legacy route shape).
 pub(crate) async fn local_set_item_availability(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -151,7 +151,7 @@ pub(crate) async fn local_set_item_availability(
     .await
 }
 
-/// Offline-safe 86 toggle for items, variations, or add-on items.
+/// Offline-safe availability toggle for items, variations, or add-on options.
 pub(crate) async fn local_set_catalog_availability(
     State(state): State<AppState>,
     headers: HeaderMap,

@@ -92,8 +92,24 @@ export function ReceiptPreviewDialog({
                 {invoice.discount_minor > 0 && (
                   <HStack justify="between"><Text size="sm" color="secondary">Discount</Text><Text size="sm">-{formatINR(invoice.discount_minor)}</Text></HStack>
                 )}
-                {invoice.charges_minor > 0 && (
-                  <HStack justify="between"><Text size="sm" color="secondary">Service Charge</Text><Text size="sm">{formatINR(invoice.charges_minor)}</Text></HStack>
+                {(invoice.charges_breakdown ?? []).filter((c) => !c.waived && c.amount_minor > 0).length > 0 ? (
+                  (invoice.charges_breakdown ?? [])
+                    .filter((c) => !c.waived && c.amount_minor > 0)
+                    .map((c, idx) => (
+                      <HStack key={`${c.charge_id ?? c.kind}-${idx}`} justify="between">
+                        <Text size="sm" color="secondary">
+                          {c.is_voluntary ? `${c.label} (Optional)` : c.label}
+                        </Text>
+                        <Text size="sm">{formatINR(c.amount_minor)}</Text>
+                      </HStack>
+                    ))
+                ) : (
+                  invoice.charges_minor > 0 && (
+                    <HStack justify="between">
+                      <Text size="sm" color="secondary">Additional Charges</Text>
+                      <Text size="sm">{formatINR(invoice.charges_minor)}</Text>
+                    </HStack>
+                  )
                 )}
                 {invoice.tax_breakdown.map((tb, idx) => (
                   <HStack key={idx} justify="between">

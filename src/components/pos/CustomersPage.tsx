@@ -51,6 +51,7 @@ export function CustomersPage({
 
   async function openLedger(c: CustomerDto) {
     setLedgerCust(c);
+    setEntries([]);
     setPayRs(Math.max(0, c.credit_balance_minor / 100));
     setPayNote('');
     if (!electron) return;
@@ -257,11 +258,13 @@ export function CustomersPage({
                     method: 'POST',
                     body: { amount_minor: Math.round((payRs || 0) * 100), notes: payNote, actor_name: actorName },
                   });
-                  if (res.ok) {
-                    toast({ type: 'info', body: 'Payment recorded in Khata.' });
-                    onChanged();
-                    setLedgerCust(null);
+                  if (!res.ok) {
+                    toast({ type: 'error', body: res.error?.message || 'Failed to record Khata payment.' });
+                    return;
                   }
+                  toast({ type: 'info', body: 'Payment recorded in Khata.' });
+                  onChanged();
+                  setLedgerCust(null);
                 }}
               />
             </VStack>

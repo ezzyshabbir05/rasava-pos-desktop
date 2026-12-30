@@ -21,6 +21,27 @@ let localEventAbort = null;
 let localEventReconnectTimer = null;
 
 const DEFAULT_LAN_PORT = 47890;
+const PROTOCOL_VERSION = 1;
+const MIN_MASTER_PROTOCOL_VERSION = 1;
+let lastLanEventSeq = 0;
+
+function bridgeInstanceId(token) {
+  return crypto.createHash('sha256').update(String(token || '')).digest('hex').slice(0, 12);
+}
+
+function clientVersionHeaders(kind) {
+  return {
+    'X-Rasava-Protocol': String(PROTOCOL_VERSION),
+    'X-Rasava-App-Version': app.getVersion(),
+    'X-Rasava-Client-Kind': kind,
+  };
+}
+
+function emitVersionMismatch(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('rasava:version-mismatch', payload);
+  }
+}
 
 function normalizeLanBaseUrl(raw) {
   let trimmed = String(raw || '').trim().replace(/\/+$/, '');
@@ -40,22 +61,30 @@ function getSecondaryTerminal() {
 }
 
 function setSecondaryTerminal(sec) {
-  const cur = readSettings();
+  const raw = readRawSettings();
   const clean = sec
     ? {
         baseUrl: normalizeLanBaseUrl(sec.baseUrl),
         lanToken: String(sec.lanToken || ''),
-        deviceName: String(sec.deviceName || 'Secondary Terminal'),
+        deviceName: String(sec.deviceName || 'Node Terminal'),
         outletCode: sec.outletCode ? String(sec.outletCode) : undefined,
         outletName: sec.outletName ? String(sec.outletName) : undefined,
         stationCode: sec.stationCode ? String(sec.stationCode) : undefined,
+        masterVersion: sec.masterVersion ? String(sec.masterVersion) : undefined,
+        masterProtocolVersion: Number.isFinite(sec.masterProtocolVersion) ? Number(sec.masterProtocolVersion) : undefined,
       }
     : null;
   const payload = {
-    launchOnStartup: Boolean(cur.launchOnStartup),
-    startInFullScreen: Boolean(cur.startInFullScreen),
-    ...(clean ? { secondaryTerminal: clean } : {}),
+    ...raw,
+    schemaVersion: 1,
+    launchOnStartup: Boolean(raw.launchOnStartup),
+    startInFullScreen: Boolean(raw.startInFullScreen),
   };
+  if (clean) {
+    payload.secondaryTerminal = clean;
+  } else {
+    delete payload.secondaryTerminal;
+  }
   fs.mkdirSync(path.dirname(settingsFilePath()), { recursive: true });
   fs.writeFileSync(settingsFilePath(), JSON.stringify(payload, null, 2), 'utf8');
   return clean;
@@ -117,19 +146,41 @@ function startLocalEventStream() {
     ? `${sec.baseUrl}/local/events`
     : `http://127.0.0.1:${bridgePort}/local/events`;
   const headers = sec
-    ? { 'X-Lan-Token': sec.lanToken, Accept: 'text/event-stream' }
+    ? {
+        'X-Lan-Token': sec.lanToken,
+        Accept: 'text/event-stream',
+        ...clientVersionHeaders('secondary'),
+        ...(lastLanEventSeq > 0 ? { 'Last-Event-ID': String(lastLanEventSeq) } : {}),
+      }
     : { 'X-Bridge-Token': bridgeToken, Accept: 'text/event-stream' };
 
   (async () => {
     let sawRevoked = false;
+    let sawUpgrade = false;
     try {
       const res = await fetch(url, {
         headers,
         signal: controller.signal,
       });
       if (sec && res.status === 401) {
-        sawRevoked = true;
-        clearSecondaryAndNotify();
+        const errBody = await res.json().catch(() => null);
+        // Never unpair on transient auth glitches during a Host Terminal restart.
+        if (errBody?.error?.code === 'LAN_DEVICE_REVOKED') {
+          sawRevoked = true;
+          clearSecondaryAndNotify();
+          return;
+        }
+        return;
+      }
+      if (sec && res.status === 426) {
+        sawUpgrade = true;
+        const errBody = await res.json().catch(() => null);
+        emitVersionMismatch({
+          kind: 'upgrade_required',
+          target: 'secondary',
+          message: errBody?.error?.message || 'Update this Node Terminal to reconnect to the Host Terminal.',
+          details: errBody?.error?.details || null,
+        });
         return;
       }
       if (!res.ok || !res.body) {
@@ -152,6 +203,9 @@ function startLocalEventStream() {
             if (!raw) continue;
             try {
               const payload = JSON.parse(raw);
+              if (sec && typeof payload?.seq === 'number' && payload.seq > lastLanEventSeq) {
+                lastLanEventSeq = payload.seq;
+              }
               if (mainWindow && !mainWindow.isDestroyed()) {
                 mainWindow.webContents.send('rasava:realtime-event', payload);
               }
@@ -170,7 +224,7 @@ function startLocalEventStream() {
         localEventAbort = null;
         if (!isQuitting && (sec || bridgeState === 'ready')) {
           if (localEventReconnectTimer) clearTimeout(localEventReconnectTimer);
-          localEventReconnectTimer = setTimeout(startLocalEventStream, 2000);
+          localEventReconnectTimer = setTimeout(startLocalEventStream, sawUpgrade ? 30000 : 2000);
         }
       }
     }
@@ -230,25 +284,38 @@ function settingsFilePath() {
   return path.join(app.getPath('userData'), 'rasava-settings.json');
 }
 
-function readSettings() {
-  const defaults = { launchOnStartup: false, startInFullScreen: false, secondaryTerminal: null };
+function readRawSettings() {
   try {
     const file = settingsFilePath();
-    if (!fs.existsSync(file)) return defaults;
+    if (!fs.existsSync(file)) return {};
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function readSettings() {
+  const defaults = { schemaVersion: 1, launchOnStartup: false, startInFullScreen: false, secondaryTerminal: null };
+  try {
+    const parsed = readRawSettings();
     const sec = parsed?.secondaryTerminal;
     const validSec =
       sec && typeof sec === 'object' && typeof sec.baseUrl === 'string' && typeof sec.lanToken === 'string' && sec.lanToken.length > 0
         ? {
             baseUrl: normalizeLanBaseUrl(sec.baseUrl),
             lanToken: sec.lanToken,
-            deviceName: typeof sec.deviceName === 'string' && sec.deviceName ? sec.deviceName : 'Secondary Terminal',
+            deviceName: typeof sec.deviceName === 'string' && sec.deviceName ? sec.deviceName : 'Node Terminal',
             outletCode: typeof sec.outletCode === 'string' ? sec.outletCode : undefined,
             outletName: typeof sec.outletName === 'string' ? sec.outletName : undefined,
             stationCode: typeof sec.stationCode === 'string' ? sec.stationCode : undefined,
+            masterVersion: typeof sec.masterVersion === 'string' ? sec.masterVersion : undefined,
+            masterProtocolVersion: Number.isFinite(sec.masterProtocolVersion) ? Number(sec.masterProtocolVersion) : undefined,
           }
         : null;
     return {
+      ...parsed,
+      schemaVersion: 1,
       launchOnStartup: Boolean(parsed.launchOnStartup),
       startInFullScreen: Boolean(parsed.startInFullScreen),
       secondaryTerminal: validSec,
@@ -259,12 +326,17 @@ function readSettings() {
 }
 
 function writeSettings(next) {
-  const cur = readSettings();
+  // Preserve unknown future keys so downgrades/rollbacks never silently wipe config.
+  const raw = readRawSettings();
   const clean = {
+    ...raw,
+    schemaVersion: 1,
     launchOnStartup: Boolean(next.launchOnStartup),
     startInFullScreen: Boolean(next.startInFullScreen),
-    ...(cur.secondaryTerminal ? { secondaryTerminal: cur.secondaryTerminal } : {}),
   };
+  if (raw.secondaryTerminal) {
+    clean.secondaryTerminal = raw.secondaryTerminal;
+  }
   fs.mkdirSync(path.dirname(settingsFilePath()), { recursive: true });
   fs.writeFileSync(settingsFilePath(), JSON.stringify(clean, null, 2), 'utf8');
   try {
@@ -272,7 +344,7 @@ function writeSettings(next) {
   } catch {
     // ignore on unsupported platforms
   }
-  return { ...clean, secondaryTerminal: cur.secondaryTerminal };
+  return { ...clean };
 }
 
 function setBridgeState(next) {
@@ -370,17 +442,37 @@ function resolveBridgeBinary() {
   }
   const release = path.join(__dirname, '..', 'bridge', 'target', 'release', binName);
   const debug = path.join(__dirname, '..', 'bridge', 'target', 'debug', binName);
-  return fs.existsSync(release) ? release : debug;
+  // In dev mode, prefer debug builds to avoid running a stale release binary.
+  if (process.env.RASAVA_USE_RELEASE_BRIDGE === '1' && fs.existsSync(release)) return release;
+  return fs.existsSync(debug) ? debug : release;
 }
 
-async function waitForHealth(port, timeoutMs = 10000) {
+async function waitForHealth(port, expectedToken, timeoutMs = 10000) {
   const start = Date.now();
+  const expectedId = bridgeInstanceId(expectedToken);
   while (Date.now() - start < timeoutMs) {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/local/health`);
-      if (res.ok) return true;
-    } catch {
-      // retry
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data?.service === 'rasava-pos-bridge') {
+          if (data.instance_id && data.instance_id !== expectedId) {
+            throw new Error('Port collision detected: another Rasava bridge instance responded on healthcheck.');
+          }
+          if (typeof data.protocol_version === 'number' && data.protocol_version < PROTOCOL_VERSION) {
+            emitVersionMismatch({
+              kind: 'bridge_mismatch',
+              target: 'bridge',
+              message: `Bridge protocol v${data.protocol_version} is older than desktop UI v${PROTOCOL_VERSION}. Reinstall Rasava POS.`,
+              details: data,
+            });
+          }
+          return data;
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Port collision')) throw err;
+      // retry until timeout
     }
     await new Promise((r) => setTimeout(r, 150));
   }
@@ -399,14 +491,14 @@ async function startLocalBridge() {
     throw new Error(`Local bridge binary not found at ${binary}`);
   }
 
+  const isSecondary = Boolean(getSecondaryTerminal());
+  const spawnArgs = isSecondary
+    ? ['--mode', 'discovery', '--port', String(bridgePort), '--token', bridgeToken]
+    : ['--mode', 'master', '--port', String(bridgePort), '--lan-port', '47890', '--token', bridgeToken, '--data-dir', dataDir];
+
   const proc = spawn(
     binary,
-    [
-      '--port', String(bridgePort),
-      '--lan-port', '47890',
-      '--token', bridgeToken,
-      '--data-dir', dataDir,
-    ],
+    spawnArgs,
     { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
   );
   bridgeProcess = proc;
@@ -442,10 +534,10 @@ async function startLocalBridge() {
     }, delayMs);
   });
 
-  await waitForHealth(bridgePort);
+  const health = await waitForHealth(bridgePort, bridgeToken);
   bridgeRestartAttempts = 0;
   setBridgeState('ready');
-  appendLog('INFO rasava-pos-bridge ready');
+  appendLog(`INFO rasava-pos-bridge ready (mode=${health?.mode || 'master'}, v=${health?.app_version || '?'}, schema=${health?.schema_version || '?'})`);
   startLocalEventStream();
 }
 
@@ -469,14 +561,25 @@ async function killExistingBridgeGracefully() {
       // best effort before terminating process
     }
   }
-  if (bridgeProcess) {
-    try {
-      bridgeProcess.kill();
-    } catch {
-      // ignore
-    }
-    bridgeProcess = null;
+  if (proc && proc.exitCode === null) {
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        try { proc.kill(); } catch { /* ignore */ }
+        resolve();
+      }, 2500);
+      proc.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      try {
+        if (proc.exitCode === null) proc.kill();
+      } catch {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
   }
+  bridgeProcess = null;
 }
 
 function stopLocalBridge(event) {
@@ -597,12 +700,21 @@ ipcMain.handle('rasava:lan-health', async (_event, rawUrl) => {
   const baseUrl = normalizeLanBaseUrl(rawUrl);
   if (!baseUrl) return { ok: false, error: 'Invalid address.' };
   try {
-    const res = await fetch(`${baseUrl}/lan/health`, { signal: AbortSignal.timeout(3500) });
+    const res = await fetch(`${baseUrl}/lan/health`, {
+      headers: clientVersionHeaders('secondary'),
+      signal: AbortSignal.timeout(3500),
+    });
     const data = await res.json().catch(() => null);
     if (res.ok && data?.service === 'rasava-lan-hub') {
-      return { ok: true, baseUrl, data };
+      const masterProto = Number(data.protocol_version ?? 1);
+      const masterMin = Number(data.min_protocol_version ?? 1);
+      let compat = 'COMPATIBLE';
+      if (PROTOCOL_VERSION < masterMin) compat = 'UPGRADE_REQUIRED';
+      else if (masterProto < MIN_MASTER_PROTOCOL_VERSION) compat = 'HOST_TOO_OLD';
+      else if (PROTOCOL_VERSION < masterProto) compat = 'SOFT_UPDATE';
+      return { ok: true, baseUrl, data, compat };
     }
-    return { ok: false, error: 'Not a Rasava Master Station.' };
+    return { ok: false, error: 'Not a Rasava Host Terminal.' };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Network error';
     return { ok: false, error: msg };
@@ -610,17 +722,29 @@ ipcMain.handle('rasava:lan-health', async (_event, rawUrl) => {
 });
 ipcMain.handle('rasava:lan-pair-request', async (_event, { baseUrl: rawUrl, deviceName }) => {
   const baseUrl = normalizeLanBaseUrl(rawUrl);
-  if (!baseUrl) return { ok: false, error: 'Invalid Master Station address.' };
+  if (!baseUrl) return { ok: false, error: 'Invalid Host Terminal address.' };
   try {
     const res = await fetch(`${baseUrl}/lan/pair/request`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ device_name: String(deviceName || os.hostname() || 'Secondary Terminal') }),
+      headers: { 'Content-Type': 'application/json', ...clientVersionHeaders('secondary') },
+      body: JSON.stringify({
+        device_name: String(deviceName || os.hostname() || 'Node Terminal'),
+        app_version: app.getVersion(),
+        protocol_version: PROTOCOL_VERSION,
+      }),
       signal: AbortSignal.timeout(6000),
     });
     const data = await res.json().catch(() => null);
     if (!res.ok) {
-      return { ok: false, error: data?.error?.message || `HTTP ${res.status}` };
+      if (res.status === 426) {
+        emitVersionMismatch({
+          kind: 'upgrade_required',
+          target: 'secondary',
+          message: data?.error?.message || 'Update this Node Terminal before pairing.',
+          details: data?.error?.details || null,
+        });
+      }
+      return { ok: false, status: res.status, error: data?.error?.message || `HTTP ${res.status}`, details: data?.error?.details || null };
     }
     return { ok: true, baseUrl, data };
   } catch (err) {
@@ -634,12 +758,18 @@ ipcMain.handle('rasava:lan-pair-poll', async (_event, { baseUrl: rawUrl, request
   try {
     const res = await fetch(`${baseUrl}/lan/pair/poll`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...clientVersionHeaders('secondary') },
       body: JSON.stringify({ request_id: String(requestId || ''), poll_secret: String(pollSecret || '') }),
       signal: AbortSignal.timeout(6000),
     });
     const data = await res.json().catch(() => null);
-    if (!res.ok || !data) return { ok: false, status: 'PENDING' };
+    if (!res.ok) {
+      if (res.status === 426) {
+        return { ok: false, status: 'UPGRADE_REQUIRED', error: data?.error?.message || 'Node Terminal update required.' };
+      }
+      return { ok: false, status: 'ERROR', error: data?.error?.message || `Host returned HTTP ${res.status}` };
+    }
+    if (!data) return { ok: false, status: 'PENDING' };
     if (data.status === 'APPROVED' && data.lan_token) {
       const saved = setSecondaryTerminal({
         baseUrl,
@@ -648,21 +778,63 @@ ipcMain.handle('rasava:lan-pair-poll', async (_event, { baseUrl: rawUrl, request
         outletCode: data.outlet_code,
         outletName: data.outlet_name,
         stationCode: data.station_code,
+        masterVersion: data.master_app_version,
+        masterProtocolVersion: data.master_protocol_version,
       });
       staffToken = null;
+      lastLanEventSeq = 0;
       startLocalEventStream();
       return { ok: true, status: 'APPROVED', secondaryTerminal: saved };
     }
     return { ok: true, status: data.status || 'PENDING', match_code: data.match_code };
-  } catch {
-    return { ok: false, status: 'PENDING' };
+  } catch (err) {
+    return { ok: false, status: 'NETWORK_ERROR', error: err instanceof Error ? err.message : 'Host unreachable' };
   }
 });
 ipcMain.handle('rasava:lan-disconnect', async () => {
   setSecondaryTerminal(null);
   staffToken = null;
+  lastLanEventSeq = 0;
   startLocalEventStream();
   return { ok: true };
+});
+ipcMain.handle('rasava:update-check', async () => {
+  if (!app.isPackaged) {
+    return { supported: false, status: 'DEV_MODE', currentVersion: app.getVersion() };
+  }
+  try {
+    const { autoUpdater } = require('electron-updater');
+    const info = await autoUpdater.checkForUpdates();
+    return {
+      supported: true,
+      status: info?.updateInfo?.version && info.updateInfo.version !== app.getVersion() ? 'AVAILABLE' : 'UP_TO_DATE',
+      currentVersion: app.getVersion(),
+      latestVersion: info?.updateInfo?.version || app.getVersion(),
+    };
+  } catch (err) {
+    return { supported: false, status: 'UNAVAILABLE', currentVersion: app.getVersion(), error: err instanceof Error ? err.message : 'Update check failed' };
+  }
+});
+ipcMain.handle('rasava:update-download', async () => {
+  if (!app.isPackaged) return { ok: false, error: 'Auto-update is disabled in development builds.' };
+  try {
+    const { autoUpdater } = require('electron-updater');
+    await autoUpdater.downloadUpdate();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Download failed' };
+  }
+});
+ipcMain.handle('rasava:update-install', async () => {
+  if (!app.isPackaged) return { ok: false, error: 'Auto-update is disabled in development builds.' };
+  try {
+    const { autoUpdater } = require('electron-updater');
+    await killExistingBridgeGracefully();
+    autoUpdater.quitAndInstall();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Install failed' };
+  }
 });
 ipcMain.handle('rasava:bridge-state', () => bridgeState);
 ipcMain.handle('rasava:restart-bridge', async () => {
@@ -684,12 +856,19 @@ ipcMain.handle('rasava:export-diagnostics', async () => {
       signal: AbortSignal.timeout(10000),
     });
     const diag = await res.json();
+    const safeSettings = { ...readSettings() };
+    if (safeSettings.secondaryTerminal && typeof safeSettings.secondaryTerminal === 'object') {
+      safeSettings.secondaryTerminal = {
+        ...safeSettings.secondaryTerminal,
+        lanToken: safeSettings.secondaryTerminal.lanToken ? '[REDACTED]' : null,
+      };
+    }
     diag.electron = {
       app_version: app.getVersion(),
       platform: process.platform,
       arch: process.arch,
       bridge_state: bridgeState,
-      settings: readSettings(),
+      settings: safeSettings,
       log_tail: readLogTail(80),
     };
     const save = await dialog.showSaveDialog(mainWindow, {
@@ -724,7 +903,7 @@ ipcMain.handle('rasava:window-close', () => {
 });
 
 ipcMain.handle('rasava:bridge', async (_event, { method = 'GET', route, body, staffToken: explicitStaffToken }) => {
-  if (typeof route !== 'string' || !route.startsWith('/local/')) {
+  if (typeof route !== 'string' || !route.startsWith('/local/') || route.includes('..')) {
     return { ok: false, status: 400, error: { code: 'INVALID_REQUEST', message: 'Unsupported request.' } };
   }
   const sec = route === '/local/lan/discover' ? null : getSecondaryTerminal();
@@ -735,7 +914,9 @@ ipcMain.handle('rasava:bridge', async (_event, { method = 'GET', route, body, st
   try {
     const reqHeaders = {
       'Content-Type': 'application/json',
-      ...(sec ? { 'X-Lan-Token': sec.lanToken } : { 'X-Bridge-Token': bridgeToken }),
+      ...(sec
+        ? { 'X-Lan-Token': sec.lanToken, ...clientVersionHeaders('secondary') }
+        : { 'X-Bridge-Token': bridgeToken, ...clientVersionHeaders('master') }),
     };
     const activeStaffToken = explicitStaffToken || staffToken;
     if (activeStaffToken) {
@@ -749,6 +930,22 @@ ipcMain.handle('rasava:bridge', async (_event, { method = 'GET', route, body, st
       signal: AbortSignal.timeout(15000),
     });
     const data = await res.json().catch(() => null);
+    if (res.status === 426) {
+      emitVersionMismatch({
+        kind: 'upgrade_required',
+        target: sec ? 'secondary' : 'master',
+        message: data?.error?.message || 'An app update is required to continue.',
+        details: data?.error?.details || null,
+      });
+      return {
+        ok: false,
+        status: 426,
+        error: data?.error || {
+          code: 'PROTOCOL_UPGRADE_REQUIRED',
+          message: 'Please update Rasava POS to continue.',
+        },
+      };
+    }
     if (sec && res.status === 401 && data?.error?.code === 'LAN_DEVICE_REVOKED') {
       clearSecondaryAndNotify();
       return { ok: false, status: 401, error: data.error };
@@ -791,7 +988,7 @@ ipcMain.handle('rasava:bridge', async (_event, { method = 'GET', route, body, st
         message: isTimeout
           ? 'The request took too long. Please try again.'
           : sec
-            ? 'Could not reach the Master Station. Check that both devices are on the same Wi-Fi.'
+            ? 'Could not reach the Host Terminal. Check that both devices are on the same Wi-Fi.'
             : 'POS service is temporarily unavailable. Please wait a moment.',
       },
     };
@@ -815,7 +1012,9 @@ if (!singleInstanceLock) {
       await startLocalBridge();
       createWindow();
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       console.error('Failed to boot Rasava Orbit:', err);
+      dialog.showErrorBox('Rasava Orbit Startup Error', msg);
       app.quit();
     }
     app.on('activate', () => {

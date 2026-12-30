@@ -209,6 +209,7 @@ pub(crate) fn format_kot_escpos(
     order_number: &str,
     channel_code: &str,
     table_code: Option<&str>,
+    guest_name: Option<&str>,
     actor_name: &str,
     items: &[Value],
     created_at: i64,
@@ -246,6 +247,10 @@ pub(crate) fn format_kot_escpos(
     let ts_str = format_ist_short(created_at);
     b.pair(&ts_str, actor_name);
     txt.push_str(&format!("{ts_str}  {actor_name}\n"));
+    if let Some(g) = guest_name.map(str::trim).filter(|s| !s.is_empty()) {
+        b.line(&format!("Guest: {g}"));
+        txt.push_str(&format!("Guest: {g}\n"));
+    }
     b.divider('=');
 
     for it in items {
@@ -262,16 +267,26 @@ pub(crate) fn format_kot_escpos(
             format!("{}x", format_qty_plain(qty_th))
         };
         let label = match var {
-            Some(v) => format!("{name} ({v})"),
-            None => name.to_string(),
+            Some(v) if !v.is_empty() && !name.ends_with(&format!("({v})")) => format!("{name} ({v})"),
+            _ => name.to_string(),
         };
         b.bold(true).size(1, 2).pair(&label, &qty_str).reset_style();
         txt.push_str(&format!("{qty_str}  {label}\n"));
-        if let Some(mods) = it.get("modifiers").and_then(|v| v.as_array()) {
+        if let Some(mods) = it
+            .get("selected_modifiers")
+            .or_else(|| it.get("modifiers"))
+            .and_then(|v| v.as_array())
+        {
             for m in mods {
                 if let Some(mn) = m.get("name").and_then(|v| v.as_str()) {
-                    b.line(&format!("  + {mn}"));
-                    txt.push_str(&format!("  + {mn}\n"));
+                    let mqty = m.get("qty").and_then(|v| v.as_i64()).unwrap_or(1).max(1);
+                    let line = if mqty > 1 {
+                        format!("  + {mqty}x {mn}")
+                    } else {
+                        format!("  + {mn}")
+                    };
+                    b.line(&line);
+                    txt.push_str(&format!("{line}\n"));
                 }
             }
         }
@@ -303,6 +318,8 @@ pub struct InvoicePrintContext<'a> {
     pub upi_vpa: Option<&'a str>,
     pub upi_payee_name: Option<&'a str>,
     pub print_upi_qr: bool,
+    pub show_hsn: bool,
+    pub show_breakup: bool,
     pub paper_width_mm: i64,
     pub open_drawer: bool,
 }
@@ -400,6 +417,12 @@ pub(crate) fn format_invoice_escpos(ctx: &InvoicePrintContext<'_>) -> (String, V
             let left = format!("{} x {}{}", format_qty_plain(qty_th), name, if comp { " (NC)" } else { "" });
             b.pair(&left, &format_rs(amt));
             txt.push_str(&format!("{left}: Rs.{}\n", format_rs(amt)));
+            if ctx.show_hsn
+                && let Some(hsn) = ln.get("hsn_sac_code").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+            {
+                b.line(&format!("  HSN: {hsn}"));
+                txt.push_str(&format!("  HSN: {hsn}\n"));
+            }
         }
     }
 
@@ -408,15 +431,37 @@ pub(crate) fn format_invoice_escpos(ctx: &InvoicePrintContext<'_>) -> (String, V
     if discount > 0 {
         b.pair("Discount", &format!("-{}", format_rs(discount)));
     }
-    if charges > 0 {
-        b.pair("Charges", &format_rs(charges));
+    if let Some(cbs) = inv.get("charges_breakdown").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+        for cb in cbs {
+            if cb.get("waived").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let amt = cb.get("amount_minor").and_then(|v| v.as_i64()).unwrap_or(0);
+            if amt <= 0 {
+                continue;
+            }
+            let raw_label = cb.get("label").and_then(|v| v.as_str()).unwrap_or("Additional Charge");
+            let is_vol = cb.get("is_voluntary").and_then(|v| v.as_bool()).unwrap_or(false);
+            let label = if is_vol { format!("{raw_label} (Optional)") } else { raw_label.to_string() };
+            b.pair(&label, &format_rs(amt));
+            txt.push_str(&format!("{label}: Rs.{}\n", format_rs(amt)));
+        }
+    } else if charges > 0 {
+        b.pair("Additional Charges", &format_rs(charges));
     }
     if let Some(tbs) = inv.get("tax_breakdown").and_then(|v| v.as_array()) {
-        for tb in tbs {
-            let name = tb.get("name").and_then(|v| v.as_str()).unwrap_or("Tax");
-            let rate = tb.get("rate_bps").and_then(|v| v.as_i64()).unwrap_or(0);
-            let amt = tb.get("amount_minor").and_then(|v| v.as_i64()).unwrap_or(0);
-            b.pair(&format!("{name} ({:.2}%)", rate as f64 / 100.0), &format_rs(amt));
+        if ctx.show_breakup {
+            for tb in tbs {
+                let name = tb.get("name").and_then(|v| v.as_str()).unwrap_or("Tax");
+                let rate = tb.get("rate_bps").and_then(|v| v.as_i64()).unwrap_or(0);
+                let amt = tb.get("amount_minor").and_then(|v| v.as_i64()).unwrap_or(0);
+                b.pair(&format!("{name} ({:.2}%)", rate as f64 / 100.0), &format_rs(amt));
+            }
+        } else {
+            let tax_sum: i64 = tbs.iter().map(|tb| tb.get("amount_minor").and_then(|v| v.as_i64()).unwrap_or(0)).sum();
+            if tax_sum > 0 {
+                b.pair("Taxes", &format_rs(tax_sum));
+            }
         }
     }
     if round_off != 0 {
@@ -444,6 +489,18 @@ pub(crate) fn format_invoice_escpos(ctx: &InvoicePrintContext<'_>) -> (String, V
         b.align(1).line(vpa).align(0);
     }
 
+    let has_voluntary = inv
+        .get("charges_breakdown")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|c| {
+                c.get("is_voluntary").and_then(|v| v.as_bool()).unwrap_or(false)
+                    && !c.get("waived").and_then(|v| v.as_bool()).unwrap_or(false)
+            })
+        });
+    if has_voluntary {
+        b.divider('-').align(1).line("Optional charges may be removed on request before final billing.");
+    }
     b.divider('-').align(1);
     if !ctx.footer.trim().is_empty() {
         b.line(ctx.footer.trim());
@@ -454,6 +511,141 @@ pub(crate) fn format_invoice_escpos(ctx: &InvoicePrintContext<'_>) -> (String, V
     if ctx.open_drawer {
         b.drawer_pulse();
     }
+    (txt, b.finish())
+}
+
+pub struct EstimatePrintContext<'a> {
+    pub estimate: &'a Value,
+    pub trade_name: &'a str,
+    pub legal_name: &'a str,
+    pub address_line1: &'a str,
+    pub city: &'a str,
+    pub gstin: Option<&'a str>,
+    pub fssai: Option<&'a str>,
+    pub phone: &'a str,
+    pub header: &'a str,
+    pub footer: &'a str,
+    pub show_hsn: bool,
+    pub paper_width_mm: i64,
+}
+
+/// Formats a mutable Guest Check / Estimate slip (NO fiscal invoice number consumed).
+pub(crate) fn format_estimate_escpos(ctx: &EstimatePrintContext<'_>) -> (String, Vec<u8>) {
+    let est = ctx.estimate;
+    let order_num = est.get("order_number").and_then(|v| v.as_str()).unwrap_or("");
+    let copy_no = est.get("estimate_print_count").and_then(|v| v.as_i64()).unwrap_or(1);
+    let table_code = est.get("table_code").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let channel = est.get("order_channel_code").and_then(|v| v.as_str()).unwrap_or("DINE_IN");
+    let subtotal = est.get("subtotal_minor").and_then(|v| v.as_i64()).unwrap_or(0);
+    let discount = est.get("discount_minor").and_then(|v| v.as_i64()).unwrap_or(0);
+    let round_off = est.get("round_off_minor").and_then(|v| v.as_i64()).unwrap_or(0);
+    let grand = est.get("grand_total_minor").and_then(|v| v.as_i64()).unwrap_or(0);
+    let ts = est.get("generated_at").and_then(|v| v.as_i64()).unwrap_or(0);
+
+    let mut b = EscPosBuilder::new(ctx.paper_width_mm);
+    let mut txt = String::new();
+
+    b.align(1).bold(true).size(1, 2).line(ctx.trade_name).reset_style().align(1);
+    txt.push_str(&format!("{}\n", ctx.trade_name));
+    if !ctx.legal_name.is_empty() && ctx.legal_name != ctx.trade_name {
+        b.line(ctx.legal_name);
+    }
+    if !ctx.address_line1.is_empty() {
+        b.line(&format!("{}, {}", ctx.address_line1, ctx.city));
+    }
+    if !ctx.phone.is_empty() {
+        b.line(&format!("Ph: {}", ctx.phone));
+    }
+    if let Some(g) = ctx.gstin.filter(|s| !s.is_empty()) {
+        b.line(&format!("GSTIN: {g}"));
+    }
+    if let Some(f) = ctx.fssai.filter(|s| !s.is_empty()) {
+        b.line(&format!("FSSAI: {f}"));
+    }
+    if !ctx.header.trim().is_empty() {
+        b.line(ctx.header.trim());
+    }
+    b.divider('-');
+    b.bold(true).line("ESTIMATE / GUEST CHECK").bold(false);
+    b.bold(true).line("NOT A TAX INVOICE").bold(false);
+    txt.push_str("ESTIMATE / GUEST CHECK — NOT A TAX INVOICE\n");
+    if copy_no > 1 {
+        b.bold(true).line(&format!("** ESTIMATE COPY #{copy_no} **")).bold(false);
+    }
+    b.align(0);
+    b.pair(&format!("Check: {order_num}"), &format_ist_short(ts));
+    let src_label = table_code.map(|t| format!("Table: {t}")).unwrap_or_else(|| channel.replace('_', " "));
+    b.line(&src_label);
+    b.divider('-');
+    b.bold(true).pair("ITEM  QTY", "AMOUNT").bold(false);
+    b.divider('-');
+
+    if let Some(lines) = est.get("line_items").and_then(|v| v.as_array()) {
+        for ln in lines {
+            let name = ln.get("item_name").and_then(|v| v.as_str()).unwrap_or("Item");
+            let qty_th = ln.get("quantity_thousandths").and_then(|v| v.as_i64()).unwrap_or(1000);
+            let amt = ln.get("amount_minor").and_then(|v| v.as_i64()).unwrap_or(0);
+            let comp = ln.get("is_complimentary").and_then(|v| v.as_bool()).unwrap_or(false);
+            let left = format!("{} x {}{}", format_qty_plain(qty_th), name, if comp { " (NC)" } else { "" });
+            b.pair(&left, &format_rs(amt));
+            txt.push_str(&format!("{left}: Rs.{}\n", format_rs(amt)));
+            if ctx.show_hsn
+                && let Some(hsn) = ln.get("hsn_sac_code").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+            {
+                b.line(&format!("  HSN: {hsn}"));
+                txt.push_str(&format!("  HSN: {hsn}\n"));
+            }
+        }
+    }
+
+    b.divider('-');
+    b.pair("Subtotal", &format_rs(subtotal));
+    if discount > 0 {
+        b.pair("Discount", &format!("-{}", format_rs(discount)));
+    }
+    let mut has_voluntary = false;
+    if let Some(cbs) = est.get("charges_breakdown").and_then(|v| v.as_array()) {
+        for cb in cbs {
+            if cb.get("waived").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let amt = cb.get("amount_minor").and_then(|v| v.as_i64()).unwrap_or(0);
+            if amt <= 0 {
+                continue;
+            }
+            let raw_label = cb.get("label").and_then(|v| v.as_str()).unwrap_or("Additional Charge");
+            let is_vol = cb.get("is_voluntary").and_then(|v| v.as_bool()).unwrap_or(false);
+            if is_vol {
+                has_voluntary = true;
+            }
+            let label = if is_vol { format!("{raw_label} (Optional)") } else { raw_label.to_string() };
+            b.pair(&label, &format_rs(amt));
+            txt.push_str(&format!("{label}: Rs.{}\n", format_rs(amt)));
+        }
+    }
+    if let Some(tbs) = est.get("tax_breakdown").and_then(|v| v.as_array()) {
+        for tb in tbs {
+            let name = tb.get("name").and_then(|v| v.as_str()).unwrap_or("Tax");
+            let rate = tb.get("rate_bps").and_then(|v| v.as_i64()).unwrap_or(0);
+            let amt = tb.get("amount_minor").and_then(|v| v.as_i64()).unwrap_or(0);
+            b.pair(&format!("{name} ({:.2}%)", rate as f64 / 100.0), &format_rs(amt));
+        }
+    }
+    if round_off != 0 {
+        b.pair("Round Off", &format_rs(round_off));
+    }
+    b.divider('=');
+    b.bold(true).size(1, 2).pair("EST. TOTAL", &format_rs(grand)).reset_style();
+    txt.push_str(&format!("EST. TOTAL: Rs.{}\n", format_rs(grand)));
+    b.divider('-').align(1);
+    if has_voluntary {
+        b.line("Optional charges may be removed on request before issuing the Tax Invoice.");
+    }
+    b.line("Please review. Final Tax Invoice issued on settlement.");
+    if !ctx.footer.trim().is_empty() {
+        b.line(ctx.footer.trim());
+    }
+    b.align(0).cut();
     (txt, b.finish())
 }
 
@@ -471,7 +663,7 @@ pub(crate) fn format_z_report_escpos(report: &Value, outlet_name: &str, paper_wi
     let actor = report.get("closed_by_name").and_then(|v| v.as_str()).unwrap_or("-");
 
     let mut b = EscPosBuilder::new(paper_width_mm);
-    b.align(1).bold(true).size(1, 2).line("DAY-END Z-REPORT").reset_style().align(1);
+    b.align(1).bold(true).size(1, 2).line("FISCAL DAY-CLOSE (Z-CLOSE)").reset_style().align(1);
     b.line(outlet_name).line(&format!("Business Date: {bdate}")).align(0);
     b.divider('-');
     b.pair("Bills", &format!("{count}"));
@@ -492,7 +684,7 @@ pub(crate) fn format_z_report_escpos(report: &Value, outlet_name: &str, paper_wi
     b.divider('-').line(&format!("Closed By: {actor}")).cut();
 
     let txt = format!(
-        "DAY-END Z-REPORT {bdate}\nBills: {count} ({min_b}..{max_b})\nTotal: Rs.{}\nExpected Cash: Rs.{}\nCounted: Rs.{}\nVariance: Rs.{}",
+        "FISCAL DAY-CLOSE {bdate}\nInvoices: {count} ({min_b}..{max_b})\nTotal: Rs.{}\nExpected Cash: Rs.{}\nCounted: Rs.{}\nVariance: Rs.{}",
         format_rs(total),
         format_rs(expected),
         format_rs(counted),
@@ -524,12 +716,13 @@ mod tests {
     #[test]
     fn builds_kot_and_invoice_with_upi_qr_and_ascii_safety() {
         let (kot_txt, kot_bytes) = format_kot_escpos(
-            "K-001", "VOID", "TANDOOR", "ORD-12", "DINE_IN", Some("T4"), "Chef",
+            "K-001", "VOID", "TANDOOR", "ORD-12", "DINE_IN", Some("T4"), Some("Asha"), "Chef",
             &[json!({ "item_name": "Paneer Tikka", "qty_delta_th": 2000, "note": "Less spicy", "reason": "Wrong table" })],
             1_800_000_000, 58,
         );
         assert!(kot_txt.contains("VOID KOT"));
         assert!(kot_txt.contains("TANDOOR"));
+        assert!(kot_txt.contains("Guest: Asha"));
         assert!(kot_bytes.windows(3).any(|w| w == [0x1D, 0x56, 0x00])); // cut cmd
 
         let inv = json!({
@@ -559,6 +752,8 @@ mod tests {
             upi_vpa: Some("rasava@okhdfcbank"),
             upi_payee_name: Some("Rasava Bistro"),
             print_upi_qr: true,
+            show_hsn: false,
+            show_breakup: true,
             paper_width_mm: 80,
             open_drawer: true,
         });

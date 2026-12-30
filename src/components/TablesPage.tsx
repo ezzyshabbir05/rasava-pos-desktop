@@ -18,8 +18,6 @@ export interface LocalFloorSection {
   id: string;
   outlet_id: string;
   name: string;
-  service_charge_enabled: boolean;
-  service_charge_bps: number;
   display_order: number;
   is_active: boolean;
   version: number;
@@ -48,11 +46,13 @@ export function TablesPage({
   const [selectedSection, setSelectedSection] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
-  const activeOrderByTable = useMemo(() => {
-    const map = new Map<string, OrderSummary>();
+  const activeOrdersByTable = useMemo(() => {
+    const map = new Map<string, OrderSummary[]>();
     for (const o of orders) {
-      if (o.table_id && ['OPEN', 'BILLED', 'HOLD'].includes(o.status) && !map.has(o.table_id)) {
-        map.set(o.table_id, o);
+      if (o.table_id && ['OPEN', 'BILLED', 'HOLD'].includes(o.status)) {
+        const list = map.get(o.table_id) ?? [];
+        list.push(o);
+        map.set(o.table_id, list);
       }
     }
     return map;
@@ -98,7 +98,7 @@ export function TablesPage({
     return (
       <EmptyState
         title="No tables configured"
-        description="Add dining areas and tables in Rasava Cloud to start taking dine-in orders."
+        description="Add zones and tables in Rasava Meridian to start taking dine-in checks."
         icon={<Icon icon={UtensilsCrossed} size="lg" />}
       />
     );
@@ -109,18 +109,26 @@ export function TablesPage({
   const renderTableGrid = (tablesToShow: LocalDiningTable[]) => (
     <Grid columns={{ minWidth: 156, max: 6, repeat: 'fill' }} gap={3}>
       {tablesToShow.map((table) => {
-        const ord = activeOrderByTable.get(table.id);
+        const tableOrds = activeOrdersByTable.get(table.id) ?? [];
+        const ord = tableOrds.find((o) => o.status !== 'BILLED') ?? tableOrds[0];
         const sess = sessionByTable.get(table.id);
+        const totalMinor = tableOrds.reduce((sum, o) => sum + o.subtotal_minor, 0);
+        const anyBilled = tableOrds.some((o) => o.status === 'BILLED');
+        const status =
+          tableOrds.length > 0 && anyBilled && tableOrds.every((o) => o.status === 'BILLED')
+            ? 'billed'
+            : deriveStatus(ord, sess);
         const enriched: LocalDiningTable = {
           ...table,
-          status: deriveStatus(ord, sess),
-          running_total_minor: ord?.subtotal_minor,
+          status,
+          running_total_minor: tableOrds.length > 0 ? totalMinor : undefined,
           order_number: ord?.order_number ?? null,
+          active_order_count: tableOrds.length,
           guest_name: ord?.guest_name || sess?.guest_name || null,
           guest_phone: ord?.guest_phone || sess?.guest_phone || null,
           party_size: sess?.party_size ?? null,
           opened_at: ord?.created_at ?? sess?.seated_at ?? null,
-          is_hold: ord?.status === 'HOLD',
+          is_hold: tableOrds.length === 1 && ord?.status === 'HOLD',
         };
         return (
           <TableCard
@@ -137,13 +145,16 @@ export function TablesPage({
 
   const matchingUngrouped = ungroupedTables.filter((t) => {
     if (!q) return true;
-    const ord = activeOrderByTable.get(t.id);
+    const tableOrds = activeOrdersByTable.get(t.id) ?? [];
     const sess = sessionByTable.get(t.id);
     return (
       t.table_code.toLowerCase().includes(q) ||
       'general'.includes(q) ||
-      (ord?.guest_name?.toLowerCase().includes(q) ?? false) ||
-      (ord?.order_number?.toLowerCase().includes(q) ?? false) ||
+      tableOrds.some(
+        (ord) =>
+          (ord.guest_name?.toLowerCase().includes(q) ?? false) ||
+          ord.order_number.toLowerCase().includes(q),
+      ) ||
       (sess?.guest_name?.toLowerCase().includes(q) ?? false) ||
       (sess?.guest_phone?.toLowerCase().includes(q) ?? false)
     );
@@ -155,7 +166,7 @@ export function TablesPage({
         <HStack gap={2} vAlign="center" wrap="wrap">
           {floorplan.sections.length > 0 ? (
             <SegmentedControl
-              label="Floor area filter"
+              label="Zone filter"
               value={selectedSection}
               onChange={(v) => setSelectedSection(v)}
             >
@@ -199,13 +210,16 @@ export function TablesPage({
         const secTables = floorplan.tables.filter((t) => {
           if (t.section_id !== sec.id) return false;
           if (!q) return true;
-          const ord = activeOrderByTable.get(t.id);
+          const tableOrds = activeOrdersByTable.get(t.id) ?? [];
           const sess = sessionByTable.get(t.id);
           return (
             t.table_code.toLowerCase().includes(q) ||
             sec.name.toLowerCase().includes(q) ||
-            (ord?.guest_name?.toLowerCase().includes(q) ?? false) ||
-            (ord?.order_number?.toLowerCase().includes(q) ?? false) ||
+            tableOrds.some(
+              (ord) =>
+                (ord.guest_name?.toLowerCase().includes(q) ?? false) ||
+                ord.order_number.toLowerCase().includes(q),
+            ) ||
             (sess?.guest_name?.toLowerCase().includes(q) ?? false) ||
             (sess?.guest_phone?.toLowerCase().includes(q) ?? false)
           );
@@ -218,16 +232,10 @@ export function TablesPage({
               <HStack gap={2} vAlign="center">
                 <Heading level={4}>{sec.name}</Heading>
                 <Badge label={`${secTables.length} tables`} variant="neutral" />
-                {sec.service_charge_enabled && (
-                  <Badge
-                    label={`Service Chg ${(sec.service_charge_bps / 100).toFixed(1)}%`}
-                    variant="info"
-                  />
-                )}
               </HStack>
               {secTables.length === 0 ? (
                 <Text color="secondary" size="sm">
-                  No tables configured in this area yet.
+                  No tables configured in this zone yet.
                 </Text>
               ) : (
                 renderTableGrid(secTables)
