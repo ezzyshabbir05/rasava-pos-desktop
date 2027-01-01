@@ -19,9 +19,13 @@ type KotFilter = 'active' | 'PENDING' | 'PREPARING' | 'READY' | 'SERVED';
 
 export function RunningKotsPage({
   kitchenStations = [],
+  warningMinutes = 10,
+  overdueMinutes = 20,
   onChanged,
 }: {
   kitchenStations?: Array<{ id: string; code: string; name: string }>;
+  warningMinutes?: number;
+  overdueMinutes?: number;
   onChanged: () => void;
 }) {
   const toast = useToast();
@@ -140,6 +144,14 @@ export function RunningKotsPage({
           {filtered.map((k) => {
             const st = getKotStatusDisplay(k.kitchen_status);
             const elapsed = formatElapsedFromUnix(k.created_at, nowMs);
+            const elapsedMins = Math.max(0, Math.floor((nowMs - k.created_at * 1000) / 60_000));
+            const isActiveTicket = ['PENDING', 'PREPARING'].includes(k.kitchen_status);
+            const slaVariant: 'error' | 'warning' | null =
+              isActiveTicket && elapsedMins >= overdueMinutes
+                ? 'error'
+                : isActiveTicket && elapsedMins >= warningMinutes
+                  ? 'warning'
+                  : null;
             return (
               <Card key={k.id} padding={4}>
                 <VStack gap={3} height="100%" justify="between">
@@ -149,6 +161,12 @@ export function RunningKotsPage({
                         <HStack gap={1.5} vAlign="center">
                           <Heading level={5}>{k.kot_number}</Heading>
                           <Badge label={k.station_code || 'KITCHEN'} variant="neutral" />
+                          {slaVariant && (
+                            <Badge
+                              label={slaVariant === 'error' ? 'Overdue' : 'Slow'}
+                              variant={slaVariant}
+                            />
+                          )}
                         </HStack>
                         <Text type="supporting" size="xsm" color="secondary">
                           {k.table_code ? `Table ${k.table_code}` : getChannelLabel(k.order_channel_code ?? 'TAKEAWAY')}

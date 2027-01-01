@@ -94,7 +94,7 @@ export function MenuPage({
                   {overrideCount > 0 && <Token label={`${overrideCount} price`} color="blue" size="sm" />}
                 </HStack>
                 <Text type="supporting" color="secondary" size="xsm">
-                  {i.kitchen_station} · {i.order_types.map((t) => t.replace('_', ' ')).join(', ')}
+                  {i.kitchen_station}
                 </Text>
               </VStack>
             </StackItem>

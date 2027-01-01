@@ -223,7 +223,9 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
                   <MetadataListItem label="Opening Float">{formatINR(openShift.opening_cash_minor)}</MetadataListItem>
                   <MetadataListItem label="Cash Sales">{formatINR(openShift.cash_sales_minor)}</MetadataListItem>
                   <MetadataListItem label="Net Petty Cash">{formatINR(openShift.net_cash_events_minor)}</MetadataListItem>
-                  <MetadataListItem label="Expected Drawer Cash"><Text weight="bold">{formatINR(openShift.expected_cash_minor)}</Text></MetadataListItem>
+                  <MetadataListItem label="Expected Drawer Cash">
+                    <Text size="sm" color="secondary">Hidden for blind close count</Text>
+                  </MetadataListItem>
                   <MetadataListItem label="Total Bills / Sales">{openShift.bill_count} bills · {formatINR(openShift.total_sales_minor)}</MetadataListItem>
                 </MetadataList>
                 <Divider />

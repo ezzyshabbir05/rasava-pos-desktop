@@ -6,11 +6,11 @@
   "main": "electron/main.cjs",
   "scripts": {
     "dev:ui": "vite --port 5175",
-    "predev": "npm run build:ui && cargo build --manifest-path bridge/Cargo.toml",
+    "predev": "npm run build:ui",
     "dev": "electron .",
     "build:ui": "tsc --noEmit && vite build",
-    "build:bridge": "cargo build --release --manifest-path bridge/Cargo.toml",
-    "build": "npm run build:ui && npm run build:bridge",
+    "build": "npm run build:ui",
+    "test:backend": "node --test electron/backend/backend.test.cjs",
     "pack": "npm run build && electron-builder --dir",
     "dist": "npm run build && electron-builder"
   },
@@ -19,7 +19,10 @@
     "@astryxdesign/theme-neutral": "^0.7.35",
     "@hugeicons/core-free-icons": "^4.5.2",
     "@hugeicons/react": "^1.1.11",
+    "@node-rs/argon2": "^2.2.2",
     "@stylexjs/stylex": "^0.19.0",
+    "bonjour-service": "^1.4.4",
+    "koffi": "^3.6.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
@@ -48,17 +51,8 @@
     "files": [
       "dist/**/*",
       "electron/**/*",
+      "!electron/**/*.test.cjs",
       "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": "bridge/target/release",
-        "to": "bin",
-        "filter": [
-          "rasava-pos-bridge.exe",
-          "rasava-pos-bridge"
-        ]
-      }
     ],
     "win": {
       "target": "nsis"

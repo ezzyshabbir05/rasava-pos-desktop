@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Center } from '@astryxdesign/core/Center';
@@ -22,17 +22,17 @@ import { Spinner } from '@astryxdesign/core/Spinner';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
-import {
-  Clock,
-  CloudOff,
-} from './icons.tsx';
+import { Clock, CloudOff } from './icons.tsx';
 import type { DiscoveredMaster, PairingSessionInfo } from '../lib/bridge-types.ts';
 import type { BridgeLifecycleState, SecondaryTerminalConfig } from '../vite-env.d.ts';
 import { SetupShell, type SetupStepItem } from './SetupShell.tsx';
 
 type TerminalKind = 'master' | 'secondary';
 type SetupMode = 'choose' | 'master' | 'secondary' | 'secondary_waiting';
-type LanCheckState = 'idle' | 'checking' | 'reachable' | 'unreachable';
+type LanCheckState = 'idle' | 'checking' | 'reachable' | 'soft_update' | 'incompatible' | 'unreachable';
+
+const DEFAULT_MASTER_TTL_SECS = 300;
+const DEFAULT_LAN_TTL_SECS = 120;
 
 function normalizeLanBaseUrl(raw: string): string {
   let trimmed = raw.trim().replace(/\/+$/, '');
@@ -56,7 +56,7 @@ const MASTER_STEPS: ReadonlyArray<SetupStepItem> = [
 const SECONDARY_STEPS: ReadonlyArray<SetupStepItem> = [
   { label: 'Terminal role' },
   { label: 'Connect Wi-Fi' },
-  { label: 'Ready' },
+  { label: 'Approve' },
 ];
 
 function formatCountdown(remainingSecs: number): string {
@@ -72,6 +72,14 @@ function getShortVerifyHost(verifyUrl: string): string {
   } catch {
     return verifyUrl;
   }
+}
+
+function computeSafeDurationSecs(expiresAtMs: number, fallbackSecs: number): number {
+  if (!Number.isFinite(expiresAtMs)) return fallbackSecs;
+  const delta = Math.round((expiresAtMs - Date.now()) / 1000);
+  // Protect against large local PC clock skew immediately expiring a fresh code.
+  if (delta <= 15 || delta > 3600) return fallbackSecs;
+  return delta;
 }
 
 export function PairingGate({
@@ -106,9 +114,15 @@ export function PairingGate({
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
-  const lifetimeRef = useRef<{ code: string; totalSecs: number }>({ code: '', totalSecs: 300 });
+  // Clock-skew-safe monotonic countdown for Master pairing code.
+  const [masterTimer, setMasterTimer] = useState<{
+    code: string;
+    startedAtMs: number;
+    totalSecs: number;
+  } | null>(null);
   const expiredNotifiedRef = useRef<string>('');
 
+  // Secondary LAN setup state
   const [masterAddr, setMasterAddr] = useState('');
   const [deviceName, setDeviceName] = useState('Counter 2');
   const [addrError, setAddrError] = useState<string | null>(null);
@@ -116,13 +130,18 @@ export function PairingGate({
   const [secError, setSecError] = useState<string | null>(null);
   const [secBusy, setSecBusy] = useState(false);
   const [lanCheck, setLanCheck] = useState<LanCheckState>('idle');
+  const [lanCheckMessage, setLanCheckMessage] = useState<string | null>(null);
   const [testedMasterLabel, setTestedMasterLabel] = useState<string | null>(null);
+  const [secPollWarning, setSecPollWarning] = useState<string | null>(null);
+
   const [pendingPair, setPendingPair] = useState<{
     baseUrl: string;
     requestId: string;
     pollSecret: string;
     matchCode: string;
     outletName?: string;
+    startedAtMs: number;
+    totalSecs: number;
   } | null>(null);
 
   // mDNS discovery state for Secondary Terminal setup
@@ -132,18 +151,78 @@ export function PairingGate({
   const [selectedMasterUrl, setSelectedMasterUrl] = useState<string | null>(null);
   const [manualIpOpen, setManualIpOpen] = useState(false);
 
+  const scanSeqRef = useRef(0);
+  const healthSeqRef = useRef(0);
   const isBridgeReady = bridgeState === 'ready';
 
-  async function scanForMasters() {
+  const verifyMasterHealth = useCallback(async (rawUrl: string) => {
     const electron = window.rasavaElectron;
+    if (!electron) return;
+    const baseUrl = normalizeLanBaseUrl(rawUrl);
+    if (!baseUrl) {
+      setAddrError('Enter the Host Terminal IP address first.');
+      return;
+    }
+    const seq = ++healthSeqRef.current;
+    setAddrError(null);
+    setSecError(null);
+    setLanCheckMessage(null);
+    setTestedMasterLabel(null);
+    setLanCheck('checking');
+    try {
+      const res = await electron.lanHealth(baseUrl);
+      if (seq !== healthSeqRef.current) return;
+      if (!res.ok || !res.data) {
+        setLanCheck('unreachable');
+        setLanCheckMessage(
+          res.error ||
+            'Not reachable — keep both devices on the same Wi-Fi (avoid Guest Wi-Fi / AP isolation) and confirm the Host Terminal is open.',
+        );
+        return;
+      }
+      const label = res.data.outlet_name
+        ? `${res.data.outlet_name}${res.data.station_code ? ` (${res.data.station_code})` : ''}`
+        : baseUrl;
+      setTestedMasterLabel(label);
+      if (res.compat === 'UPGRADE_REQUIRED') {
+        setLanCheck('incompatible');
+        setLanCheckMessage(
+          `Update this Node Terminal before pairing with ${label}${res.data.app_version ? ` (Host v${res.data.app_version})` : ''}.`,
+        );
+      } else if (res.compat === 'HOST_TOO_OLD') {
+        setLanCheck('incompatible');
+        setLanCheckMessage(
+          `The Host Terminal (${label}) is running an older version. Update the Host Terminal first.`,
+        );
+      } else if (res.compat === 'SOFT_UPDATE') {
+        setLanCheck('soft_update');
+        setLanCheckMessage(
+          `Verified ${label}, though a newer version of Rasava Orbit is recommended.`,
+        );
+      } else {
+        setLanCheck('reachable');
+        setLanCheckMessage(null);
+      }
+    } catch {
+      if (seq !== healthSeqRef.current) return;
+      setLanCheck('unreachable');
+      setLanCheckMessage('Could not check Host Terminal reachability. Verify Wi-Fi and try again.');
+    }
+  }, []);
+
+  const scanForMasters = useCallback(async () => {
+    const electron = window.rasavaElectron;
+    const seq = ++scanSeqRef.current;
     if (!electron) {
       setHasScanned(true);
       setManualIpOpen(true);
       return;
     }
     setScanBusy(true);
+    setSecError(null);
     try {
       const res = await electron.lanDiscover();
+      if (seq !== scanSeqRef.current) return;
       const list = res.ok && res.masters ? res.masters : [];
       setDiscovered(list);
       setHasScanned(true);
@@ -151,48 +230,167 @@ export function PairingGate({
         const only = list[0];
         setSelectedMasterUrl(only.base_url);
         setMasterAddr(`${only.ip}:${only.port}`);
-        setLanCheck('reachable');
+        void verifyMasterHealth(only.base_url);
       } else if (list.length === 0) {
         setManualIpOpen(true);
       }
+    } catch {
+      if (seq !== scanSeqRef.current) return;
+      setHasScanned(true);
+      setManualIpOpen(true);
+      setSecError('Wi-Fi discovery failed. Enter the Host Terminal IP address manually below.');
     } finally {
-      setScanBusy(false);
+      if (seq === scanSeqRef.current) setScanBusy(false);
     }
-  }
+  }, [masterAddr, selectedMasterUrl, verifyMasterHealth]);
 
   useEffect(() => {
     if (mode === 'secondary' && !hasScanned && !scanBusy) {
       void scanForMasters();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode]);
+  }, [mode, hasScanned, scanBusy, scanForMasters]);
 
-  const expiresAtMs = useMemo(
-    () => (session ? new Date(session.expires_at).getTime() : 0),
-    [session],
-  );
+  // Synchronize monotonic master pairing countdown without mutating refs during render.
+  useEffect(() => {
+    if (!session) {
+      setMasterTimer(null);
+      expiredNotifiedRef.current = '';
+      return;
+    }
+    setMasterTimer((prev) => {
+      if (prev && prev.code === session.user_code) return prev;
+      const expiresAtMs = new Date(session.expires_at).getTime();
+      return {
+        code: session.user_code,
+        startedAtMs: Date.now(),
+        totalSecs: computeSafeDurationSecs(expiresAtMs, DEFAULT_MASTER_TTL_SECS),
+      };
+    });
+    setNowMs(Date.now());
+  }, [session]);
 
-  if (session && lifetimeRef.current.code !== session.user_code) {
-    const initialSecs = Math.max(60, Math.round((expiresAtMs - Date.now()) / 1000));
-    lifetimeRef.current = { code: session.user_code, totalSecs: initialSecs };
-  }
-
-  const remainingSecs = session ? Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000)) : 0;
-  const isExpired = Boolean(session && remainingSecs === 0);
+  const masterRemainingSecs =
+    session && masterTimer && masterTimer.code === session.user_code
+      ? Math.max(0, masterTimer.totalSecs - Math.floor((nowMs - masterTimer.startedAtMs) / 1000))
+      : session
+        ? DEFAULT_MASTER_TTL_SECS
+        : 0;
+  const masterTotalSecs =
+    masterTimer && session && masterTimer.code === session.user_code
+      ? masterTimer.totalSecs
+      : DEFAULT_MASTER_TTL_SECS;
+  const isMasterExpired = Boolean(session && masterTimer?.code === session.user_code && masterRemainingSecs === 0);
 
   useEffect(() => {
-    if (mode !== 'master' || !session || isExpired) return;
+    if (mode !== 'master' || !session || isMasterExpired) return;
     setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [mode, session, isExpired]);
+  }, [mode, session, isMasterExpired]);
 
   useEffect(() => {
-    if (mode !== 'master' || !session || !isExpired) return;
+    if (mode !== 'master' || !session || !isMasterExpired) return;
     if (expiredNotifiedRef.current === session.user_code) return;
     expiredNotifiedRef.current = session.user_code;
     onPairingExpired();
-  }, [mode, session, isExpired, onPairingExpired]);
+  }, [mode, session, isMasterExpired, onPairingExpired]);
+
+  // Monotonic countdown for Secondary LAN pairing approval wait.
+  const secRemainingSecs = pendingPair
+    ? Math.max(0, pendingPair.totalSecs - Math.floor((nowMs - pendingPair.startedAtMs) / 1000))
+    : 0;
+  const isSecExpired = Boolean(pendingPair && secRemainingSecs === 0);
+
+  useEffect(() => {
+    if (mode !== 'secondary_waiting' || !pendingPair) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [mode, pendingPair]);
+
+  useEffect(() => {
+    if (mode !== 'secondary_waiting' || !pendingPair || !isSecExpired) return;
+    setPendingPair(null);
+    setSecPollWarning(null);
+    setSecError('Pairing request expired before it was approved on the Host Terminal. Send a new request to try again.');
+    setMode('secondary');
+  }, [mode, pendingPair, isSecExpired]);
+
+  // Poll Host Terminal for tap-to-approve status.
+  useEffect(() => {
+    if (mode !== 'secondary_waiting' || !pendingPair) return;
+    const electron = window.rasavaElectron;
+    if (!electron) return;
+    let cancelled = false;
+    let inFlight = false;
+
+    const timer = window.setInterval(() => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      void electron
+        .lanPairPoll({
+          baseUrl: pendingPair.baseUrl,
+          requestId: pendingPair.requestId,
+          pollSecret: pendingPair.pollSecret,
+        })
+        .then((res) => {
+          if (cancelled) return;
+          if (res.status === 'APPROVED' && res.secondaryTerminal) {
+            setPendingPair(null);
+            setSecPollWarning(null);
+            onSecondaryPaired(res.secondaryTerminal);
+            return;
+          }
+          if (res.status === 'REJECTED') {
+            setPendingPair(null);
+            setSecPollWarning(null);
+            setSecError('Link request was declined on the Host Terminal.');
+            setMode('secondary');
+            return;
+          }
+          if (res.status === 'EXPIRED') {
+            setPendingPair(null);
+            setSecPollWarning(null);
+            setSecError('Pairing request expired. Please send a new request.');
+            setMode('secondary');
+            return;
+          }
+          if (res.status === 'UPGRADE_REQUIRED') {
+            setPendingPair(null);
+            setSecPollWarning(null);
+            setSecError(res.error || 'Update this Node Terminal before pairing with the Host Terminal.');
+            setMode('secondary');
+            return;
+          }
+          if (res.status === 'NETWORK_ERROR' || res.status === 'ERROR' || res.status === 'RATE_LIMITED') {
+            setSecPollWarning(res.error || 'Waiting to reconnect to the Host Terminal…');
+            return;
+          }
+          setSecPollWarning(null);
+          if (typeof res.expires_at === 'number') {
+            const nextTotal = Math.max(
+              1,
+              Math.round(res.expires_at - Math.floor(pendingPair.startedAtMs / 1000)),
+            );
+            if (nextTotal > 0 && nextTotal <= 600 && Math.abs(nextTotal - pendingPair.totalSecs) > 5) {
+              setPendingPair((prev) => (prev ? { ...prev, totalSecs: nextTotal } : prev));
+            }
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setSecPollWarning('Could not reach the Host Terminal. Retrying automatically…');
+          }
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [mode, pendingPair, onSecondaryPaired]);
 
   async function copyText(text: string, which: 'code' | 'url') {
     try {
@@ -222,99 +420,54 @@ export function PairingGate({
       setSecError(null);
       setAddrError(null);
       setNameError(null);
+      setSecPollWarning(null);
       setPendingPair(null);
       setMode('secondary');
     }
   }
 
   function handleBackToChoose() {
+    scanSeqRef.current += 1;
+    healthSeqRef.current += 1;
     if (mode === 'master') {
       onCancelPairing();
     }
+    setScanBusy(false);
+    setHasScanned(false);
+    setDiscovered([]);
+    setSelectedMasterUrl(null);
+    setManualIpOpen(false);
     setSecError(null);
+    setSecPollWarning(null);
     setAddrError(null);
     setNameError(null);
     setPendingPair(null);
     setLanCheck('idle');
+    setLanCheckMessage(null);
+    setTestedMasterLabel(null);
     setMode('choose');
   }
 
   function handleStepClick(index: number) {
     if (index === 0 && (mode === 'master' || mode === 'secondary' || mode === 'secondary_waiting')) {
       handleBackToChoose();
+    } else if (index === 1 && mode === 'secondary_waiting') {
+      setPendingPair(null);
+      setSecPollWarning(null);
+      setMode('secondary');
     }
   }
 
   function handleMasterAddrChange(raw: string) {
+    healthSeqRef.current += 1;
     setMasterAddr(raw.trim());
     setAddrError(null);
     setSecError(null);
     setLanCheck('idle');
+    setLanCheckMessage(null);
     setTestedMasterLabel(null);
     setSelectedMasterUrl(null);
   }
-
-  async function handleTestMasterConnection() {
-    const electron = window.rasavaElectron;
-    if (!electron) return;
-    setAddrError(null);
-    setSecError(null);
-    setTestedMasterLabel(null);
-    const baseUrl = normalizeLanBaseUrl(masterAddr);
-    if (!baseUrl) {
-      setAddrError('Enter the Host Terminal IP address first.');
-      return;
-    }
-    setLanCheck('checking');
-    try {
-      const res = await electron.lanHealth(baseUrl);
-      if (res.ok && res.data) {
-        const label = res.data.outlet_name
-          ? `${res.data.outlet_name}${res.data.station_code ? ` (${res.data.station_code})` : ''}`
-          : baseUrl;
-        setTestedMasterLabel(label);
-        setLanCheck('reachable');
-      } else {
-        setLanCheck('unreachable');
-      }
-    } finally {
-      // handled above
-    }
-  }
-
-  useEffect(() => {
-    if (mode !== 'secondary_waiting' || !pendingPair) return;
-    const electron = window.rasavaElectron;
-    if (!electron) return;
-    let cancelled = false;
-    const timer = window.setInterval(() => {
-      void electron
-        .lanPairPoll({
-          baseUrl: pendingPair.baseUrl,
-          requestId: pendingPair.requestId,
-          pollSecret: pendingPair.pollSecret,
-        })
-        .then((res) => {
-          if (cancelled) return;
-          if (res.status === 'APPROVED' && res.secondaryTerminal) {
-            setPendingPair(null);
-            onSecondaryPaired(res.secondaryTerminal);
-          } else if (res.status === 'REJECTED') {
-            setPendingPair(null);
-            setSecError('Link request was declined on the Host Terminal.');
-            setMode('secondary');
-          } else if (res.status === 'EXPIRED') {
-            setPendingPair(null);
-            setSecError('Pairing request expired. Please send a new request.');
-            setMode('secondary');
-          }
-        });
-    }, 2000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [mode, pendingPair, onSecondaryPaired]);
 
   async function handleConnectSecondary(e?: FormEvent) {
     e?.preventDefault();
@@ -336,25 +489,42 @@ export function PairingGate({
       setNameError('Enter a name for this terminal.');
       hasError = true;
     }
+    if (lanCheck === 'incompatible') {
+      setSecError(lanCheckMessage || 'App versions between this terminal and the Host Terminal are incompatible.');
+      return;
+    }
     if (hasError) return;
 
     setSecBusy(true);
     try {
       const res = await electron.lanPairRequest({ baseUrl, deviceName: trimmedName });
       if (!res.ok || !res.data) {
-        setLanCheck('unreachable');
+        if (res.status === 426) {
+          setLanCheck('incompatible');
+        } else {
+          setLanCheck('unreachable');
+        }
         setSecError(res.error || `Could not reach ${baseUrl}. Check Wi-Fi and firewall port 47890.`);
         return;
       }
       setLanCheck('reachable');
+      const now = Date.now();
+      const serverExpiresMs =
+        typeof res.data.expires_at === 'number' ? res.data.expires_at * 1000 : NaN;
       setPendingPair({
         baseUrl: res.baseUrl || baseUrl,
         requestId: res.data.request_id,
         pollSecret: res.data.poll_secret,
         matchCode: res.data.match_code,
         outletName: res.data.outlet_name,
+        startedAtMs: now,
+        totalSecs: computeSafeDurationSecs(serverExpiresMs, DEFAULT_LAN_TTL_SECS),
       });
+      setSecPollWarning(null);
       setMode('secondary_waiting');
+    } catch {
+      setLanCheck('unreachable');
+      setSecError(`Could not reach ${baseUrl}. Check Wi-Fi and confirm the Host Terminal is open.`);
     } finally {
       setSecBusy(false);
     }
@@ -366,6 +536,31 @@ export function PairingGate({
       : MASTER_STEPS;
 
   const activeStep = mode === 'choose' ? 0 : mode === 'secondary_waiting' ? 2 : 1;
+
+  const bridgeBanner = !isBridgeReady ? (
+    <Banner
+      status={bridgeState === 'failed' ? 'error' : 'info'}
+      title={
+        bridgeState === 'failed'
+          ? 'Local service stopped'
+          : bridgeState === 'restarting'
+            ? 'Restarting local service…'
+            : 'Starting local service…'
+      }
+      description={
+        bridgeState === 'failed'
+          ? 'Rasava Orbit needs its local database service running before setup can continue.'
+          : 'Wait a moment for this computer to finish initializing.'
+      }
+      endContent={
+        bridgeState === 'failed' ? (
+          <Button label="Restart" size="sm" variant="secondary" onClick={onRestartBridge} />
+        ) : (
+          <Spinner size="sm" />
+        )
+      }
+    />
+  ) : null;
 
   // Step 1: Role Selection
   if (mode === 'choose') {
@@ -392,30 +587,7 @@ export function PairingGate({
           </Text>
         </VStack>
 
-        {!isBridgeReady && (
-          <Banner
-            status={bridgeState === 'failed' ? 'error' : 'info'}
-            title={
-              bridgeState === 'failed'
-                ? 'Local service stopped'
-                : bridgeState === 'restarting'
-                  ? 'Restarting local service…'
-                  : 'Starting local service…'
-            }
-            description={
-              bridgeState === 'failed'
-                ? 'Rasava Orbit needs its local database service running before setup can continue.'
-                : 'Wait a moment for this computer to finish initializing.'
-            }
-            endContent={
-              bridgeState === 'failed' ? (
-                <Button label="Restart" size="sm" variant="secondary" onClick={onRestartBridge} />
-              ) : (
-                <Spinner size="sm" />
-              )
-            }
-          />
-        )}
+        {bridgeBanner}
 
         <SelectableCardGroup
           label="Terminal role"
@@ -462,8 +634,7 @@ export function PairingGate({
 
   // Step 2A: Master Station Cloud Link
   if (mode === 'master') {
-    const totalSecs = lifetimeRef.current.totalSecs || 300;
-    const isLowTime = remainingSecs <= 60;
+    const isLowTime = masterRemainingSecs <= 60;
 
     return (
       <SetupShell
@@ -471,11 +642,7 @@ export function PairingGate({
         activeStep={activeStep}
         onStepClick={handleStepClick}
         footerStart={
-          <Button
-            label="Back"
-            variant="ghost"
-            onClick={handleBackToChoose}
-          />
+          <Button label="Back" variant="ghost" onClick={handleBackToChoose} />
         }
       >
         <VStack gap={1} width="100%">
@@ -486,6 +653,8 @@ export function PairingGate({
             Enter this one-time code in Rasava Meridian to connect this computer to your outlet.
           </Text>
         </VStack>
+
+        {bridgeBanner}
 
         {pairBusy && !session ? (
           <Center paddingBlock={8} width="100%">
@@ -514,6 +683,7 @@ export function PairingGate({
                   label="Try Again"
                   variant="primary"
                   isLoading={pairBusy}
+                  isDisabled={!isBridgeReady}
                   onClick={onStartPairing}
                 />
               }
@@ -534,7 +704,7 @@ export function PairingGate({
               </List>
             </Collapsible>
           </VStack>
-        ) : isExpired ? (
+        ) : isMasterExpired ? (
           <EmptyState
             headingLevel={3}
             icon={<Icon icon={Clock} size="lg" color="secondary" />}
@@ -545,6 +715,7 @@ export function PairingGate({
                 label="Generate New Code"
                 variant="primary"
                 isLoading={pairBusy}
+                isDisabled={!isBridgeReady}
                 onClick={onStartPairing}
               />
             }
@@ -568,13 +739,13 @@ export function PairingGate({
                 label="One-time link code"
                 isLabelHidden
                 isReadOnly
-                value={session!.user_code}
+                value={session.user_code}
                 width="100%"
               />
               <Button
                 label={copiedCode ? 'Copied' : 'Copy Code'}
                 variant="primary"
-                onClick={() => void copyText(session!.user_code, 'code')}
+                onClick={() => void copyText(session.user_code, 'code')}
               />
             </InputGroup>
 
@@ -584,8 +755,8 @@ export function PairingGate({
                 label={
                   <Text>
                     Open{' '}
-                    <Link href={session!.verify_url} isExternalLink>
-                      {getShortVerifyHost(session!.verify_url)}
+                    <Link href={session.verify_url} isExternalLink>
+                      {getShortVerifyHost(session.verify_url)}
                     </Link>{' '}
                     and go to Terminal Fleet
                   </Text>
@@ -609,14 +780,14 @@ export function PairingGate({
                   </Text>
                 </HStack>
                 <Text type="supporting" color="secondary" hasTabularNumbers>
-                  Expires in {formatCountdown(remainingSecs)}
+                  Expires in {formatCountdown(masterRemainingSecs)}
                 </Text>
               </HStack>
               <ProgressBar
                 label="Link code time remaining"
                 isLabelHidden
-                value={remainingSecs}
-                max={totalSecs}
+                value={masterRemainingSecs}
+                max={masterTotalSecs}
                 variant={isLowTime ? 'warning' : 'accent'}
               />
             </VStack>
@@ -624,9 +795,9 @@ export function PairingGate({
             <Divider />
 
             <MetadataList columns="single" label={{ position: 'start', width: 140 }}>
-              {session!.hostname && (
+              {session.hostname && (
                 <MetadataListItem label="Computer name">
-                  <Code>{session!.hostname}</Code>
+                  <Code>{session.hostname}</Code>
                 </MetadataListItem>
               )}
               <MetadataListItem label="Approval link">
@@ -635,13 +806,13 @@ export function PairingGate({
                     label="Approval link"
                     isLabelHidden
                     isReadOnly
-                    value={session!.verify_url}
+                    value={session.verify_url}
                     width="100%"
                   />
                   <Button
                     label={copiedUrl ? 'Copied' : 'Copy'}
                     variant="secondary"
-                    onClick={() => void copyText(session!.verify_url, 'url')}
+                    onClick={() => void copyText(session.verify_url, 'url')}
                   />
                 </InputGroup>
               </MetadataListItem>
@@ -656,19 +827,25 @@ export function PairingGate({
   if (mode === 'secondary') {
     const ipStatus = addrError
       ? { type: 'error' as const, message: addrError }
-      : lanCheck === 'reachable'
-        ? {
-            type: 'success' as const,
-            message: testedMasterLabel
-              ? `Verified Host Terminal: ${testedMasterLabel}`
-              : `Host Terminal reachable at ${normalizeLanBaseUrl(masterAddr)}`,
-          }
-        : lanCheck === 'unreachable'
-          ? {
-              type: 'warning' as const,
-              message: 'Not reachable — keep both devices on the same Wi-Fi (avoid Guest Wi-Fi / AP isolation) and confirm Master PC is open.',
-            }
-          : undefined;
+      : lanCheck === 'incompatible'
+        ? { type: 'error' as const, message: lanCheckMessage || 'Incompatible app version.' }
+        : lanCheck === 'soft_update'
+          ? { type: 'warning' as const, message: lanCheckMessage || 'An update is recommended.' }
+          : lanCheck === 'reachable'
+            ? {
+                type: 'success' as const,
+                message: testedMasterLabel
+                  ? `Verified Host Terminal: ${testedMasterLabel}`
+                  : `Host Terminal reachable at ${normalizeLanBaseUrl(masterAddr)}`,
+              }
+            : lanCheck === 'unreachable'
+              ? {
+                  type: 'warning' as const,
+                  message:
+                    lanCheckMessage ||
+                    'Not reachable — keep both devices on the same Wi-Fi (avoid Guest Wi-Fi / AP isolation) and confirm the Host Terminal is open.',
+                }
+              : undefined;
 
     return (
       <SetupShell
@@ -677,11 +854,7 @@ export function PairingGate({
         onStepClick={handleStepClick}
         footnote="No internet required · Devices communicate directly over shop Wi-Fi"
         footerStart={
-          <Button
-            label="Back"
-            variant="ghost"
-            onClick={handleBackToChoose}
-          />
+          <Button label="Back" variant="ghost" onClick={handleBackToChoose} />
         }
         footerEnd={
           <Button
@@ -690,6 +863,7 @@ export function PairingGate({
             label="Request Pairing"
             variant="primary"
             isLoading={secBusy}
+            isDisabled={!isBridgeReady || lanCheck === 'incompatible'}
           />
         }
       >
@@ -702,132 +876,149 @@ export function PairingGate({
           </Text>
         </VStack>
 
+        {bridgeBanner}
+
         {secError && (
           <Banner status="error" container="card" title="Could not connect" description={secError} />
         )}
 
-        <form
-          id="secondary-connect-form"
-          onSubmit={(e) => void handleConnectSecondary(e)}
-          noValidate
-          style={{ width: '100%' }}
-        >
-          <FormLayout direction="vertical">
-            <VStack gap={2} width="100%">
-              <HStack justify="between" vAlign="center" width="100%" gap={2}>
-                <Text type="label" weight="semibold">
-                  Host Terminals on this Wi-Fi
-                </Text>
-                <Button
-                  label={scanBusy ? 'Scanning…' : 'Rescan'}
-                  size="sm"
-                  variant="ghost"
-                  isDisabled={scanBusy}
-                  onClick={() => void scanForMasters()}
-                />
-              </HStack>
+        {!manualIpOpen && (lanCheck === 'incompatible' || lanCheck === 'soft_update' || lanCheck === 'unreachable') && lanCheckMessage && (
+          <Banner
+            status={lanCheck === 'incompatible' ? 'error' : 'warning'}
+            container="card"
+            title={
+              lanCheck === 'incompatible'
+                ? 'Version mismatch'
+                : lanCheck === 'soft_update'
+                  ? 'Update recommended'
+                  : 'Host unreachable'
+            }
+            description={lanCheckMessage}
+          />
+        )}
 
-              {scanBusy && discovered.length === 0 ? (
-                <HStack gap={2} vAlign="center">
-                  <Spinner size="sm" />
-                  <Text color="secondary">Searching for Host Terminal over local Wi-Fi…</Text>
+        <VStack width="100%">
+          <form
+            id="secondary-connect-form"
+            onSubmit={(e) => void handleConnectSecondary(e)}
+            noValidate
+          >
+            <FormLayout direction="vertical">
+              <VStack gap={2} width="100%">
+                <HStack justify="between" vAlign="center" width="100%" gap={2}>
+                  <Text type="label" weight="semibold">
+                    Host Terminals on this Wi-Fi
+                  </Text>
+                  <Button
+                    label={scanBusy ? 'Scanning…' : 'Rescan'}
+                    size="sm"
+                    variant="ghost"
+                    isDisabled={scanBusy}
+                    onClick={() => void scanForMasters()}
+                  />
                 </HStack>
-              ) : discovered.length > 0 ? (
-                <SelectableCardGroup
-                  label="Discovered Host Terminals"
-                  isLabelHidden
-                  orientation="vertical"
-                  value={selectedMasterUrl}
-                  onChange={(url) => {
-                    const match = discovered.find((m) => m.base_url === url);
-                    if (!match) return;
-                    setSelectedMasterUrl(match.base_url);
-                    setMasterAddr(`${match.ip}:${match.port}`);
-                    setAddrError(null);
-                    setSecError(null);
-                    setLanCheck('reachable');
-                  }}
-                >
-                  {discovered.map((m) => (
-                    <SelectableCard
-                      key={m.base_url}
-                      value={m.base_url}
-                      label={m.outlet_name}
-                      padding={3}
-                      width="100%"
-                      renderIndicator={(props) => <RadioIndicator {...props} />}
-                    >
-                      <Item
-                        align="first-line"
-                        density="compact"
-                        label={<Text weight="semibold">{m.outlet_name}</Text>}
-                        description={
-                          <Text type="supporting" color="secondary">
-                            {m.station_code ? `${m.station_code} · ` : ''}
-                            {m.ip}:{m.port}
-                          </Text>
-                        }
-                      />
-                    </SelectableCard>
-                  ))}
-                </SelectableCardGroup>
-              ) : hasScanned ? (
-                <Text color="secondary">
-                  No Host Terminal found automatically. Enter its IP address below.
-                </Text>
-              ) : null}
 
-              <HStack>
-                <Button
-                  label={manualIpOpen ? 'Hide manual IP entry' : 'Enter IP address manually'}
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setManualIpOpen((prev) => !prev)}
-                />
-              </HStack>
-            </VStack>
+                {scanBusy && discovered.length === 0 ? (
+                  <HStack gap={2} vAlign="center">
+                    <Spinner size="sm" />
+                    <Text color="secondary">Searching for Host Terminal over local Wi-Fi…</Text>
+                  </HStack>
+                ) : discovered.length > 0 ? (
+                  <SelectableCardGroup
+                    label="Discovered Host Terminals"
+                    isLabelHidden
+                    orientation="vertical"
+                    value={selectedMasterUrl}
+                    onChange={(url) => {
+                      const match = discovered.find((m) => m.base_url === url);
+                      if (!match) return;
+                      setSelectedMasterUrl(match.base_url);
+                      setMasterAddr(`${match.ip}:${match.port}`);
+                      void verifyMasterHealth(match.base_url);
+                    }}
+                  >
+                    {discovered.map((m) => (
+                      <SelectableCard
+                        key={m.base_url}
+                        value={m.base_url}
+                        label={m.outlet_name}
+                        padding={3}
+                        width="100%"
+                        renderIndicator={(props) => <RadioIndicator {...props} />}
+                      >
+                        <Item
+                          align="first-line"
+                          density="compact"
+                          label={<Text weight="semibold">{m.outlet_name}</Text>}
+                          description={
+                            <Text type="supporting" color="secondary">
+                              {m.station_code ? `${m.station_code} · ` : ''}
+                              {m.ip}:{m.port}
+                              {m.version ? ` · v${m.version}` : ''}
+                            </Text>
+                          }
+                        />
+                      </SelectableCard>
+                    ))}
+                  </SelectableCardGroup>
+                ) : hasScanned ? (
+                  <Text color="secondary">
+                    No Host Terminal found automatically. Enter its IP address below.
+                  </Text>
+                ) : null}
 
-            {manualIpOpen && (
-              <InputGroup
-                label="Host Terminal IP Address"
-                description="Enter the IP address shown on your Host Terminal (e.g. 192.168.1.10)."
-                isRequired
-                status={ipStatus}
-              >
-                <TextInput
+                <HStack>
+                  <Button
+                    label={manualIpOpen ? 'Hide manual IP entry' : 'Enter IP address manually'}
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setManualIpOpen((prev) => !prev)}
+                  />
+                </HStack>
+              </VStack>
+
+              {manualIpOpen && (
+                <InputGroup
                   label="Host Terminal IP Address"
-                  isLabelHidden
-                  placeholder="192.168.1.10"
-                  value={masterAddr}
-                  onChange={handleMasterAddrChange}
-                  hasClear
-                  width="100%"
-                />
-                <Button
-                  label="Test"
-                  variant="secondary"
-                  isLoading={lanCheck === 'checking'}
-                  isDisabled={!masterAddr.trim()}
-                  onClick={() => void handleTestMasterConnection()}
-                />
-              </InputGroup>
-            )}
+                  description="Enter the IP address shown on your Host Terminal (e.g. 192.168.1.10)."
+                  isRequired
+                  status={ipStatus}
+                >
+                  <TextInput
+                    label="Host Terminal IP Address"
+                    isLabelHidden
+                    placeholder="192.168.1.10"
+                    value={masterAddr}
+                    onChange={handleMasterAddrChange}
+                    hasClear
+                    width="100%"
+                  />
+                  <Button
+                    label="Test"
+                    variant="secondary"
+                    isLoading={lanCheck === 'checking'}
+                    isDisabled={!masterAddr.trim()}
+                    onClick={() => void verifyMasterHealth(masterAddr)}
+                  />
+                </InputGroup>
+              )}
 
-            <TextInput
-              label="Terminal Name"
-              description="Shown on the Host Terminal when approving this Node Terminal."
-              placeholder="Counter 2"
-              value={deviceName}
-              onChange={(v) => {
-                setDeviceName(v);
-                setNameError(null);
-              }}
-              status={nameError ? { type: 'error', message: nameError } : undefined}
-              isRequired
-              width="100%"
-            />
-          </FormLayout>
-        </form>
+              <TextInput
+                label="Terminal Name"
+                description="Shown on the Host Terminal when approving this Node Terminal."
+                placeholder="Counter 2"
+                value={deviceName}
+                onChange={(v) => {
+                  setDeviceName(v);
+                  setNameError(null);
+                }}
+                status={nameError ? { type: 'error', message: nameError } : undefined}
+                isRequired
+                width="100%"
+              />
+            </FormLayout>
+          </form>
+        </VStack>
 
         <Divider />
 
@@ -851,6 +1042,9 @@ export function PairingGate({
   }
 
   // Step 3B: Waiting for Tap-to-Approve on Master Station
+  const secTotalSecs = pendingPair?.totalSecs || DEFAULT_LAN_TTL_SECS;
+  const isSecLowTime = secRemainingSecs <= 30;
+
   return (
     <SetupShell
       steps={[
@@ -859,12 +1053,14 @@ export function PairingGate({
         { label: 'Approve' },
       ]}
       activeStep={2}
+      onStepClick={handleStepClick}
       footerStart={
         <Button
           label="Cancel"
           variant="ghost"
           onClick={() => {
             setPendingPair(null);
+            setSecPollWarning(null);
             setMode('secondary');
           }}
         />
@@ -886,6 +1082,15 @@ export function PairingGate({
         }
       />
 
+      {secPollWarning && (
+        <Banner
+          status="warning"
+          container="card"
+          title="Connection interrupted"
+          description={secPollWarning}
+        />
+      )}
+
       <Divider />
 
       <VStack gap={2} hAlign="center" width="100%">
@@ -893,9 +1098,29 @@ export function PairingGate({
         <Heading level={1} weight="bold">
           {pendingPair?.matchCode || '----'}
         </Heading>
-        <Text type="supporting" color="secondary">
-          Verify this code matches the prompt on the Host Terminal before approving.
+        <Text type="supporting" color="secondary" justify="center">
+          Enter this 4-digit code in the approval prompt on the Host Terminal (or in Terminal Setup → Connected Terminals).
         </Text>
+      </VStack>
+
+      <Divider />
+
+      <VStack gap={2} width="100%">
+        <HStack justify="between" vAlign="center" width="100%" wrap="wrap" gap={2}>
+          <Text type="supporting" color="secondary">
+            {deviceName.trim() || 'Node Terminal'} → {pendingPair?.baseUrl}
+          </Text>
+          <Text type="supporting" color="secondary" hasTabularNumbers>
+            Expires in {formatCountdown(secRemainingSecs)}
+          </Text>
+        </HStack>
+        <ProgressBar
+          label="Approval request time remaining"
+          isLabelHidden
+          value={secRemainingSecs}
+          max={secTotalSecs}
+          variant={isSecLowTime ? 'warning' : 'accent'}
+        />
       </VStack>
     </SetupShell>
   );

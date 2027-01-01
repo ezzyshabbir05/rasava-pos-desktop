@@ -1,7 +1,6 @@
 node_modules/
 dist/
 release/
-bridge/target/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

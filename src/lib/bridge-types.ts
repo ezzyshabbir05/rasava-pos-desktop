@@ -109,16 +109,115 @@ import type { DiscountPreset } from './pos-types.ts';
 export interface PairingPollResult {
   status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED';
   reason?: string | null;
+  initial_sync_ok?: boolean;
+  initial_sync_error?: string | null;
+}
+
+export interface OrderChannelDto {
+  code: string;
+  label: string;
+  requires_table: boolean;
+  requires_address: boolean;
+  requires_phone: boolean;
+  requires_rider?: boolean;
+  payment_timing_override?: 'INHERIT' | 'PAY_FIRST' | 'PAY_LATER';
+  kitchen_handling_hint?: 'NONE' | 'PLATE' | 'PACK' | 'PICKUP' | 'DISPATCH';
+  tax_supply_type?: 'RESTAURANT_SERVICE' | 'GOODS_RETAIL';
+  auto_apply_packing_charges?: boolean;
+  channel_short_prefix?: string;
+  allow_discounts?: boolean;
+  is_active: boolean;
+  display_order: number;
+}
+
+export interface TerminalProfileDto {
+  id: string;
+  code: string;
+  name: string;
+  default_pos_mode: 'TABLES' | 'QUICK_ORDER' | 'ACTIVE_CHECKS' | 'TOKEN_QUEUE' | 'DELIVERY_HUB' | null;
+  default_channel_code: string | null;
+  allowed_routes: string[];
+  allowed_station_codes: string[];
+  pos_density: 'COMPACT_GRID' | 'STANDARD' | 'VISUAL_CARDS' | null;
+  is_default: boolean;
+  is_active: boolean;
+}
+
+export interface DesktopOperationalConfig {
+  service?: {
+    defaultPosMode?: 'TABLES' | 'QUICK_ORDER' | 'ACTIVE_CHECKS' | 'TOKEN_QUEUE' | 'DELIVERY_HUB';
+    paymentTiming?: 'PAY_FIRST' | 'PAY_LATER' | 'BY_CHANNEL';
+    tableManagementMode?: 'OFF' | 'SIMPLE_GRID' | 'FULL_FLOORPLAN';
+    tableLifecycleMode?: 'SIMPLE' | 'EXTENDED';
+    openTabsEnabled?: boolean;
+    coversPromptMode?: 'OFF' | 'OPTIONAL' | 'REQUIRED';
+    seatTrackingEnabled?: boolean;
+  };
+  token?: {
+    numberingMode?: 'ORDER_SEQ' | 'DAILY_TOKEN' | 'HYBRID';
+    prefix?: string;
+    dailyReset?: boolean;
+    perChannel?: boolean;
+    displayEnabled?: boolean;
+  };
+  kitchen?: {
+    kotMode?: 'FULL' | 'KDS_ONLY' | 'OFF_DIRECT_COUNTER';
+    coursingMode?: 'OFF' | 'OPTIONAL' | 'REQUIRED';
+    kdsAudioAlert?: boolean;
+  };
+  catalog?: {
+    posDensity?: 'COMPACT_GRID' | 'STANDARD' | 'VISUAL_CARDS';
+    showItemImagesInPos?: boolean;
+    shortcodeEntryEnabled?: boolean;
+    barcodeScanningEnabled?: boolean;
+    weightedItemsEnabled?: boolean;
+  };
+  hospitality?: {
+    reservationsEnabled?: boolean;
+    waitlistEnabled?: boolean;
+    guestCaptureMode?: 'OFF' | 'OPTIONAL' | 'PROMPT_PHONE' | 'REQUIRED_PHONE';
+  };
+  labels?: {
+    tables?: string;
+    orders?: string;
+    kots?: string;
+    dineIn?: string;
+  };
+}
+
+export interface VirtualBrandDto {
+  id: string;
+  code: string;
+  name: string;
+  channel_codes: string[];
+  accent_label: string;
+  is_active: boolean;
+}
+
+export interface HappyHourRuleDto {
+  id: string;
+  name: string;
+  days_of_week: number[];
+  start_time: string;
+  end_time: string;
+  discount_bps: number;
+  category_ids: string[];
+  channel_codes: string[];
+  is_active: boolean;
 }
 
 export interface LocalConfig {
+  outlet_type?: string;
   outlet_settings: {
     gst_registration_type: string;
+    specified_premises_18pct?: boolean;
     tax_pricing_mode: string;
     rounding_mode: string;
     discount_base: string;
     invoice_number_template: string;
     kot_prefix: string;
+    kot_daily_reset?: boolean;
+    kot_copies?: number;
     kds_warning_minutes: number;
     kds_overdue_minutes: number;
     upi_vpa?: string | null;
@@ -133,8 +232,14 @@ export interface LocalConfig {
     bill_copies?: number;
     kot_show_guest_name?: boolean;
     require_void_reason?: boolean;
+    inventory_mode?: string;
+    operational_config?: DesktopOperationalConfig;
   } | null;
   tax_slabs?: Array<{ code: string; label: string; rate_bps: number }>;
+  order_channels?: OrderChannelDto[];
+  terminal_profiles?: TerminalProfileDto[];
+  virtual_brands?: VirtualBrandDto[];
+  happy_hour_rules?: HappyHourRuleDto[];
   payment_methods?: Array<{
     code: string;
     name: string;
@@ -149,12 +254,4 @@ export interface LocalConfig {
   discounts?: DiscountPreset[];
   staff_count: number;
   roles_count: number;
-}
-
-export interface SyncLogRow extends Record<string, unknown> {
-  id: number;
-  event_type: string;
-  status: string;
-  message: string;
-  created_at: number;
 }

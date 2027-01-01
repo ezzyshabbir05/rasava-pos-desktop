@@ -34,7 +34,6 @@ import {
 } from '../../lib/pos-types.ts';
 import {
   hasPermission,
-  type PermissionCode,
   type StaffSession,
 } from '../../lib/permissions.ts';
 import {
@@ -45,7 +44,6 @@ import {
 import { FormDialog } from '../ui/FormDialog.tsx';
 import { SidePane } from '../ui/SidePane.tsx';
 import { TablePagination } from '../ui/TablePagination.tsx';
-import { ManagerApprovalDialog } from './ManagerApprovalDialog.tsx';
 import { ReceiptPreviewDialog } from './ReceiptPreviewDialog.tsx';
 import { RefundCreditNoteDialog } from './RefundCreditNoteDialog.tsx';
 import { SettlePaymentDialog } from './SettlePaymentDialog.tsx';
@@ -101,11 +99,6 @@ export function OrdersBillingPage({
   const [cancelInv, setCancelInv] = useState<InvoiceRecord | null>(null);
   const [cancelReason, setCancelReason] = useState('');
   const [cancelBusy, setCancelBusy] = useState(false);
-  const [pinAction, setPinAction] = useState<{
-    title: string;
-    requiredPermission: PermissionCode;
-    run: (approvalToken: string) => Promise<void>;
-  } | null>(null);
 
   const loadInvoices = useCallback(async () => {
     if (!electron) return;
@@ -133,7 +126,7 @@ export function OrdersBillingPage({
     [electron],
   );
 
-  async function runReprint(inv: InvoiceRecord, approvalToken?: string) {
+  async function runReprint(inv: InvoiceRecord) {
     if (!electron) return;
     const r = await electron.bridge<{
       is_reprint: boolean;
@@ -141,7 +134,7 @@ export function OrdersBillingPage({
       original_printed_at: number | null;
     }>(`/local/invoices/${inv.id}/reprint`, {
       method: 'POST',
-      body: { approval_token: approvalToken },
+      body: {},
     });
     if (!r.ok || !r.data) {
       toast({ type: 'error', body: r.error?.message || 'Reprint failed' });
@@ -156,13 +149,13 @@ export function OrdersBillingPage({
     if (drawerOrder) void openOrderDrawer(drawerOrder.id);
   }
 
-  async function runCancelInvoice(inv: InvoiceRecord, reason: string, approvalToken?: string) {
+  async function runCancelInvoice(inv: InvoiceRecord, reason: string) {
     if (!electron) return;
     setCancelBusy(true);
     try {
       const res = await electron.bridge(`/local/invoices/${inv.id}/cancel`, {
         method: 'POST',
-        body: { reason: reason.trim() || 'Cancelled by cashier', approval_token: approvalToken },
+        body: { reason: reason.trim() || 'Cancelled by cashier' },
       });
       if (!res.ok) {
         toast({ type: 'error', body: res.error?.message || 'Cancel failed' });
@@ -295,12 +288,7 @@ export function OrdersBillingPage({
       width: pixel(145),
       renderCell: (i) => {
         const d = getInvoiceStatusDisplay(i.status);
-        return (
-          <HStack gap={1} vAlign="center">
-            <Badge label={d.label} variant={d.variant} />
-            {i.reprint_count > 0 && <Badge label={`R#${i.reprint_count}`} variant="warning" />}
-          </HStack>
-        );
+        return <Badge label={d.label} variant={d.variant} />;
       },
     },
     {
@@ -335,10 +323,9 @@ export function OrdersBillingPage({
                 ? hasPermission(session, 'pos.settle') || hasPermission(session, 'pos.reprint')
                 : hasPermission(session, 'pos.reprint');
               if (!canPrint) {
-                setPinAction({
-                  title: `Authorize Reprint (${i.invoice_number})`,
-                  requiredPermission: 'pos.reprint',
-                  run: (token) => runReprint(i, token),
+                toast({
+                  type: 'error',
+                  body: 'Your role cannot reprint invoices. Ask a manager to switch operator.',
                 });
               } else {
                 void runReprint(i);
@@ -580,10 +567,9 @@ export function OrdersBillingPage({
                                   ? hasPermission(session, 'pos.settle') || hasPermission(session, 'pos.reprint')
                                   : hasPermission(session, 'pos.reprint');
                                 if (!canPrint) {
-                                  setPinAction({
-                                    title: `Authorize Reprint (${inv.invoice_number})`,
-                                    requiredPermission: 'pos.reprint',
-                                    run: (token) => runReprint(inv, token),
+                                  toast({
+                                    type: 'error',
+                                    body: 'Your role cannot reprint invoices. Ask a manager to switch operator.',
                                   });
                                 } else {
                                   void runReprint(inv);
@@ -669,13 +655,9 @@ export function OrdersBillingPage({
         onSubmit={() => {
           if (!cancelInv) return;
           if (!hasPermission(session, 'pos.cancel_bill')) {
-            const target = cancelInv;
-            const reason = cancelReason;
-            setCancelInv(null);
-            setPinAction({
-              title: `Authorize Cancel (${target.invoice_number})`,
-              requiredPermission: 'pos.cancel_bill',
-              run: (token) => runCancelInvoice(target, reason, token),
+            toast({
+              type: 'error',
+              body: 'Your role cannot cancel invoices. Ask a manager to switch operator.',
             });
             return;
           }
@@ -703,49 +685,32 @@ export function OrdersBillingPage({
         onClose={() => setRefundInv(null)}
         onConfirm={async (payload) => {
           if (!electron || !refundInv) return;
-          const target = refundInv;
-          const runRefund = async (approvalToken?: string) => {
-            setRefundBusy(true);
-            try {
-              const res = await electron.bridge(`/local/invoices/${target.id}/refund`, {
-                method: 'POST',
-                body: { ...payload, approval_token: approvalToken },
-              });
-              if (!res.ok) {
-                toast({ type: 'error', body: res.error?.message || 'Refund failed' });
-                return;
-              }
-              setRefundInv(null);
-              await loadInvoices();
-              if (drawerOrder) void openOrderDrawer(drawerOrder.id);
-              onRefresh();
-              toast({ type: 'info', body: 'Credit note issued & queued for Cloud sync.' });
-            } finally {
-              setRefundBusy(false);
-            }
-          };
           if (!hasPermission(session, 'pos.refund')) {
-            setRefundInv(null);
-            setPinAction({
-              title: `Authorize Refund (${target.invoice_number})`,
-              requiredPermission: 'pos.refund',
-              run: runRefund,
+            toast({
+              type: 'error',
+              body: 'Your role cannot issue refunds. Ask a manager to switch operator.',
             });
             return;
           }
-          await runRefund();
-        }}
-      />
-
-      <ManagerApprovalDialog
-        isOpen={Boolean(pinAction)}
-        title={pinAction?.title}
-        requiredPermission={pinAction?.requiredPermission ?? 'pos.reprint'}
-        onClose={() => setPinAction(null)}
-        onApproved={(res) => {
-          const fn = pinAction?.run;
-          setPinAction(null);
-          if (fn) void fn(res.approvalToken);
+          const target = refundInv;
+          setRefundBusy(true);
+          try {
+            const res = await electron.bridge(`/local/invoices/${target.id}/refund`, {
+              method: 'POST',
+              body: payload,
+            });
+            if (!res.ok) {
+              toast({ type: 'error', body: res.error?.message || 'Refund failed' });
+              return;
+            }
+            setRefundInv(null);
+            await loadInvoices();
+            if (drawerOrder) void openOrderDrawer(drawerOrder.id);
+            onRefresh();
+            toast({ type: 'info', body: 'Credit note issued & queued for Cloud sync.' });
+          } finally {
+            setRefundBusy(false);
+          }
         }}
       />
     </VStack>

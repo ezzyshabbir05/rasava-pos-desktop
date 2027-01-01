@@ -5,6 +5,7 @@ import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { HStack, Layout, LayoutContent, LayoutFooter, VStack } from '@astryxdesign/core/Layout';
 import { NumberInput } from '@astryxdesign/core/NumberInput';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
@@ -32,6 +33,7 @@ export function RefundCreditNoteDialog({
     refund_amount_minor: number;
     tender_type: string;
     reason: string;
+    is_tax_reversal: boolean;
     restock_order_item_ids?: string[];
     waste_order_item_ids?: string[];
   }) => void;
@@ -41,6 +43,7 @@ export function RefundCreditNoteDialog({
   const [amountRs, setAmountRs] = useState<number>(maxRs);
   const [tender, setTender] = useState<string>('CASH');
   const [reason, setReason] = useState<string>('');
+  const [isTaxReversal, setIsTaxReversal] = useState(true);
   const [invTracked, setInvTracked] = useState(false);
   const [restockIds, setRestockIds] = useState<Set<string>>(new Set());
   const [wasteIds, setWasteIds] = useState<Set<string>>(new Set());
@@ -50,6 +53,7 @@ export function RefundCreditNoteDialog({
     setAmountRs(Number((Math.max(0, invoice.paid_minor - (invoice.refunded_minor ?? 0)) / 100).toFixed(2)));
     setTender('CASH');
     setReason('');
+    setIsTaxReversal(true);
     setRestockIds(new Set());
     setWasteIds(new Set());
 
@@ -119,10 +123,22 @@ export function RefundCreditNoteDialog({
         content={
           <LayoutContent>
             <VStack gap={3}>
+              <SegmentedControl
+                label="Refund type"
+                value={isTaxReversal ? 'tax' : 'non_tax'}
+                onChange={(v) => setIsTaxReversal(v === 'tax')}
+              >
+                <SegmentedControlItem label="Reverse GST" value="tax" />
+                <SegmentedControlItem label="No GST Reversal" value="non_tax" />
+              </SegmentedControl>
               <Banner
                 status="info"
-                title="GST Credit Note"
-                description={`Generates a linked Credit Note (CN/FY/...) with proportional tax reversal. Refundable balance: ${formatINR(refundableMinor)}.`}
+                title={isTaxReversal ? 'GST Tax Credit Note' : 'Non-Tax / Commercial Adjustment'}
+                description={
+                  isTaxReversal
+                    ? `Generates a linked Credit Note (CN/FY/...) with proportional GST reversal. Refundable balance: ${formatINR(refundableMinor)}.`
+                    : `Generates a linked Credit Note (CN/FY/...) with ₹0 GST reversed — use for voluntary service charge or non-taxable refunds. Refundable balance: ${formatINR(refundableMinor)}.`
+                }
               />
               <NumberInput
                 label="Refund Amount (₹)"
@@ -195,6 +211,7 @@ export function RefundCreditNoteDialog({
                     refund_amount_minor: amountMinor,
                     tender_type: tender,
                     reason: reason.trim(),
+                    is_tax_reversal: isTaxReversal,
                     restock_order_item_ids: Array.from(restockIds),
                     waste_order_item_ids: Array.from(wasteIds),
                   })

@@ -1,6 +1,7 @@
 import type { ComponentType, SVGProps } from 'react';
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react';
 import {
+  Alert02Icon as HI_Alert02Icon,
   ArrowDataTransferHorizontalIcon as HI_ArrowDataTransferHorizontalIcon,
   ArrowDown01Icon as HI_ArrowDown01Icon,
   ArrowLeft01Icon as HI_ArrowLeft01Icon,
@@ -37,8 +38,8 @@ import {
   PlayCircleIcon as HI_PlayCircleIcon,
   PlusSignIcon as HI_PlusSignIcon,
   PrinterIcon as HI_PrinterIcon,
+  RefreshIcon as HI_RefreshIcon,
   Restaurant01Icon as HI_Restaurant01Icon,
-  RotateLeft01Icon as HI_RotateLeft01Icon,
   Scissor01Icon as HI_Scissor01Icon,
   Search01Icon as HI_Search01Icon,
   Settings01Icon as HI_Settings01Icon,
@@ -49,10 +50,15 @@ import {
   Sun03Icon as HI_Sun03Icon,
   Task01Icon as HI_Task01Icon,
   UnavailableIcon as HI_UnavailableIcon,
+  Undo02Icon as HI_Undo02Icon,
   UserAdd01Icon as HI_UserAdd01Icon,
   UserEdit01Icon as HI_UserEdit01Icon,
   UserGroupIcon as HI_UserGroupIcon,
+  ViewIcon as HI_ViewIcon,
+  ViewOffIcon as HI_ViewOffIcon,
   Wallet01Icon as HI_Wallet01Icon,
+  Wifi01Icon as HI_Wifi01Icon,
+  WifiDisconnected01Icon as HI_WifiDisconnected01Icon,
 } from '@hugeicons/core-free-icons';
 
 export type IconProps = Omit<SVGProps<SVGSVGElement>, 'color'> & {
@@ -60,9 +66,6 @@ export type IconProps = Omit<SVGProps<SVGSVGElement>, 'color'> & {
   color?: string;
   absoluteStrokeWidth?: boolean;
 };
-
-export type LucideProps = IconProps;
-export type LucideIcon = ComponentType<IconProps>;
 
 function createIcon(iconData: IconSvgElement, displayName: string): ComponentType<IconProps> {
   const Icon = ({ size = 24, strokeWidth = 1.8, color = 'currentColor', absoluteStrokeWidth, ...props }: IconProps) => {
@@ -82,6 +85,7 @@ function createIcon(iconData: IconSvgElement, displayName: string): ComponentTyp
   return Icon;
 }
 
+export const AlertTriangle = createIcon(HI_Alert02Icon, 'AlertTriangle');
 export const ArrowLeft = createIcon(HI_ArrowLeft01Icon, 'ArrowLeft');
 export const ArrowRightLeft = createIcon(HI_ArrowDataTransferHorizontalIcon, 'ArrowRightLeft');
 export const Ban = createIcon(HI_UnavailableIcon, 'Ban');
@@ -99,6 +103,8 @@ export const Copy = createIcon(HI_Copy01Icon, 'Copy');
 export const CreditCard = createIcon(HI_CreditCardIcon, 'CreditCard');
 export const Download = createIcon(HI_Download01Icon, 'Download');
 export const ExternalLink = createIcon(HI_LinkSquare02Icon, 'ExternalLink');
+export const Eye = createIcon(HI_ViewIcon, 'Eye');
+export const EyeOff = createIcon(HI_ViewOffIcon, 'EyeOff');
 export const FileCheck2 = createIcon(HI_FileValidationIcon, 'FileCheck2');
 export const Flame = createIcon(HI_FireIcon, 'Flame');
 export const Gift = createIcon(HI_GiftIcon, 'Gift');
@@ -115,7 +121,8 @@ export const PlayCircle = createIcon(HI_PlayCircleIcon, 'PlayCircle');
 export const Plus = createIcon(HI_PlusSignIcon, 'Plus');
 export const Printer = createIcon(HI_PrinterIcon, 'Printer');
 export const Receipt = createIcon(HI_Invoice01Icon, 'Receipt');
-export const RotateCcw = createIcon(HI_RotateLeft01Icon, 'RotateCcw');
+export const RefreshCw = createIcon(HI_RefreshIcon, 'RefreshCw');
+export const RotateCcw = createIcon(HI_Undo02Icon, 'RotateCcw');
 export const Scissors = createIcon(HI_Scissor01Icon, 'Scissors');
 export const Search = createIcon(HI_Search01Icon, 'Search');
 export const Settings = createIcon(HI_Settings01Icon, 'Settings');
@@ -133,4 +140,6 @@ export const UserPlus = createIcon(HI_UserAdd01Icon, 'UserPlus');
 export const Users = createIcon(HI_UserGroupIcon, 'Users');
 export const UtensilsCrossed = createIcon(HI_Restaurant01Icon, 'UtensilsCrossed');
 export const Wallet = createIcon(HI_Wallet01Icon, 'Wallet');
+export const Wifi = createIcon(HI_Wifi01Icon, 'Wifi');
+export const WifiOff = createIcon(HI_WifiDisconnected01Icon, 'WifiDisconnected01Icon');
 export const X = createIcon(HI_Cancel01Icon, 'X');

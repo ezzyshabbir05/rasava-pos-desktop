@@ -84,7 +84,7 @@ export interface OrderBillingPanelProps {
     delivery_address: string;
     notes: string;
   }) => void;
-  onApplyDiscount: (discountMinor: number, opts?: { forceApproval?: boolean; approvalTitle?: string }) => void;
+  onApplyDiscount: (discountMinor: number) => void;
   onHoldToggle: () => void;
   onOpenMoveTable: () => void;
   onOpenMergeTransfer?: () => void;
@@ -96,6 +96,7 @@ export interface OrderBillingPanelProps {
   onOpenSplit: () => void;
   onOpenCharges?: () => void;
   onPrintEstimate?: () => void;
+  onSettleEstimate?: () => void;
   onGenerateBill: () => void;
   onPrintInvoice: (inv: InvoiceRecord) => void;
   onSettleInvoice: (inv: InvoiceRecord) => void;
@@ -123,6 +124,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
   onOpenSplit,
   onOpenCharges,
   onPrintEstimate,
+  onSettleEstimate,
   onGenerateBill,
   onPrintInvoice,
   onSettleInvoice,
@@ -215,6 +217,13 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
     () =>
       order.items
         .filter((i) => i.kitchen_status !== 'VOID' && !i.is_complimentary)
+        .reduce((sum, i) => sum + Math.round((i.unit_price_minor * i.quantity_thousandths) / 1000), 0),
+    [order.items],
+  );
+  const discountableSubtotalMinor = useMemo(
+    () =>
+      order.items
+        .filter((i) => i.kitchen_status !== 'VOID' && !i.is_complimentary && i.is_discountable !== false)
         .reduce((sum, i) => sum + Math.round((i.unit_price_minor * i.quantity_thousandths) / 1000), 0),
     [order.items],
   );
@@ -575,7 +584,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                             </Text>
                             <HStack gap={1} wrap="wrap">
                               {eligible.map((preset) => {
-                                const amt = computePresetDiscountMinor(preset, subtotalMinor);
+                                const amt = computePresetDiscountMinor(preset, discountableSubtotalMinor);
                                 if (amt <= 0) return null;
                                 return (
                                   <Button
@@ -584,12 +593,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                                     variant="secondary"
                                     size="sm"
                                     onClick={() => {
-                                      onApplyDiscount(amt, {
-                                        forceApproval: preset.requires_manager_approval,
-                                        approvalTitle: preset.requires_manager_approval
-                                          ? `Authorize "${preset.name}" Discount`
-                                          : undefined,
-                                      });
+                                      onApplyDiscount(amt);
                                       setIsDiscountOpen(false);
                                     }}
                                   />
@@ -630,10 +634,19 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                         label={discountMode === 'PERCENT' ? 'Discount %' : 'Amount (₹)'}
                         value={discountValue}
                         min={0}
-                        max={discountMode === 'PERCENT' ? 100 : undefined}
+                        max={
+                          discountMode === 'PERCENT'
+                            ? 100
+                            : Number((discountableSubtotalMinor / 100).toFixed(2))
+                        }
                         onChange={setDiscountValue}
                         width="100%"
                       />
+                      {discountableSubtotalMinor < draftSubtotalMinor && (
+                        <Text type="supporting" size="xsm" color="secondary">
+                          Eligible subtotal: {formatINR(discountableSubtotalMinor)}
+                        </Text>
+                      )}
                       <HStack justify="between" width="100%" gap={1.5}>
                         <Button
                           label="Clear"
@@ -652,9 +665,9 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                             const raw = discountValue ?? 0;
                             const computed =
                               discountMode === 'PERCENT'
-                                ? Math.round((subtotalMinor * Math.min(100, Math.max(0, raw))) / 100)
+                                ? Math.round((discountableSubtotalMinor * Math.min(100, Math.max(0, raw))) / 100)
                                 : Math.max(0, Math.round(raw * 100));
-                            onApplyDiscount(Math.min(subtotalMinor, computed));
+                            onApplyDiscount(Math.min(discountableSubtotalMinor, computed));
                             setIsDiscountOpen(false);
                           }}
                         />
@@ -889,9 +902,6 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                                       variant={isPaid ? 'success' : 'warning'}
                                     />
                                   )}
-                                  {inv.reprint_count > 0 && (
-                                    <Badge label={`R#${inv.reprint_count}`} variant="warning" />
-                                  )}
                                 </HStack>
                                 <Text type="supporting" size="xsm" color="secondary" hasTabularNumbers>
                                   Total {formatINR(inv.grand_total_minor)}
@@ -1006,7 +1016,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                     )}
                     {!activeInvoice && firedItems.length > 0 && onPrintEstimate && (
                       <Button
-                        label={`Estimate${(order.estimate_print_count ?? 0) > 0 ? ` (${order.estimate_print_count})` : ''}`}
+                        label="Estimate"
                         variant="secondary"
                         size="sm"
                         icon={<Icon icon={Printer} size="xsm" />}
@@ -1019,10 +1029,23 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                   <HStack gap={1.5} width="100%" wrap="wrap">
                     {!activeInvoice && firedItems.length > 0 && (
                       <>
+                        {onSettleEstimate ? (
+                          <StackItem size="fill">
+                            <Button
+                              label={`Settle · ${formatINR(grandTotalMinor)}`}
+                              variant={stagedItems.length === 0 ? 'primary' : 'secondary'}
+                              size="md"
+                              width="100%"
+                              icon={<Icon icon={CreditCard} size="sm" />}
+                              isDisabled={isBusy || stagedItems.length > 0 || isBilledLocked}
+                              onClick={onSettleEstimate}
+                            />
+                          </StackItem>
+                        ) : null}
                         <Button
                           label="Issue Tax Invoice"
-                          variant={stagedItems.length === 0 ? 'primary' : 'secondary'}
-                          size="md"
+                          variant={!onSettleEstimate && stagedItems.length === 0 ? 'primary' : 'secondary'}
+                          size={onSettleEstimate ? 'sm' : 'md'}
                           icon={<Icon icon={Receipt} size="sm" />}
                           isDisabled={isBusy || stagedItems.length > 0 || isBilledLocked}
                           onClick={onGenerateBill}

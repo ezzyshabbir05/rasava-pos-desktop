@@ -35,15 +35,24 @@ export function SplitBillDialog({
   );
 
   const [qtyMap, setQtyMap] = useState<Record<string, number>>({});
+  const firedItemKey = useMemo(
+    () => firedItems.map((i) => i.id).sort().join(','),
+    [firedItems],
+  );
 
   useEffect(() => {
     if (!isOpen) return;
-    const init: Record<string, number> = {};
-    for (const i of firedItems) {
-      init[i.id] = 0;
-    }
-    setQtyMap(init);
-  }, [isOpen, firedItems]);
+    setQtyMap((prev) => {
+      const next: Record<string, number> = {};
+      for (const i of firedItems) {
+        const existing = prev[i.id] ?? 0;
+        next[i.id] = Math.min(existing, i.quantity_thousandths);
+      }
+      return next;
+    });
+    // Reset only when dialog opens or the set of fired item IDs changes (not on every SSE refresh).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, firedItemKey]);
 
   const selectedLines = Object.entries(qtyMap)
     .filter(([, q]) => q > 0)

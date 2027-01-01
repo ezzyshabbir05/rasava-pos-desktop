@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertDialog } from '@astryxdesign/core/AlertDialog';
+import { TextInput } from '@astryxdesign/core/TextInput';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -19,7 +20,7 @@ import { PosShell } from './components/PosShell.tsx';
 import { ReportsPage } from './components/ReportsPage.tsx';
 import { SeatTableDialog } from './components/SeatTableDialog.tsx';
 import { SettingsPage } from './components/SettingsPage.tsx';
-import { SetupLinkedScreen } from './components/SetupRequiredScreen.tsx';
+import { SetupLinkedScreen } from './components/SetupLinkedScreen.tsx';
 import { StaffLoginPage } from './components/StaffLoginPage.tsx';
 import type { LocalDiningTable } from './components/TableCard.tsx';
 import { TablesPage, type LocalFloorplanPayload } from './components/TablesPage.tsx';
@@ -49,6 +50,14 @@ import {
 } from './lib/pos-types.ts';
 import { getOrderStatusDisplay } from './lib/presenters.ts';
 import { formatUnixIST } from './lib/format.ts';
+import {
+  getPreferredLandingRoute,
+  getRouteDisplayTitle,
+  pickActiveTerminalProfile,
+  readStoredTerminalProfileId,
+  resolveDesktopCapabilities,
+  writeStoredTerminalProfileId,
+} from './lib/capabilities.ts';
 import {
   firstAllowedRoute,
   isRouteAllowed,
@@ -102,8 +111,15 @@ export default function App() {
   const electron = window.rasavaElectron;
 
   const [booting, setBooting] = useState(true);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [secondaryHostError, setSecondaryHostError] = useState<string | null>(null);
   const [status, setStatus] = useState<LocalStatus | null>(null);
   const [config, setConfig] = useState<LocalConfig | null>(null);
+  const [terminalProfileId, setTerminalProfileId] = useState<string | null>(() =>
+    readStoredTerminalProfileId(),
+  );
+  const activeTerminalProfile = pickActiveTerminalProfile(config, terminalProfileId);
+  const capabilities = resolveDesktopCapabilities(config, activeTerminalProfile);
   const [menu, setMenu] = useState<LocalMenuPayload>(EMPTY_LOCAL_MENU);
   const [floorplan, setFloorplan] = useState<LocalFloorplanPayload>({ sections: [], tables: [] });
   const [posState, setPosState] = useState<PosOverviewState>(EMPTY_POS_STATE);
@@ -126,29 +142,112 @@ export default function App() {
 
   const [pairingSession, setPairingSession] = useState<PairingSessionInfo | null>(null);
   const [secondaryMaster, setSecondaryMaster] = useState<SecondaryTerminalConfig | null>(null);
-  const [pendingLanReq, setPendingLanReq] = useState<{
+  const [pendingLanQueue, setPendingLanQueue] = useState<Array<{
     id: string;
     device_name: string;
     ip: string;
     match_code: string;
-  } | null>(null);
+    expires_at?: number;
+  }>>([]);
+  const [dismissedLanIds, setDismissedLanIds] = useState<Set<string>>(() => new Set());
+  const [lanMatchCode, setLanMatchCode] = useState('');
+  const [lanApproveError, setLanApproveError] = useState<string | null>(null);
   const [lanApproveBusy, setLanApproveBusy] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
   const [pairingExpired, setPairingExpired] = useState(false);
   const [justLinked, setJustLinked] = useState(false);
+  const [initialSyncError, setInitialSyncError] = useState<string | null>(null);
+  const [lockCheckError, setLockCheckError] = useState<string | null>(null);
   const pairReqSeqRef = useRef(0);
+  const isSecondaryRef = useRef(false);
+  const canApproveLanRef = useRef(false);
   const [appVersion, setAppVersion] = useState('0.1.0');
   const [osInfo, setOsInfo] = useState('');
   const [confirmUnlink, setConfirmUnlink] = useState(false);
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [unlinkNeedsForce, setUnlinkNeedsForce] = useState<string | null>(null);
   const [bridgeState, setBridgeState] = useState<BridgeLifecycleState>('ready');
   const [settings, setSettings] = useState<DesktopSettings>({ launchOnStartup: false, startInFullScreen: false });
 
-  const loadAll = useCallback(async () => {
-    if (!electron) return;
-    const res = await electron.bridge<LocalStatus>('/local/status');
-    if (res.ok && res.data) {
+  useEffect(() => {
+    isSecondaryRef.current = Boolean(secondaryMaster);
+  }, [secondaryMaster]);
+
+  useEffect(() => {
+    canApproveLanRef.current = Boolean(
+      !secondaryMaster &&
+        staffSession &&
+        (staffSession.is_owner_role || staffSession.permissions.includes('settings.manage')),
+    );
+  }, [secondaryMaster, staffSession]);
+
+  const pendingLanReq = pendingLanQueue.find((r) => !dismissedLanIds.has(r.id)) ?? null;
+  const activeLanReqId = pendingLanReq?.id ?? null;
+
+  useEffect(() => {
+    setLanMatchCode('');
+    setLanApproveError(null);
+  }, [activeLanReqId]);
+
+  const clearLocalWorkspaceState = useCallback(() => {
+    setConfig(null);
+    setMenu(EMPTY_LOCAL_MENU);
+    setFloorplan({ sections: [], tables: [] });
+    setPosState(EMPTY_POS_STATE);
+    setCustomers([]);
+    setActiveOrder(null);
+    setSeatDialogTable(null);
+    setPickOrderTable(null);
+    setFailedPrintJobs(0);
+    saveStaffSessionToken(null);
+    setStaffSession(null);
+    setPairingSession(null);
+    setPairError(null);
+    setPollError(null);
+    setPairingExpired(false);
+    setJustLinked(false);
+    setInitialSyncError(null);
+    setLockCheckError(null);
+    setBootError(null);
+    setSecondaryHostError(null);
+    setPendingLanQueue([]);
+    setDismissedLanIds(new Set());
+    setLanMatchCode('');
+    setLanApproveError(null);
+    setConfirmUnlink(false);
+    setConfirmDisconnect(false);
+    setUnlinkNeedsForce(null);
+  }, []);
+
+  const fetchPendingLanRequests = useCallback(async () => {
+    if (!electron || isSecondaryRef.current || !canApproveLanRef.current) return;
+    const res = await electron.bridge<{
+      pending_requests?: Array<{
+        id: string;
+        device_name: string;
+        ip: string;
+        match_code: string;
+        expires_at?: number;
+      }>;
+    }>('/local/lan/status');
+    if (res.ok && res.data?.pending_requests) {
+      setPendingLanQueue(res.data.pending_requests);
+    }
+  }, [electron]);
+
+  const loadAll = useCallback(async (): Promise<boolean> => {
+    if (!electron) return false;
+    try {
+      const res = await electron.bridge<LocalStatus>('/local/status');
+      if (!res.ok || !res.data) {
+        const msg = res.error?.message || 'Unable to load terminal status.';
+        if (isSecondaryRef.current) setSecondaryHostError(msg);
+        else setBootError(msg);
+        return false;
+      }
+      setBootError(null);
+      setSecondaryHostError(null);
       setStatus(res.data);
       if (res.data.paired) {
         const hasStaff = Boolean(readStaffSessionToken());
@@ -167,6 +266,14 @@ export default function App() {
         if (custRes?.ok && custRes.data) setCustomers(custRes.data.customers);
         if (pjRes?.ok && pjRes.data) setFailedPrintJobs(pjRes.data.failed_count);
       }
+      return true;
+    } catch {
+      const msg = isSecondaryRef.current
+        ? 'Could not reach the Host Terminal. Check that both devices are on the same Wi-Fi.'
+        : 'Could not reach the local POS service.';
+      if (isSecondaryRef.current) setSecondaryHostError(msg);
+      else setBootError(msg);
+      return false;
     }
   }, [electron]);
 
@@ -185,7 +292,7 @@ export default function App() {
           setSettings(st);
           setBridgeState(bs);
           setSecondaryMaster(sec);
-          await loadAll();
+          isSecondaryRef.current = Boolean(sec);
           const savedToken = readStaffSessionToken();
           if (savedToken) {
             const restored = await electron.bridge<StaffSession>('/local/staff/restore', {
@@ -194,19 +301,25 @@ export default function App() {
             });
             if (restored.ok && restored.data) {
               setStaffSession(restored.data);
+              canApproveLanRef.current = Boolean(
+                !sec &&
+                  (restored.data.is_owner_role || restored.data.permissions.includes('settings.manage')),
+              );
               setRoute((prev) =>
                 isRouteAllowed(restored.data, prev) ? prev : firstAllowedRoute(restored.data) ?? 'tables',
               );
+              if (!sec) void fetchPendingLanRequests();
             } else {
               saveStaffSessionToken(null);
             }
           }
+          await loadAll();
         }
       } finally {
         setBooting(false);
       }
     })();
-  }, [electron, loadAll]);
+  }, [electron, loadAll, fetchPendingLanRequests]);
 
   useEffect(() => {
     if (!electron) return;
@@ -220,6 +333,15 @@ export default function App() {
           void electron.bridge<{ failed_count: number }>('/local/print-jobs').then((r) => {
             if (r.ok && r.data) setFailedPrintJobs(r.data.failed_count);
           });
+        }
+        return;
+      }
+      if (ev.type === 'LAN_HOST_STATUS') {
+        if (ev.reachable) {
+          setSecondaryHostError(null);
+          void loadAll();
+        } else {
+          setSecondaryHostError(ev.error || 'Could not reach the Host Terminal.');
         }
         return;
       }
@@ -243,22 +365,13 @@ export default function App() {
         toast({ type: 'error', body: 'This Host Terminal was revoked or transferred.' });
       }
       if (ev.type === 'LAN_DEVICE_REVOKED') {
-        saveStaffSessionToken(null);
-        setStaffSession(null);
-        setActiveOrder(null);
+        clearLocalWorkspaceState();
         setSecondaryMaster(null);
         setStatus(null);
         toast({ type: 'error', body: 'This Node Terminal was disconnected by the Host Terminal.' });
       }
-      if (ev.type === 'LAN_PAIR_REQUESTED' && !secondaryMaster) {
-        void electron
-          .bridge<{ pending_requests?: Array<{ id: string; device_name: string; ip: string; match_code: string }> }>(
-            '/local/lan/status',
-          )
-          .then((res) => {
-            const first = res.ok ? res.data?.pending_requests?.[0] ?? null : null;
-            setPendingLanReq(first);
-          });
+      if (ev.type === 'LAN_PAIR_REQUESTED' && !isSecondaryRef.current && canApproveLanRef.current) {
+        void fetchPendingLanRequests();
       }
       if (ev.type === 'STAFF_UPDATED' || ev.type === 'CONFIG_UPDATED') {
         const tok = readStaffSessionToken();
@@ -300,7 +413,7 @@ export default function App() {
       unsubVer?.();
       window.removeEventListener('online', handleOnline);
     };
-  }, [electron, loadAll, secondaryMaster, toast]);
+  }, [electron, loadAll, secondaryMaster, clearLocalWorkspaceState, fetchPendingLanRequests, toast]);
 
   const handleStartPairing = useCallback(async () => {
     if (!electron) return;
@@ -367,6 +480,8 @@ export default function App() {
         setPairingSession(null);
         setPairError(null);
         setPairingExpired(false);
+        setLockCheckError(null);
+        setInitialSyncError(res.data.initial_sync_error ?? null);
         setJustLinked(true);
         await loadAll();
         toast({
@@ -388,10 +503,10 @@ export default function App() {
   }, [electron, pairingSession, status?.paired, pairingExpired, loadAll, toast]);
 
   function handleSecondaryPaired(sec: SecondaryTerminalConfig) {
+    clearLocalWorkspaceState();
+    isSecondaryRef.current = true;
     setSecondaryMaster(sec);
-    saveStaffSessionToken(null);
-    setStaffSession(null);
-    setActiveOrder(null);
+    setStatus(null);
     toast({ type: 'info', body: `Connected to Host Terminal as ${sec.deviceName}.` });
     void loadAll();
   }
@@ -399,9 +514,8 @@ export default function App() {
   async function handleSecondaryDisconnect() {
     if (!electron) return;
     await electron.lanDisconnect();
-    saveStaffSessionToken(null);
-    setStaffSession(null);
-    setActiveOrder(null);
+    isSecondaryRef.current = false;
+    clearLocalWorkspaceState();
     setSecondaryMaster(null);
     setStatus(null);
     toast({ type: 'info', body: 'Disconnected from Host Terminal.' });
@@ -409,21 +523,32 @@ export default function App() {
 
   async function handleApprovePendingLan(approve: boolean) {
     if (!electron || !pendingLanReq) return;
+    const reqId = pendingLanReq.id;
+    const reqName = pendingLanReq.device_name;
+    setLanApproveError(null);
     setLanApproveBusy(true);
     try {
       const action = approve ? 'approve' : 'reject';
-      const res = await electron.bridge(`/local/lan/requests/${pendingLanReq.id}/${action}`, {
+      const res = await electron.bridge(`/local/lan/requests/${reqId}/${action}`, {
         method: 'POST',
+        body: approve ? { match_code: lanMatchCode.trim() } : undefined,
       });
       if (!res.ok) {
-        toast({ type: 'error', body: res.error?.message || `Could not ${action} terminal.` });
+        const msg = res.error?.message || `Could not ${action} terminal.`;
+        if (approve) {
+          setLanApproveError(msg);
+          return;
+        }
+        toast({ type: 'error', body: msg });
       } else {
         toast({
           type: 'info',
-          body: approve ? `Approved ${pendingLanReq.device_name}.` : `Rejected ${pendingLanReq.device_name}.`,
+          body: approve ? `Approved ${reqName}.` : `Rejected ${reqName}.`,
         });
       }
-      setPendingLanReq(null);
+      setLanMatchCode('');
+      setLanApproveError(null);
+      setPendingLanQueue((prev) => prev.filter((r) => r.id !== reqId));
     } finally {
       setLanApproveBusy(false);
     }
@@ -448,10 +573,21 @@ export default function App() {
         body: forceFull ? { force_full: true } : undefined,
       });
       if (!res.ok || !res.data) {
-        toast({ type: 'error', body: res.error?.message || 'Sync failed' });
+        const msg = res.error?.message || 'Sync failed';
+        setLockCheckError(msg);
+        if (justLinked) setInitialSyncError(msg);
+        toast({ type: 'error', body: msg });
         return;
       }
       await loadAll();
+      if (res.data.online === false) {
+        const msg = res.data.sync_message || 'Offline — could not reach Rasava Meridian.';
+        setLockCheckError(msg);
+        if (justLinked) setInitialSyncError(msg);
+      } else {
+        setLockCheckError(null);
+        setInitialSyncError(null);
+      }
       toast({
         type: res.data.online === false ? 'error' : 'info',
         body: res.data.sync_message || 'Synced with Rasava Meridian',
@@ -489,22 +625,7 @@ export default function App() {
         return;
       }
       setStatus(res.data);
-      setConfig(null);
-      setMenu(EMPTY_LOCAL_MENU);
-      setFloorplan({ sections: [], tables: [] });
-      setPosState(EMPTY_POS_STATE);
-      setCustomers([]);
-      setActiveOrder(null);
-      setFailedPrintJobs(0);
-      saveStaffSessionToken(null);
-      setStaffSession(null);
-      setPairingSession(null);
-      setPairError(null);
-      setPollError(null);
-      setPairingExpired(false);
-      setJustLinked(false);
-      setConfirmUnlink(false);
-      setUnlinkNeedsForce(null);
+      clearLocalWorkspaceState();
       toast({ type: 'info', body: 'Terminal unlinked.' });
     } finally {
       setUnlinkBusy(false);
@@ -512,7 +633,7 @@ export default function App() {
   }
 
   async function handleStartOrder(
-    channel: 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY',
+    channel: string,
     table?: LocalDiningTable | null,
     session?: TableSession | null,
   ) {
@@ -578,6 +699,9 @@ export default function App() {
     if (electron && staffSession) {
       await electron.bridge('/local/staff/logout', { method: 'POST', body: { token: staffSession.token } });
     }
+    setActiveOrder(null);
+    setSeatDialogTable(null);
+    setPickOrderTable(null);
     saveStaffSessionToken(null);
     setStaffSession(null);
   }
@@ -610,6 +734,40 @@ export default function App() {
       (staffSession.is_owner_role || staffSession.permissions.includes('settings.manage')),
   );
 
+  if (!status?.paired && !isSecondary && bootError) {
+    return (
+      <LoginBackground>
+        <Center axis="both" padding={6} height="100%">
+          <Card padding={6} maxWidth={460} width="100%" elevation="low">
+            <VStack gap={4} width="100%">
+              <VStack gap={1}>
+                <Heading level={3} weight="bold">
+                  Could not load terminal status
+                </Heading>
+                <Text color="secondary">
+                  Rasava Orbit could not check whether this computer is already linked. Try again before setting up from scratch.
+                </Text>
+              </VStack>
+              <Banner status="error" container="card" title="Startup check failed" description={bootError} />
+              <HStack gap={2} justify="end" width="100%">
+                <Button
+                  label="Restart Local Service"
+                  variant="secondary"
+                  onClick={() => void electron.restartBridge()}
+                />
+                <Button
+                  label="Retry"
+                  variant="primary"
+                  onClick={() => void loadAll()}
+                />
+              </HStack>
+            </VStack>
+          </Card>
+        </Center>
+      </LoginBackground>
+    );
+  }
+
   if (!status?.paired && !isSecondary) {
     return (
       <PairingGate
@@ -634,29 +792,90 @@ export default function App() {
   if (!status?.paired) {
     return (
       <LoginBackground>
-        <Center axis="both" height="100%">
-          <Card padding={6}>
-            <HStack gap={3} vAlign="center">
-              <LogoLoading label={`Connecting to ${secondaryMaster?.outletName || 'Host Terminal'}...`} />
-              <Button
-                label="Disconnect"
-                variant="secondary"
-                size="sm"
-                onClick={() => void handleSecondaryDisconnect()}
+        <Center axis="both" padding={6} height="100%">
+          <Card padding={6} maxWidth={460} width="100%" elevation="low">
+            <VStack gap={4} width="100%" hAlign="center">
+              <LogoLoading
+                label={`Connecting to ${secondaryMaster?.outletName || 'Host Terminal'}...`}
               />
-            </HStack>
+              {secondaryMaster?.baseUrl && (
+                <Text type="supporting" color="secondary">
+                  {secondaryMaster.deviceName} · {secondaryMaster.baseUrl}
+                </Text>
+              )}
+              {secondaryHostError && (
+                <Banner
+                  status="warning"
+                  container="card"
+                  title="Host Terminal unreachable"
+                  description={secondaryHostError}
+                />
+              )}
+              <HStack gap={2} justify="center" wrap="wrap" width="100%">
+                <Button
+                  label="Retry Connection"
+                  variant="primary"
+                  size="sm"
+                  onClick={() => void loadAll()}
+                />
+                <Button
+                  label="Disconnect"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void handleSecondaryDisconnect()}
+                />
+              </HStack>
+            </VStack>
           </Card>
         </Center>
       </LoginBackground>
     );
   }
 
-  const outlet = status.outlet!;
-  const device = status.device!;
-  const lic = status.license!;
+  const outlet = status.outlet;
+  const device = status.device;
+  const lic = status.license;
+  if (!outlet || !device || !lic) {
+    return (
+      <LoginBackground>
+        <Center axis="both" padding={6} height="100%">
+          <Card padding={6} maxWidth={460} width="100%" elevation="low">
+            <VStack gap={4} width="100%">
+              <Heading level={3} weight="bold">Incomplete terminal data</Heading>
+              <Text color="secondary">
+                Terminal metadata was incomplete. Retry loading or restart the local service.
+              </Text>
+              <HStack gap={2} justify="end" width="100%">
+                <Button label="Retry" variant="primary" onClick={() => void loadAll()} />
+              </HStack>
+            </VStack>
+          </Card>
+        </Center>
+      </LoginBackground>
+    );
+  }
   const actorName = staffSession?.name || device.device_name;
-  const isLocked = ['EXPIRED_LOCK', 'SUSPENDED', 'REVOKED', 'CLOCK_TAMPER_LOCK', 'TAMPERED_LOCK'].includes(
-    status.license_state,
+  const isLocked = [
+    'EXPIRED_LOCK',
+    'SUSPENDED',
+    'CANCELLED',
+    'PENDING_ACTIVATION',
+    'REVOKED',
+    'CLOCK_TAMPER_LOCK',
+    'TAMPERED_LOCK',
+  ].includes(status.license_state);
+
+  const disconnectDialog = (
+    <AlertDialog
+      isOpen={confirmDisconnect}
+      onOpenChange={(open) => setConfirmDisconnect(open)}
+      title="Disconnect from Host Terminal?"
+      description={`This Node Terminal will disconnect from ${outlet.trade_name} and return to setup. No outlet data is deleted on the Host Terminal.`}
+      cancelLabel="Cancel"
+      actionLabel="Disconnect"
+      actionVariant="destructive"
+      onAction={() => void handleSecondaryDisconnect()}
+    />
   );
 
   const unlinkDialog = unlinkNeedsForce ? (
@@ -722,13 +941,16 @@ export default function App() {
       <>
         <TerminalLockScreen
           outletName={outlet.trade_name}
+          deviceCode={device.device_code}
           licenseState={status.license_state}
           revokedReason={status.revoked_reason}
+          lastCloudSyncUtc={lic.last_cloud_sync_utc}
+          checkError={lockCheckError}
           syncBusy={syncBusy}
           onCheckOnline={() => void handleSyncNow(false)}
-          onOpenUnlink={() => setConfirmUnlink(true)}
+          onOpenUnlink={() => (isSecondary ? setConfirmDisconnect(true) : setConfirmUnlink(true))}
         />
-        {unlinkDialog}
+        {isSecondary ? disconnectDialog : unlinkDialog}
       </>
     );
   }
@@ -743,23 +965,10 @@ export default function App() {
         deviceCode={device.device_code}
         staffCount={staffCount}
         menuCount={menuCount}
+        initialSyncError={initialSyncError}
+        syncBusy={syncBusy}
+        onRetrySync={() => void handleSyncNow(true)}
         onContinue={() => setJustLinked(false)}
-      />
-    );
-  }
-
-  if (!staffSession) {
-    return (
-      <StaffLoginPage
-        outletName={outlet.trade_name}
-        deviceCode={device.device_code}
-        onLoggedIn={(sess) => {
-          saveStaffSessionToken(sess.token);
-          setStaffSession(sess);
-          setActiveOrder(null);
-          setRoute(firstAllowedRoute(sess) ?? 'tables');
-          void loadAll();
-        }}
       />
     );
   }
@@ -767,11 +976,43 @@ export default function App() {
   const effectiveSyncState: 'LIVE' | 'ONLINE' | 'ERROR' | 'OFFLINE' =
     status.sync_state ?? (status.realtime_connected ? 'LIVE' : status.cloud_reachable ? 'ONLINE' : 'OFFLINE');
 
+  if (!staffSession) {
+    return (
+      <>
+        <StaffLoginPage
+          outletName={outlet.trade_name}
+          deviceCode={device.device_code}
+          isSecondary={isSecondary}
+          hostBaseUrl={secondaryMaster?.baseUrl}
+          staffCount={staffCount}
+          syncState={effectiveSyncState}
+          bridgeState={bridgeState}
+          onRestartBridge={() => void electron.restartBridge()}
+          onSynced={() => void loadAll()}
+          onOpenTerminalReset={() => (isSecondary ? setConfirmDisconnect(true) : setConfirmUnlink(true))}
+          onLoggedIn={(sess) => {
+            saveStaffSessionToken(sess.token);
+            setStaffSession(sess);
+            setActiveOrder(null);
+            setRoute(getPreferredLandingRoute(sess, capabilities));
+            void loadAll();
+            if (!isSecondary && (sess.is_owner_role || sess.permissions.includes('settings.manage'))) {
+              canApproveLanRef.current = true;
+              void fetchPendingLanRequests();
+            }
+          }}
+        />
+        {isSecondary ? disconnectDialog : unlinkDialog}
+      </>
+    );
+  }
+
   return (
     <PosShell
       outletName={outlet.trade_name}
       deviceCode={device.device_code}
       deviceName={device.device_name}
+      isSecondary={isSecondary}
       session={staffSession}
       syncState={effectiveSyncState}
       lastSyncError={status.last_sync_error}
@@ -784,6 +1025,8 @@ export default function App() {
       openOrdersCount={posState.orders.filter((o) => ['OPEN', 'BILLED', 'HOLD'].includes(o.status)).length}
       runningKotsCount={posState.running_kots_count}
       failedPrintJobsCount={failedPrintJobs}
+      capabilities={capabilities}
+      orderChannels={config?.order_channels}
       appUpdateStatus={status.app_update?.status ?? 'OK'}
       appUpdateLatestVersion={status.app_update?.latest_version}
       appUpdateDownloadUrl={status.app_update?.download_url}
@@ -821,7 +1064,7 @@ export default function App() {
       onNewOrder={(channel) => void handleStartOrder(channel)}
       onSyncNow={() => void handleSyncNow(false)}
       onRestartBridge={() => void electron.restartBridge()}
-      onOpenUnlink={() => setConfirmUnlink(true)}
+      onOpenUnlink={() => (isSecondary ? setConfirmDisconnect(true) : setConfirmUnlink(true))}
       onSessionChanged={(next) => {
         saveStaffSessionToken(next.token);
         setStaffSession(next);
@@ -859,7 +1102,7 @@ export default function App() {
       ) : (
         <Layout
           height="fill"
-          header={<WorkspaceHeader title={ROUTE_TITLES[route]} />}
+          header={<WorkspaceHeader title={getRouteDisplayTitle(route, ROUTE_TITLES[route], capabilities)} />}
           content={
             <LayoutContent padding={5}>
               <ErrorBoundary scope="section" resetKey={route}>
@@ -870,6 +1113,11 @@ export default function App() {
                 settings={settings}
                 isSecondary={isSecondary}
                 secondaryMaster={secondaryMaster}
+                selectedTerminalProfileId={terminalProfileId}
+                onSelectTerminalProfile={(id) => {
+                  writeStoredTerminalProfileId(id);
+                  setTerminalProfileId(id);
+                }}
                 syncBusy={syncBusy}
                 backupBusy={backupBusy}
                 onRefreshData={() => void handleSyncNow(true)}
@@ -916,6 +1164,8 @@ export default function App() {
             {route === 'kots' && (
               <RunningKotsPage
                 kitchenStations={config?.kitchen_stations ?? []}
+                warningMinutes={capabilities.kdsWarningMinutes}
+                overdueMinutes={capabilities.kdsOverdueMinutes}
                 onChanged={() => void loadAll()}
               />
             )}
@@ -1050,21 +1300,85 @@ export default function App() {
         />
       </Dialog>
 
-      {!isSecondary && unlinkDialog}
+      {isSecondary ? disconnectDialog : unlinkDialog}
 
       {canApproveLan && pendingLanReq && (
-        <AlertDialog
+        <Dialog
           isOpen
+          width={440}
+          purpose="form"
           onOpenChange={(open) => {
-            if (!open && !lanApproveBusy) void handleApprovePendingLan(false);
+            // Dismissing the prompt keeps the request pending in Settings instead of silently rejecting it.
+            if (!open && !lanApproveBusy) {
+              setDismissedLanIds((prev) => {
+                const next = new Set(prev);
+                next.add(pendingLanReq.id);
+                return next;
+              });
+            }
           }}
-          title={`Approve "${pendingLanReq.device_name}"?`}
-          description={`A terminal at ${pendingLanReq.ip} is requesting access to this outlet. Confirm the match code on its screen is ${pendingLanReq.match_code}.`}
-          cancelLabel="Reject"
-          actionLabel="Approve Terminal"
-          isActionLoading={lanApproveBusy}
-          onAction={() => void handleApprovePendingLan(true)}
-        />
+        >
+          <Layout
+            header={
+              <DialogHeader
+                title={`Approve "${pendingLanReq.device_name}"?`}
+                subtitle={`Request from ${pendingLanReq.ip}`}
+                onOpenChange={(open) => {
+                  if (!open && !lanApproveBusy) {
+                    setDismissedLanIds((prev) => {
+                      const next = new Set(prev);
+                      next.add(pendingLanReq.id);
+                      return next;
+                    });
+                  }
+                }}
+              />
+            }
+            content={
+              <LayoutContent>
+                <VStack gap={3} width="100%">
+                  <Text color="secondary">
+                    A Node Terminal is requesting access to this outlet. Enter the 4-digit match code shown on its screen to approve.
+                  </Text>
+                  {lanApproveError && (
+                    <Banner status="error" container="card" title="Approval failed" description={lanApproveError} />
+                  )}
+                  <TextInput
+                    label="4-digit match code"
+                    placeholder="0000"
+                    value={lanMatchCode}
+                    onChange={(val) => {
+                      setLanMatchCode(String(val).replace(/\D/g, '').slice(0, 4));
+                      setLanApproveError(null);
+                    }}
+                    inputMode="numeric"
+                    hasAutoFocus
+                    width="100%"
+                  />
+                </VStack>
+              </LayoutContent>
+            }
+            footer={
+              <LayoutFooter>
+                <HStack gap={2} hAlign="end" width="100%">
+                  <Button
+                    label="Reject"
+                    variant="ghost"
+                    isDisabled={lanApproveBusy}
+                    onClick={() => void handleApprovePendingLan(false)}
+                  />
+                  <Button
+                    label="Approve Terminal"
+                    variant="primary"
+                    isLoading={lanApproveBusy}
+                    isDisabled={lanMatchCode.trim().length !== 4}
+                    onClick={() => void handleApprovePendingLan(true)}
+                  />
+                </HStack>
+              </LayoutFooter>
+            }
+          />
+        </Dialog>
       )}
     </PosShell>
   );

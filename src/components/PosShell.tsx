@@ -4,6 +4,7 @@ import { Avatar } from '@astryxdesign/core/Avatar';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
+import { ClickableCard } from '@astryxdesign/core/ClickableCard';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import {
   DropdownMenu,
@@ -42,7 +43,19 @@ import {
   UtensilsCrossed,
 } from './icons.tsx';
 import { WindowTitleBar } from './WindowTitleBar.tsx';
+import { PinPadInput } from './PinPadInput.tsx';
+import {
+  readRememberedStaff,
+  rememberStaffSession,
+  type RememberedStaffProfile,
+} from '../lib/remembered-staff.ts';
 import { useThemeMode } from '../lib/theme.tsx';
+import type { OrderChannelDto } from '../lib/bridge-types.ts';
+import {
+  getRouteDisplayTitle,
+  isRouteVisibleByCapability,
+  type ResolvedDesktopCapabilities,
+} from '../lib/capabilities.ts';
 import {
   hasAnyPermission,
   hasPermission,
@@ -70,6 +83,7 @@ export interface PosShellProps {
   outletName: string;
   deviceCode: string;
   deviceName: string;
+  isSecondary?: boolean;
   session: StaffSession | null;
   syncState: 'LIVE' | 'ONLINE' | 'ERROR' | 'OFFLINE';
   lastSyncError?: string | null;
@@ -82,6 +96,8 @@ export interface PosShellProps {
   openOrdersCount?: number;
   runningKotsCount?: number;
   failedPrintJobsCount?: number;
+  capabilities?: ResolvedDesktopCapabilities;
+  orderChannels?: OrderChannelDto[];
   appUpdateStatus?: string;
   appUpdateLatestVersion?: string;
   appUpdateDownloadUrl?: string;
@@ -89,7 +105,7 @@ export interface PosShellProps {
   onRetryPrintJobs?: () => void;
   onDismissPrintJobs?: () => void;
   onSelectRoute: (route: WorkspaceRouteId) => void;
-  onNewOrder?: (channel: 'TAKEAWAY' | 'DELIVERY') => void;
+  onNewOrder?: (channel: string) => void;
   onSyncNow: () => void;
   onRestartBridge: () => void;
   onOpenUnlink: () => void;
@@ -101,16 +117,24 @@ export interface PosShellProps {
 function CreateOrderButton({
   onSelectRoute,
   onNewOrder,
+  orderChannels,
+  capabilities,
 }: {
   onSelectRoute: (r: WorkspaceRouteId) => void;
-  onNewOrder?: (channel: 'TAKEAWAY' | 'DELIVERY') => void;
+  onNewOrder?: (channel: string) => void;
+  orderChannels?: OrderChannelDto[];
+  capabilities?: ResolvedDesktopCapabilities;
 }) {
   const { isCollapsed } = useSideNavCollapse();
+  const activeChannels = (orderChannels ?? []).filter((c) => c.is_active);
+  const showTablesLink = !capabilities || capabilities.tableManagementMode !== 'OFF';
+  const nonTableChannels = activeChannels.filter((c) => !c.requires_table);
+
   return (
     <DropdownMenu
       placement={isCollapsed ? 'end' : 'below'}
       alignment="start"
-      menuWidth={210}
+      menuWidth={220}
       renderTrigger={(triggerProps) => (
         <Button
           label="New Order"
@@ -122,18 +146,39 @@ function CreateOrderButton({
         />
       )}
     >
-      <DropdownMenuItem
-        icon={ShoppingBag}
-        label="New Takeaway"
-        onClick={() => (onNewOrder ? onNewOrder('TAKEAWAY') : onSelectRoute('orders'))}
-      />
-      <DropdownMenuItem
-        icon={Truck}
-        label="New Delivery"
-        onClick={() => (onNewOrder ? onNewOrder('DELIVERY') : onSelectRoute('orders'))}
-      />
-      <DropdownMenuDivider />
-      <DropdownMenuItem icon={UtensilsCrossed} label="New Dine-In (Tables)" onClick={() => onSelectRoute('tables')} />
+      {nonTableChannels.length > 0 ? (
+        nonTableChannels.map((ch) => (
+          <DropdownMenuItem
+            key={ch.code}
+            icon={ch.requires_address || ch.requires_rider ? Truck : ShoppingBag}
+            label={`New ${ch.label}`}
+            onClick={() => (onNewOrder ? onNewOrder(ch.code) : onSelectRoute('orders'))}
+          />
+        ))
+      ) : (
+        <>
+          <DropdownMenuItem
+            icon={ShoppingBag}
+            label="New Takeaway"
+            onClick={() => (onNewOrder ? onNewOrder('TAKEAWAY') : onSelectRoute('orders'))}
+          />
+          <DropdownMenuItem
+            icon={Truck}
+            label="New Delivery"
+            onClick={() => (onNewOrder ? onNewOrder('DELIVERY') : onSelectRoute('orders'))}
+          />
+        </>
+      )}
+      {showTablesLink && (
+        <>
+          <DropdownMenuDivider />
+          <DropdownMenuItem
+            icon={UtensilsCrossed}
+            label={`New ${capabilities?.labels.dineIn || 'Dine-In'} (Tables)`}
+            onClick={() => onSelectRoute('tables')}
+          />
+        </>
+      )}
     </DropdownMenu>
   );
 }
@@ -142,6 +187,7 @@ function UserFooterMenu({
   outletName,
   deviceCode,
   deviceName,
+  isSecondary = false,
   session,
   onSelectRoute,
   onOpenUnlink,
@@ -151,6 +197,7 @@ function UserFooterMenu({
   outletName: string;
   deviceCode: string;
   deviceName: string;
+  isSecondary?: boolean;
   session: StaffSession | null;
   onSelectRoute: (r: WorkspaceRouteId) => void;
   onOpenUnlink: () => void;
@@ -163,8 +210,10 @@ function UserFooterMenu({
   const renderMode = useSideNavRenderMode();
   const { isCollapsed } = useSideNavCollapse();
   const [switchOpen, setSwitchOpen] = useState(false);
+  const [switchRemembered, setSwitchRemembered] = useState<RememberedStaffProfile[]>([]);
+  const [switchSelected, setSwitchSelected] = useState<RememberedStaffProfile | null>(null);
   const [switchUser, setSwitchUser] = useState('');
-  const [switchPass, setSwitchPass] = useState('');
+  const [switchPin, setSwitchPin] = useState('');
   const [switchErr, setSwitchErr] = useState<string | null>(null);
   const [switchBusy, setSwitchBusy] = useState(false);
   const switchFormId = useId();
@@ -176,28 +225,39 @@ function UserFooterMenu({
 
   const displayName = session?.name || deviceName || outletName;
 
-  async function handleSwitchOperator(e: FormEvent) {
-    e.preventDefault();
-    if (!electron || !switchUser.trim() || !switchPass) return;
+  async function performSwitch(targetUsername: string, targetPin: string) {
+    if (!electron || switchBusy) return;
+    if (!targetUsername.trim() || !/^\d{6}$/.test(targetPin)) {
+      setSwitchErr('Enter both username and 6-digit POS PIN.');
+      return;
+    }
     setSwitchBusy(true);
     setSwitchErr(null);
     try {
       const res = await electron.bridge<StaffSession>('/local/staff/switch', {
         method: 'POST',
-        body: { username: switchUser.trim(), password: switchPass },
+        body: { username: targetUsername.trim(), pin: targetPin },
       });
       if (!res.ok || !res.data) {
-        setSwitchErr(res.error?.message || 'Invalid staff credentials.');
+        setSwitchPin('');
+        setSwitchErr(res.error?.message || 'Invalid username or PIN.');
         return;
       }
+      rememberStaffSession(res.data);
       onSessionChanged(res.data);
       setSwitchUser('');
-      setSwitchPass('');
+      setSwitchPin('');
+      setSwitchSelected(null);
       setSwitchOpen(false);
       toast({ type: 'info', body: `Switched operator to ${res.data.name} (${res.data.role_name})` });
     } finally {
       setSwitchBusy(false);
     }
+  }
+
+  function handleSwitchOperator(e: FormEvent) {
+    e.preventDefault();
+    void performSwitch(switchUser, switchPin);
   }
 
   return (
@@ -233,8 +293,10 @@ function UserFooterMenu({
           icon={KeyRound}
           label="Switch Operator"
           onClick={() => {
+            setSwitchRemembered(readRememberedStaff());
+            setSwitchSelected(null);
             setSwitchUser('');
-            setSwitchPass('');
+            setSwitchPin('');
             setSwitchErr(null);
             setSwitchOpen(true);
           }}
@@ -249,65 +311,153 @@ function UserFooterMenu({
         )}
         <DropdownMenuDivider />
         {hasPermission(session, 'settings.manage') && (
-          <DropdownMenuItem icon={Unlink} label="Unlink terminal" variant="destructive" onClick={onOpenUnlink} />
+          <DropdownMenuItem
+            icon={Unlink}
+            label={isSecondary ? 'Disconnect from Host' : 'Unlink terminal'}
+            variant="destructive"
+            onClick={onOpenUnlink}
+          />
         )}
         {session && (
           <DropdownMenuItem icon={LogOut} label="Sign out" onClick={onLoggedOut} />
         )}
       </DropdownMenu>
 
-      <Dialog isOpen={switchOpen} onOpenChange={(o) => !o && setSwitchOpen(false)} purpose="form" width={400}>
+      <Dialog isOpen={switchOpen} onOpenChange={(o) => !o && setSwitchOpen(false)} purpose="form" width={420}>
         <Layout
           header={
             <DialogHeader
-              title="Switch operator"
+              title={switchSelected ? `Switch to ${switchSelected.name}` : 'Switch operator'}
+              subtitle={switchSelected ? `@${switchSelected.username} · ${switchSelected.role_name}` : 'Sign in with username and 6-digit PIN'}
               onOpenChange={(o) => !o && setSwitchOpen(false)}
             />
           }
           content={
             <LayoutContent>
-              <form id={switchFormId} onSubmit={handleSwitchOperator}>
-                <VStack gap={3} width="100%">
-                  <TextInput
-                    label="Username"
-                    placeholder="e.g. rahul"
-                    value={switchUser}
-                    onChange={(v) => {
-                      setSwitchUser(v);
-                      setSwitchErr(null);
-                    }}
-                    width="100%"
-                    isRequired
-                  />
-                  <TextInput
-                    label="Password"
-                    type="password"
-                    placeholder="Enter password"
-                    value={switchPass}
-                    onChange={(v) => {
-                      setSwitchPass(v);
-                      setSwitchErr(null);
-                    }}
-                    status={switchErr ? { type: 'error', message: switchErr } : undefined}
-                    width="100%"
-                    isRequired
-                  />
-                </VStack>
-              </form>
+              <VStack gap={3} width="100%">
+                {switchErr && (
+                  <Banner status="error" container="card" title="Switch failed" description={switchErr} />
+                )}
+
+                {switchSelected ? (
+                  <VStack gap={3} width="100%" hAlign="center">
+                    <PinPadInput
+                      label="Enter 6-digit POS PIN"
+                      value={switchPin}
+                      onChange={(next) => {
+                        setSwitchPin(next);
+                        setSwitchErr(null);
+                      }}
+                      onComplete={(completedPin) => {
+                        void performSwitch(switchSelected.username, completedPin);
+                      }}
+                      isDisabled={switchBusy}
+                      isKeyboardActive={switchOpen}
+                    />
+                    <Button
+                      type="button"
+                      label="Back to profiles"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        setSwitchSelected(null);
+                        setSwitchPin('');
+                        setSwitchErr(null);
+                      }}
+                    />
+                  </VStack>
+                ) : (
+                  <>
+                    {switchRemembered.length > 0 && (
+                      <VStack gap={2} width="100%">
+                        {switchRemembered.map((p) => (
+                          <ClickableCard
+                            key={p.username}
+                            label={`Switch to ${p.name}`}
+                            padding={2}
+                            width="100%"
+                            variant="muted"
+                            elevation="none"
+                            onClick={() => {
+                              setSwitchSelected(p);
+                              setSwitchPin('');
+                              setSwitchErr(null);
+                            }}
+                          >
+                            <HStack gap={2} vAlign="center" width="100%">
+                              <Avatar name={p.name} size={32} shape="circle" />
+                              <StackItem size="fill">
+                                <VStack gap={0}>
+                                  <Text weight="semibold" size="sm">{p.name}</Text>
+                                  <Text type="supporting" size="xsm" color="secondary">
+                                    @{p.username} · {p.role_name}
+                                  </Text>
+                                </VStack>
+                              </StackItem>
+                            </HStack>
+                          </ClickableCard>
+                        ))}
+                      </VStack>
+                    )}
+
+                    <form id={switchFormId} onSubmit={handleSwitchOperator} noValidate>
+                      <VStack gap={3} width="100%">
+                        <TextInput
+                          label="Username"
+                          placeholder="e.g. rahul"
+                          value={switchUser}
+                          onChange={(v) => {
+                            setSwitchUser(v);
+                            setSwitchErr(null);
+                          }}
+                          width="100%"
+                          autoComplete="username"
+                          hasAutoFocus={switchRemembered.length === 0}
+                          isRequired
+                        />
+                        <TextInput
+                          label="6-digit POS PIN"
+                          type="password"
+                          inputMode="numeric"
+                          placeholder="••••••"
+                          value={switchPin}
+                          onChange={(v) => {
+                            setSwitchPin(v.replace(/\D/g, '').slice(0, 6));
+                            setSwitchErr(null);
+                          }}
+                          width="100%"
+                          autoComplete="one-time-code"
+                          isRequired
+                        />
+                      </VStack>
+                    </form>
+                  </>
+                )}
+              </VStack>
             </LayoutContent>
           }
           footer={
             <LayoutFooter>
               <HStack gap={2} hAlign="end">
                 <Button label="Cancel" variant="secondary" onClick={() => setSwitchOpen(false)} />
-                <Button
-                  label="Switch Operator"
-                  variant="primary"
-                  type="submit"
-                  form={switchFormId}
-                  isLoading={switchBusy}
-                  isDisabled={!switchUser.trim() || !switchPass}
-                />
+                {switchSelected ? (
+                  <Button
+                    label="Switch Operator"
+                    variant="primary"
+                    isLoading={switchBusy}
+                    isDisabled={switchPin.length !== 6}
+                    onClick={() => void performSwitch(switchSelected.username, switchPin)}
+                  />
+                ) : (
+                  <Button
+                    label="Switch Operator"
+                    variant="primary"
+                    type="submit"
+                    form={switchFormId}
+                    isLoading={switchBusy}
+                    isDisabled={!switchUser.trim() || switchPin.length !== 6}
+                  />
+                )}
               </HStack>
             </LayoutFooter>
           }
@@ -321,6 +471,7 @@ export function PosShell({
   outletName,
   deviceCode,
   deviceName,
+  isSecondary = false,
   session,
   syncState,
   lastSyncError,
@@ -333,6 +484,8 @@ export function PosShell({
   openOrdersCount = 0,
   runningKotsCount = 0,
   failedPrintJobsCount = 0,
+  capabilities,
+  orderChannels,
   appUpdateStatus = 'OK',
   appUpdateLatestVersion,
   appUpdateDownloadUrl,
@@ -483,7 +636,12 @@ export function PosShell({
           collapsible={{ defaultIsCollapsed: false }}
           topContent={
             hasPermission(session, 'pos.order') ? (
-              <CreateOrderButton onSelectRoute={onSelectRoute} onNewOrder={onNewOrder} />
+              <CreateOrderButton
+                onSelectRoute={onSelectRoute}
+                onNewOrder={onNewOrder}
+                orderChannels={orderChannels}
+                capabilities={capabilities}
+              />
             ) : undefined
           }
           footerIcons={
@@ -491,6 +649,7 @@ export function PosShell({
               outletName={outletName}
               deviceCode={deviceCode}
               deviceName={deviceName}
+              isSecondary={isSecondary}
               session={session}
               onSelectRoute={onSelectRoute}
               onOpenUnlink={onOpenUnlink}
@@ -504,7 +663,8 @@ export function PosShell({
               (item) =>
                 item.group === group &&
                 item.showInSidebar !== false &&
-                hasAnyPermission(session, item.requiredAnyPermissions),
+                hasAnyPermission(session, item.requiredAnyPermissions) &&
+                (!capabilities || isRouteVisibleByCapability(item.id, capabilities)),
             );
             if (visible.length === 0) return null;
             return (
@@ -512,7 +672,7 @@ export function PosShell({
                 {visible.map((item) => (
                   <SideNavItem
                     key={item.id}
-                    label={item.title}
+                    label={capabilities ? getRouteDisplayTitle(item.id, item.title, capabilities) : item.title}
                     icon={ROUTE_ICONS[item.id]}
                     isSelected={activeRoute === item.id}
                     endContent={

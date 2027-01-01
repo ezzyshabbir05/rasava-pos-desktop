@@ -4,12 +4,12 @@ import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { Divider } from '@astryxdesign/core/Divider';
 import { Grid } from '@astryxdesign/core/Grid';
 import { Icon } from '@astryxdesign/core/Icon';
-import { IconButton } from '@astryxdesign/core/IconButton';
 import { HStack, Layout, LayoutContent, StackItem, VStack } from '@astryxdesign/core/Layout';
 import { Text } from '@astryxdesign/core/Text';
-import { Plus, SlidersHorizontal, Star } from '../icons.tsx';
+import { Plus, SlidersHorizontal } from '../icons.tsx';
 import {
   computeAutoRestorePreset,
+  formatAddonRuleLabel,
   formatINR,
   getApplicableAddonGroups,
   getItemPriceLabel,
@@ -18,30 +18,26 @@ import {
 } from '../../lib/pos-types.ts';
 import { DietaryIcon } from '../DietaryIcon.tsx';
 
-export type ExtendedMenuItem = LocalMenuItem;
-
 export function ItemDetailsDialog({
   item,
   menu,
   isOpen,
-  isFavorite,
   onClose,
-  onToggleFavorite,
   onToggleStock,
   onAddToOrder,
 }: {
   item: LocalMenuItem | null;
   menu: LocalMenuPayload;
   isOpen: boolean;
-  isFavorite: boolean;
   onClose: () => void;
-  onToggleFavorite: (itemId: string) => void;
   onToggleStock?: (item: LocalMenuItem, nextAvail: boolean, autoTurnOnAt: string | null) => void;
   onAddToOrder?: (item: LocalMenuItem) => void;
 }) {
   if (!item) return null;
   const variations = item.has_variations
-    ? menu.menu_item_variations.filter((v) => v.menu_item_id === item.id && v.is_active)
+    ? menu.menu_item_variations
+        .filter((v) => v.menu_item_id === item.id && v.is_active)
+        .sort((a, b) => Number(b.is_default) - Number(a.is_default) || a.display_order - b.display_order)
     : [];
   const addonGroups = getApplicableAddonGroups(menu, item.id, variations[0]?.id ?? null);
   const hasCustomizations = item.has_variations || addonGroups.length > 0 || item.is_open_price;
@@ -60,15 +56,6 @@ export function ItemDetailsDialog({
             title={item.name}
             subtitle={priceLabel}
             startContent={<DietaryIcon type={item.dietary_type} size="sm" />}
-            endContent={
-              <IconButton
-                icon={<Icon icon={Star} size="sm" color={isFavorite ? 'accent' : 'secondary'} />}
-                label={isFavorite ? 'Remove from Favourites' : 'Mark as Favourite'}
-                variant="ghost"
-                size="sm"
-                onClick={() => onToggleFavorite(item.id)}
-              />
-            }
             onOpenChange={(open) => !open && onClose()}
           />
         }
@@ -90,7 +77,7 @@ export function ItemDetailsDialog({
 
                 {item.is_available && onAddToOrder && (
                   <Button
-                    label={hasCustomizations ? 'Customise' : 'ADD'}
+                    label={hasCustomizations ? 'Customize' : 'ADD'}
                     variant="primary"
                     size="sm"
                     icon={<Icon icon={hasCustomizations ? SlidersHorizontal : Plus} size="xsm" />}
@@ -126,9 +113,9 @@ export function ItemDetailsDialog({
                     <Text type="body" size="sm" weight="medium">{item.kitchen_station || 'KITCHEN'}</Text>
                   </VStack>
                   <VStack gap={0}>
-                    <Text type="supporting" size="xsm" color="secondary">Unit / Prep</Text>
+                    <Text type="supporting" size="xsm" color="secondary">Prep Time</Text>
                     <Text type="body" size="sm" weight="medium">
-                      {item.unit_label}{item.prep_time_minutes ? ` · ${item.prep_time_minutes} min` : ''}
+                      {item.prep_time_minutes ? `${item.prep_time_minutes} min` : 'Standard'}
                     </Text>
                   </VStack>
                   <VStack gap={0}>
@@ -137,12 +124,6 @@ export function ItemDetailsDialog({
                       {item.packing_charge_minor > 0
                         ? `${formatINR(item.packing_charge_minor)} (${item.packing_charge_mode === 'FLAT' ? 'flat' : 'per item'})`
                         : 'None'}
-                    </Text>
-                  </VStack>
-                  <VStack gap={0}>
-                    <Text type="supporting" size="xsm" color="secondary">Order Types</Text>
-                    <Text type="body" size="sm" weight="medium">
-                      {item.order_types.map((t) => t.replace('_', ' ')).join(', ')}
                     </Text>
                   </VStack>
                   <VStack gap={0}>
@@ -163,6 +144,8 @@ export function ItemDetailsDialog({
                     </Text>
                     {item.is_available ? (
                       <HStack gap={1.5} wrap="wrap">
+                        <Button label="Pause 30m" size="sm" variant="secondary" onClick={() => { onToggleStock(item, false, computeAutoRestorePreset('30m')); onClose(); }} />
+                        <Button label="Pause 1h" size="sm" variant="secondary" onClick={() => { onToggleStock(item, false, computeAutoRestorePreset('1h')); onClose(); }} />
                         <Button label="Pause 2h" size="sm" variant="secondary" onClick={() => { onToggleStock(item, false, computeAutoRestorePreset('2h')); onClose(); }} />
                         <Button label="Pause 4h" size="sm" variant="secondary" onClick={() => { onToggleStock(item, false, computeAutoRestorePreset('4h')); onClose(); }} />
                         <Button label="Until Tomorrow 6 AM" size="sm" variant="secondary" onClick={() => { onToggleStock(item, false, computeAutoRestorePreset('tomorrow6am')); onClose(); }} />
@@ -208,12 +191,7 @@ export function ItemDetailsDialog({
                           <HStack justify="between" vAlign="center">
                             <Text size="sm" weight="semibold">{g.name}</Text>
                             <Text type="supporting" size="xsm" color="secondary">
-                              {g.is_required ? 'Required' : 'Optional'} ·{' '}
-                              {g.max_choices === 1
-                                ? 'Pick 1'
-                                : g.max_choices
-                                  ? `Pick up to ${g.max_choices}`
-                                  : 'Pick any'}
+                              {formatAddonRuleLabel(g)}
                             </Text>
                           </HStack>
                           <Text type="supporting" size="xsm" color="secondary">

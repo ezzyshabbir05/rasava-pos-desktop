@@ -110,12 +110,12 @@ export function TablesPage({
     <Grid columns={{ minWidth: 156, max: 6, repeat: 'fill' }} gap={3}>
       {tablesToShow.map((table) => {
         const tableOrds = activeOrdersByTable.get(table.id) ?? [];
-        const ord = tableOrds.find((o) => o.status !== 'BILLED') ?? tableOrds[0];
+        const ord = tableOrds.find((o) => o.status === 'BILLED') ?? tableOrds[0];
         const sess = sessionByTable.get(table.id);
         const totalMinor = tableOrds.reduce((sum, o) => sum + o.subtotal_minor, 0);
         const anyBilled = tableOrds.some((o) => o.status === 'BILLED');
         const status =
-          tableOrds.length > 0 && anyBilled && tableOrds.every((o) => o.status === 'BILLED')
+          anyBilled
             ? 'billed'
             : deriveStatus(ord, sess);
         const enriched: LocalDiningTable = {

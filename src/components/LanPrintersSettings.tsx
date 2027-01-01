@@ -53,7 +53,15 @@ interface LanStatusDto {
   lan_port: number;
   pending_requests?: PendingLanRequestDto[];
   mdns?: MdnsStatus;
-  clients: Array<{ id: string; device_name: string; status: string; last_seen_at: number }>;
+  clients: Array<{
+    id: string;
+    device_name: string;
+    status: string;
+    app_version?: string | null;
+    protocol_version?: number | null;
+    last_compat_status?: string | null;
+    last_seen_at: number;
+  }>;
 }
 
 export function LanPrintersSettings({
@@ -77,6 +85,7 @@ export function LanPrintersSettings({
   const [windowsPrinters, setWindowsPrinters] = useState<string[]>([]);
   const [copiedKey, setCopiedKey] = useState<'endpoint' | null>(null);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const [matchCodeInputs, setMatchCodeInputs] = useState<Record<string, string>>({});
 
   const [name, setName] = useState('');
   const [connType, setConnType] = useState<'TCP_9100' | 'WINDOWS_RAW' | 'VIRTUAL'>('TCP_9100');
@@ -139,11 +148,26 @@ export function LanPrintersSettings({
 
   async function handleApproveRequest(id: string) {
     if (!electron) return;
+    const code = (matchCodeInputs[id] ?? '').trim();
+    if (!/^\d{4}$/.test(code)) {
+      toast({ type: 'error', body: 'Enter the 4-digit match code shown on the requesting terminal.' });
+      return;
+    }
     setActionBusyId(id);
     try {
-      const res = await electron.bridge(`/local/lan/requests/${id}/approve`, { method: 'POST' });
+      const res = await electron.bridge(`/local/lan/requests/${id}/approve`, {
+        method: 'POST',
+        body: { match_code: code },
+      });
       if (!res.ok) toast({ type: 'error', body: res.error?.message || 'Could not approve terminal.' });
-      else toast({ type: 'info', body: 'Terminal approved.' });
+      else {
+        toast({ type: 'info', body: 'Terminal approved.' });
+        setMatchCodeInputs((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }
       await load();
     } finally {
       setActionBusyId(null);
@@ -277,14 +301,27 @@ export function LanPrintersSettings({
                     {pendingRequests.map((req) => (
                       <ListItem
                         key={req.id}
-                        label={`${req.device_name} · Code ${req.match_code}`}
+                        label={req.device_name}
                         description={
                           <Text type="supporting" color="secondary">
-                            {req.ip}
+                            {req.ip} · Enter 4-digit code shown on terminal
                           </Text>
                         }
                         endContent={
-                          <HStack gap={1}>
+                          <HStack gap={2} vAlign="center">
+                            <TextInput
+                              label="Match code"
+                              isLabelHidden
+                              placeholder="0000"
+                              value={matchCodeInputs[req.id] ?? ''}
+                              onChange={(val) =>
+                                setMatchCodeInputs((prev) => ({
+                                  ...prev,
+                                  [req.id]: String(val).replace(/\D/g, '').slice(0, 4),
+                                }))
+                              }
+                              width={88}
+                            />
                             <Button
                               label="Reject"
                               size="sm"
@@ -297,6 +334,7 @@ export function LanPrintersSettings({
                               size="sm"
                               variant="primary"
                               isLoading={actionBusyId === req.id}
+                              isDisabled={(matchCodeInputs[req.id] ?? '').length !== 4}
                               onClick={() => void handleApproveRequest(req.id)}
                             />
                           </HStack>
@@ -320,7 +358,12 @@ export function LanPrintersSettings({
                         label={c.device_name}
                         description={
                           <Text type="supporting" color="secondary">
-                            Last seen {formatUnixDateTimeIST(c.last_seen_at)}
+                            {c.app_version ? `v${c.app_version}` : 'v?'}
+                            {c.protocol_version ? ` · proto v${c.protocol_version}` : ''}
+                            {c.last_compat_status && c.last_compat_status !== 'COMPATIBLE'
+                              ? ` · ${c.last_compat_status}`
+                              : ''}
+                            {' · '}Last seen {formatUnixDateTimeIST(c.last_seen_at)}
                           </Text>
                         }
                         endContent={

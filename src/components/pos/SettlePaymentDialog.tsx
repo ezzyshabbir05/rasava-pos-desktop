@@ -15,7 +15,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Token } from '@astryxdesign/core/Token';
 import { CreditCard, Plus, Trash2 } from '../icons.tsx';
-import { formatINR, type CustomerDto, type InvoiceRecord } from '../../lib/pos-types.ts';
+import { formatINR, type CustomerDto, type EstimatePreview, type InvoiceRecord } from '../../lib/pos-types.ts';
 
 const METHODS = [
   { value: 'CASH', label: 'Cash' },
@@ -33,6 +33,7 @@ interface SplitTender {
 
 export function SettlePaymentDialog({
   invoice,
+  estimate,
   customers,
   paymentMethods,
   defaultCustomerId,
@@ -41,6 +42,7 @@ export function SettlePaymentDialog({
   onConfirm,
 }: {
   invoice: InvoiceRecord | null;
+  estimate?: EstimatePreview | null;
   customers: CustomerDto[];
   paymentMethods?: Array<{
     code: string;
@@ -76,19 +78,24 @@ export function SettlePaymentDialog({
   const [buyerGstin, setBuyerGstin] = useState('');
   const [splits, setSplits] = useState<SplitTender[]>([]);
 
-  const dueMinor = invoice ? Math.max(0, invoice.grand_total_minor - invoice.paid_minor) : 0;
+  const isOpen = Boolean(invoice || estimate);
+  const dueMinor = invoice
+    ? Math.max(0, invoice.grand_total_minor - invoice.paid_minor)
+    : estimate
+      ? Math.max(0, estimate.grand_total_minor)
+      : 0;
   const dueRs = Number((dueMinor / 100).toFixed(2));
 
-  const invoiceId = invoice?.id ?? null;
+  const targetKey = invoice?.id ?? (estimate ? `est:${estimate.order_id}` : null);
   useEffect(() => {
-    if (!invoice) return;
+    if (!isOpen) return;
     setMode('single');
     setMethod('CASH');
     setPspRef('');
     setCashTenderedRs(undefined);
-    setCustomerId(invoice.customer_id || defaultCustomerId || '');
-    setIsB2b(invoice.supply_type === 'B2B');
-    setBuyerGstin(invoice.buyer_gstin || '');
+    setCustomerId(invoice?.customer_id || defaultCustomerId || '');
+    setIsB2b(invoice?.supply_type === 'B2B');
+    setBuyerGstin(invoice?.buyer_gstin || '');
     const half = Math.round(dueMinor / 2) / 100;
     const rest = Number(((dueMinor - Math.round(dueMinor / 2)) / 100).toFixed(2));
     setSplits([
@@ -96,7 +103,7 @@ export function SettlePaymentDialog({
       { id: 's2', tenderType: 'UPI', amountRs: rest, pspRef: '' },
     ]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [invoiceId]);
+  }, [targetKey]);
 
   const selectedCustomer = useMemo(
     () => customers.find((c) => c.id === customerId) ?? null,
@@ -128,7 +135,7 @@ export function SettlePaymentDialog({
     mode !== 'split' ||
     (splits.length >= 2 &&
       splits.every((s) => Math.round((s.amountRs || 0) * 100) > 0) &&
-      Math.abs(splitRemainingMinor) <= 1);
+      splitRemainingMinor === 0);
   const cashUnderpaid =
     mode === 'single' &&
     method === 'CASH' &&
@@ -154,7 +161,7 @@ export function SettlePaymentDialog({
     }));
   }, [paymentMethods]);
 
-  if (!invoice) return null;
+  if (!invoice && !estimate) return null;
 
   const activeMethodMeta = availableMethods.find((m) => m.value === method);
 
@@ -167,12 +174,16 @@ export function SettlePaymentDialog({
         });
 
   return (
-    <Dialog isOpen={Boolean(invoice)} onOpenChange={(o) => !o && onClose()} width={500} purpose="form">
+    <Dialog isOpen={isOpen} onOpenChange={(o) => !o && onClose()} width={500} purpose="form">
       <Layout
         header={
           <DialogHeader
-            title={`Settle ${invoice.invoice_number}`}
-            subtitle={`Balance due: ${formatINR(dueMinor)}`}
+            title={invoice ? `Settle ${invoice.invoice_number}` : `Settle ${estimate!.order_number}`}
+            subtitle={
+              invoice
+                ? `Balance due: ${formatINR(dueMinor)}`
+                : `Issues Tax Invoice on confirm · Due ${formatINR(dueMinor)}`
+            }
             onOpenChange={(o) => !o && onClose()}
           />
         }
@@ -312,7 +323,7 @@ export function SettlePaymentDialog({
                     }
                   />
                   <Text size="sm" weight="semibold">
-                    {Math.abs(splitRemainingMinor) <= 1
+                    {splitRemainingMinor === 0
                       ? 'Balanced'
                       : `Remaining: ${formatINR(splitRemainingMinor)}`}
                   </Text>

@@ -39,7 +39,6 @@ import {
   Search,
   ShoppingBag,
   SlidersHorizontal,
-  Star,
 } from '../icons.tsx';
 import { DietaryIcon } from '../DietaryIcon.tsx';
 import {
@@ -47,7 +46,8 @@ import {
   formatINR,
   getApplicableAddonGroups,
   getItemPriceLabel,
-  isScheduleActiveNow,
+  isScheduleIdActiveNow,
+  resolveItemOverride,
   type CustomerDto,
   type DiscountPreset,
   type InvoiceRecord,
@@ -61,7 +61,6 @@ import {
   canApplyDiscountBps,
   canVoidAmountMinor,
   hasPermission,
-  type PermissionCode,
   type StaffSession,
 } from '../../lib/permissions.ts';
 import type { LocalFloorplanPayload } from '../TablesPage.tsx';
@@ -70,8 +69,7 @@ import { WorkspaceHeader } from '../WorkspaceHeader.tsx';
 import { getChannelLabel } from '../../lib/presenters.ts';
 import { CancelKotItemDialog, type CancelItemTarget } from './CancelKotItemDialog.tsx';
 import { ItemCustomizeDialog } from './ItemCustomizeDialog.tsx';
-import { ItemDetailsDialog, type ExtendedMenuItem } from './ItemDetailsDialog.tsx';
-import { ManagerApprovalDialog } from './ManagerApprovalDialog.tsx';
+import { ItemDetailsDialog } from './ItemDetailsDialog.tsx';
 import { MergeTransferDialog } from './MergeTransferDialog.tsx';
 import { CheckChargesDialog, type CheckChargeAction } from './CheckChargesDialog.tsx';
 import { OrderBillingPanel } from './OrderBillingPanel.tsx';
@@ -96,35 +94,25 @@ const PosMenuItemCard = memo(function PosMenuItemCard({
   priceLabel,
   hasCustomizations,
   stagedQty,
-  isFavorite,
   disabled,
   onSelectCard,
   onDecrement,
-  onToggleFavorite,
   onToggleStock,
   onShowDetails,
 }: {
-  item: ExtendedMenuItem;
+  item: LocalMenuItem;
   priceLabel: string;
   hasCustomizations: boolean;
   stagedQty: number;
-  isFavorite: boolean;
   disabled: boolean;
-  onSelectCard: (item: ExtendedMenuItem) => void;
+  onSelectCard: (item: LocalMenuItem) => void;
   onDecrement: (itemId: string) => void;
-  onToggleFavorite: (itemId: string) => void;
-  onToggleStock: (item: ExtendedMenuItem) => void;
-  onShowDetails: (item: ExtendedMenuItem) => void;
+  onToggleStock: (item: LocalMenuItem) => void;
+  onShowDetails: (item: LocalMenuItem) => void;
 }) {
   const formattedPrice = priceLabel;
 
   const menuOptions: DropdownMenuOption[] = [
-    {
-      id: 'fav',
-      label: isFavorite ? 'Remove from Favourites' : 'Mark as Favourite',
-      icon: <Icon icon={Star} size="sm" color={isFavorite ? 'accent' : 'secondary'} />,
-      onClick: () => onToggleFavorite(item.id),
-    },
     {
       id: 'details',
       label: 'Item Details',
@@ -143,7 +131,7 @@ const PosMenuItemCard = memo(function PosMenuItemCard({
     menuOptions.push({ type: 'divider' });
     menuOptions.push({
       id: 'customize-add',
-      label: 'Customise & Add',
+      label: 'Customize & Add',
       icon: <Icon icon={SlidersHorizontal} size="sm" />,
       onClick: () => onSelectCard(item),
     });
@@ -168,7 +156,6 @@ const PosMenuItemCard = memo(function PosMenuItemCard({
                   {item.short_code.toUpperCase()}
                 </Text>
               )}
-              {isFavorite && <Icon icon={Star} size="xsm" color="accent" />}
             </HStack>
             <HStack
               onClick={(e) => e.stopPropagation()}
@@ -300,23 +287,13 @@ export function PosOrderWorkspace({
   const [isCartDrawerOpen, setIsCartDrawerOpen] = useState(false);
   const [containerWidth, setContainerWidth] = useState(0);
 
-  const [favoriteIds, setFavoriteIds] = useState<Set<string>>(() => {
-    try {
-      const raw = window.localStorage.getItem('rasava:pos-favorites');
-      const arr = raw ? (JSON.parse(raw) as unknown) : [];
-      return Array.isArray(arr) ? new Set(arr.map(String)) : new Set();
-    } catch {
-      return new Set();
-    }
-  });
-
   const [customState, setCustomState] = useState<{
-    item: ExtendedMenuItem;
+    item: LocalMenuItem;
     initialQty?: number;
     initialVariationId?: string | null;
   } | null>(null);
   const customItem = customState?.item ?? null;
-  const [detailsItem, setDetailsItem] = useState<ExtendedMenuItem | null>(null);
+  const [detailsItem, setDetailsItem] = useState<LocalMenuItem | null>(null);
   const [cancelTarget, setCancelTarget] = useState<CancelItemTarget | null>(null);
   const [splitOpen, setSplitOpen] = useState(false);
   const [chargesOpen, setChargesOpen] = useState(false);
@@ -329,14 +306,8 @@ export function PosOrderWorkspace({
   const [reopenOpen, setReopenOpen] = useState(false);
   const [reopenReason, setReopenReason] = useState('');
   const [settleInvoice, setSettleInvoice] = useState<InvoiceRecord | null>(null);
+  const [settleEstimate, setSettleEstimate] = useState<import('../../lib/pos-types.ts').EstimatePreview | null>(null);
   const [previewInvoice, setPreviewInvoice] = useState<InvoiceRecord | null>(null);
-  const [pinAction, setPinAction] = useState<{
-    title: string;
-    requiredPermission: PermissionCode;
-    requestedAmountMinor?: number;
-    requestedBps?: number;
-    run: (approvalToken: string) => Promise<void>;
-  } | null>(null);
 
   const categoriesMaxSize =
     containerWidth > 0 ? Math.min(280, Math.max(150, Math.floor((containerWidth - 320) * 0.35))) : 280;
@@ -384,53 +355,52 @@ export function PosOrderWorkspace({
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const toggleFavorite = useCallback((itemId: string) => {
-    setFavoriteIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(itemId)) next.delete(itemId);
-      else next.add(itemId);
-      try {
-        window.localStorage.setItem('rasava:pos-favorites', JSON.stringify(Array.from(next)));
-      } catch {
-        // ignore storage errors
-      }
-      return next;
-    });
-  }, []);
-
-  const catalogCategories = useMemo(() => {
-    const base = [{ id: 'all', name: `All (${menu.items.length})` }];
-    if (favoriteIds.size > 0) base.push({ id: 'favorites', name: `Favourites (${favoriteIds.size})` });
-    for (const c of menu.categories) base.push({ id: c.id, name: c.name });
-    return base;
-  }, [favoriteIds.size, menu.categories, menu.items.length]);
-
   const activeSectionId = useMemo(() => {
     if (!order.table_id) return null;
     return floorplan.tables.find((t) => t.id === order.table_id)?.section_id ?? null;
   }, [floorplan.tables, order.table_id]);
 
+  const orderEligibleItems = useMemo(() => {
+    const activeCatIds = new Set(
+      menu.categories.filter((c) => isScheduleIdActiveNow(menu, c.schedule_id)).map((c) => c.id),
+    );
+    const ch = order.order_channel_code.toUpperCase();
+    return menu.items.filter((i) => {
+      if (!i.is_active || !activeCatIds.has(i.category_id)) return false;
+      if (!isScheduleIdActiveNow(menu, i.schedule_id)) return false;
+      if (!resolveItemOverride(menu, i.id, null, activeSectionId, ch).is_visible) return false;
+      return true;
+    });
+  }, [activeSectionId, menu, order.order_channel_code]);
+
+  const catalogCategories = useMemo(() => {
+    const base = [{ id: 'all', name: `All (${orderEligibleItems.length})` }];
+    for (const c of menu.categories) {
+      if (isScheduleIdActiveNow(menu, c.schedule_id)) {
+        base.push({ id: c.id, name: c.name });
+      }
+    }
+    return base;
+  }, [menu, orderEligibleItems.length]);
+
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const activeCatIds = new Set(
-      menu.categories.filter((c) => isScheduleActiveNow(c.availability_schedule)).map((c) => c.id),
-    );
-    return menu.items.filter((i) => {
-      if (!activeCatIds.has(i.category_id)) return false;
-      if (!isScheduleActiveNow(i.availability_schedule)) return false;
-      if (i.order_types.length > 0 && !i.order_types.includes(order.order_channel_code)) return false;
-      if (selectedCat === 'favorites' && !favoriteIds.has(i.id) && !i.is_favorite) return false;
-      if (selectedCat !== 'all' && selectedCat !== 'favorites' && i.category_id !== selectedCat) return false;
+    return orderEligibleItems.filter((i) => {
+      if (selectedCat !== 'all' && i.category_id !== selectedCat) return false;
       if (!q) return true;
-      return i.name.toLowerCase().includes(q) || (i.short_code?.toLowerCase().includes(q) ?? false);
+      return (
+        i.name.toLowerCase().includes(q) ||
+        (i.short_code?.toLowerCase().includes(q) ?? false) ||
+        (i.barcode?.toLowerCase().includes(q) ?? false)
+      );
     });
-  }, [favoriteIds, menu.categories, menu.items, order.order_channel_code, search, selectedCat]);
+  }, [orderEligibleItems, search, selectedCat]);
 
   const stagedQtyByMenuId = useMemo(() => {
     const map: Record<string, number> = {};
     for (const it of order.items) {
       if (it.kitchen_status === 'STAGED' && it.menu_item_id) {
-        map[it.menu_item_id] = (map[it.menu_item_id] ?? 0) + Math.round(it.quantity_thousandths / 1000);
+        map[it.menu_item_id] = (map[it.menu_item_id] ?? 0) + it.quantity_thousandths / 1000;
       }
     }
     return map;
@@ -440,6 +410,13 @@ export function PosOrderWorkspace({
     () =>
       order.items
         .filter((i) => i.kitchen_status !== 'VOID' && !i.is_complimentary)
+        .reduce((sum, i) => sum + Math.round((i.unit_price_minor * i.quantity_thousandths) / 1000), 0),
+    [order.items],
+  );
+  const discountableSubtotalMinor = useMemo(
+    () =>
+      order.items
+        .filter((i) => i.kitchen_status !== 'VOID' && !i.is_complimentary && i.is_discountable !== false)
         .reduce((sum, i) => sum + Math.round((i.unit_price_minor * i.quantity_thousandths) / 1000), 0),
     [order.items],
   );
@@ -599,17 +576,36 @@ export function PosOrderWorkspace({
       return;
     }
     const norm = parsed.code.toLowerCase();
+    const eligibleById = new Map(orderEligibleItems.map((i) => [i.id, i]));
+    const activeVars = menu.menu_item_variations.filter((v) => {
+      if (!v.is_active || !v.is_available) return false;
+      const p = eligibleById.get(v.menu_item_id);
+      if (!p || !p.is_available) return false;
+      return resolveItemOverride(menu, p.id, v.id, activeSectionId, order.order_channel_code).is_visible;
+    });
+    const availItems = orderEligibleItems.filter((i) => i.is_available);
+
+    // 1. Exact barcode or exact short_code (items & variations) before prefix matching.
+    const exactItem =
+      availItems.find((i) => i.barcode?.toLowerCase() === norm) ??
+      availItems.find((i) => i.short_code?.toLowerCase() === norm);
+    const exactVar =
+      activeVars.find((v) => v.barcode?.toLowerCase() === norm) ??
+      activeVars.find((v) => v.short_code?.toLowerCase() === norm);
+
     const varMatch =
-      menu.menu_item_variations.find((v) => v.is_active && v.is_available && v.barcode?.toLowerCase() === norm) ??
-      menu.menu_item_variations.find((v) => v.is_active && v.is_available && v.short_code?.toLowerCase() === norm) ??
-      menu.menu_item_variations.find((v) => v.is_active && v.is_available && v.short_code?.toLowerCase().startsWith(norm));
-    if (varMatch) {
-      const parentItem = menu.items.find((i) => i.id === varMatch.menu_item_id && i.is_available);
+      exactVar ??
+      (!exactItem
+        ? activeVars.find((v) => v.short_code?.toLowerCase().startsWith(norm))
+        : undefined);
+
+    if (varMatch && !exactItem) {
+      const parentItem = eligibleById.get(varMatch.menu_item_id);
       if (parentItem) {
         setShortCode('');
         setShortCodeError(null);
         const varAddons = getApplicableAddonGroups(menu, parentItem.id, varMatch.id);
-        if (parentItem.is_open_price || varAddons.length > 0) {
+        if (parentItem.is_open_price || parentItem.allow_decimals || varAddons.length > 0) {
           setCustomState({ item: parentItem, initialQty: parsed.qty, initialVariationId: varMatch.id });
           return;
         }
@@ -619,9 +615,7 @@ export function PosOrderWorkspace({
       }
     }
     const match =
-      menu.items.find((i) => i.is_available && i.barcode?.toLowerCase() === norm) ??
-      menu.items.find((i) => i.is_available && i.short_code?.toLowerCase() === norm) ??
-      menu.items.find((i) => i.is_available && i.short_code?.toLowerCase().startsWith(norm));
+      exactItem ?? availItems.find((i) => i.short_code?.toLowerCase().startsWith(norm));
     if (!match) {
       setShortCodeError(`No dish matches "${parsed.code}"`);
       return;
@@ -637,7 +631,7 @@ export function PosOrderWorkspace({
     toast({ type: 'info', body: `Added ${parsed.qty} × ${match.name}` });
   }
 
-  async function runReprint(inv: InvoiceRecord, approvalToken?: string) {
+  async function runReprint(inv: InvoiceRecord) {
     if (!electron) return;
     const res = await electron.bridge<{
       is_reprint: boolean;
@@ -645,7 +639,7 @@ export function PosOrderWorkspace({
       original_printed_at: number | null;
     }>(`/local/invoices/${inv.id}/reprint`, {
       method: 'POST',
-      body: { approval_token: approvalToken },
+      body: {},
     });
     if (!res.ok || !res.data) {
       toast({ type: 'error', body: res.error?.message || 'Reprint failed' });
@@ -660,11 +654,11 @@ export function PosOrderWorkspace({
     onOrderUpdated({ ...order, invoices: order.invoices.map((x) => (x.id === inv.id ? updatedInv : x)) });
   }
 
-  async function applyDiscount(discountMinor: number, approvalToken?: string) {
+  async function applyDiscount(discountMinor: number) {
     if (!electron) return;
     const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/discount`, {
       method: 'POST',
-      body: { discount_minor: discountMinor, approval_token: approvalToken },
+      body: { discount_minor: discountMinor },
     });
     if (!res.ok || !res.data) {
       toast({ type: 'error', body: res.error?.message || 'Could not apply discount' });
@@ -673,13 +667,13 @@ export function PosOrderWorkspace({
     onOrderUpdated(res.data);
   }
 
-  async function runCancelInvoice(inv: InvoiceRecord, reason: string, approvalToken?: string) {
+  async function runCancelInvoice(inv: InvoiceRecord, reason: string) {
     if (!electron) return;
     setBusy(true);
     try {
       const res = await electron.bridge<OrderDetail | { ok?: boolean }>(`/local/invoices/${inv.id}/cancel`, {
         method: 'POST',
-        body: { reason: reason.trim() || 'Cancelled by cashier', approval_token: approvalToken },
+        body: { reason: reason.trim() || 'Cancelled by cashier' },
       });
       if (!res.ok || !res.data) {
         toast({ type: 'error', body: res.error?.message || 'Cancel failed' });
@@ -737,26 +731,23 @@ export function PosOrderWorkspace({
       });
       toast({
         type: 'info',
-        body: `Printed Estimate #${res.data.estimate.estimate_print_count} (not a Tax Invoice).`,
+        body: 'Printed Estimate (not a Tax Invoice).',
       });
     } finally {
       setBusy(false);
     }
   }
 
-  async function applyCheckCharge(payload: CheckChargeAction, approvalToken?: string) {
+  async function applyCheckCharge(payload: CheckChargeAction) {
     if (!electron || !order.id) return;
     const needsWaive =
       (payload.action === 'toggle_outlet_charge' && !payload.applied) ||
       (payload.action === 'set_packing_waived' && payload.waived) ||
       payload.action === 'remove_manual_charge';
-    if (needsWaive && !approvalToken && !hasPermission(session, 'pos.waive_charge')) {
-      setPinAction({
-        title: 'Authorize waiving check charge',
-        requiredPermission: 'pos.waive_charge',
-        run: async (tok) => {
-          await applyCheckCharge(payload, tok);
-        },
+    if (needsWaive && !hasPermission(session, 'pos.waive_charge')) {
+      toast({
+        type: 'error',
+        body: 'Your role cannot waive charges. Ask a manager to switch operator.',
       });
       return;
     }
@@ -767,7 +758,7 @@ export function PosOrderWorkspace({
         estimate: import('../../lib/pos-types.ts').EstimatePreview;
       }>(`/local/orders/${order.id}/charges`, {
         method: 'POST',
-        body: approvalToken ? { ...payload, approval_token: approvalToken } : payload,
+        body: payload,
       });
       if (!res.ok || !res.data) {
         toast({ type: 'error', body: res.error?.message || 'Could not update charges' });
@@ -776,6 +767,25 @@ export function PosOrderWorkspace({
       onOrderUpdated(res.data.order);
       setEstimatePreview(res.data.estimate);
       toast({ type: 'info', body: 'Check charges updated.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSettleEstimate() {
+    if (!electron || !order.id) return;
+    setBusy(true);
+    try {
+      const res = await electron.bridge<import('../../lib/pos-types.ts').EstimatePreview>(
+        `/local/orders/${order.id}/estimate`,
+        { method: 'POST', body: {} },
+      );
+      if (!res.ok || !res.data) {
+        toast({ type: 'error', body: res.error?.message || 'Could not compute check total' });
+        return;
+      }
+      setSettleInvoice(null);
+      setSettleEstimate(res.data);
     } finally {
       setBusy(false);
     }
@@ -905,11 +915,9 @@ export function PosOrderWorkspace({
                 menu.menu_item_addon_groups.some((l) => l.menu_item_id === item.id)
               }
               stagedQty={stagedQtyByMenuId[item.id] ?? 0}
-              isFavorite={favoriteIds.has(item.id) || item.is_favorite}
               disabled={isLockedForPunch}
               onSelectCard={handleSelectCard}
               onDecrement={(id) => void handleDecrementMenuItem(id)}
-              onToggleFavorite={toggleFavorite}
               onToggleStock={(m) => void handleToggleStock(m)}
               onShowDetails={setDetailsItem}
             />
@@ -967,31 +975,31 @@ export function PosOrderWorkspace({
         toast({ type: 'info', body: 'Order details saved.' });
       }
     },
-    onApplyDiscount: (discountMinor: number, opts?: { forceApproval?: boolean; approvalTitle?: string }) => {
+    onApplyDiscount: (discountMinor: number) => {
       if (discountMinor === 0) {
         if (!hasPermission(session, 'pos.discount') && !hasPermission(session, 'pos.settle')) {
-          setPinAction({
-            title: 'Authorize Clearing Discount',
-            requiredPermission: 'pos.discount',
-            requestedBps: 0,
-            run: (token) => applyDiscount(0, token),
+          toast({
+            type: 'error',
+            body: 'Your role cannot clear discounts. Ask a manager to switch operator.',
           });
           return;
         }
         void applyDiscount(0);
         return;
       }
-      const discountBps = subtotalMinor > 0 ? Math.round((discountMinor * 10000) / subtotalMinor) : 0;
-      if (opts?.forceApproval || !canApplyDiscountBps(session, discountBps)) {
-        setPinAction({
-          title: opts?.approvalTitle || `Authorize ${(discountBps / 100).toFixed(1)}% Discount`,
-          requiredPermission: 'pos.discount',
-          requestedBps: discountBps,
-          run: (token) => applyDiscount(discountMinor, token),
+      const cappedDiscount = Math.min(discountMinor, discountableSubtotalMinor);
+      const discountBps =
+        discountableSubtotalMinor > 0
+          ? Math.round((cappedDiscount * 10000) / discountableSubtotalMinor)
+          : 0;
+      if (!canApplyDiscountBps(session, discountBps)) {
+        toast({
+          type: 'error',
+          body: 'This discount exceeds your role limit. Ask a manager to switch operator.',
         });
         return;
       }
-      void applyDiscount(discountMinor);
+      void applyDiscount(cappedDiscount);
     },
     onHoldToggle: async () => {
       if (!electron || !order.id) {
@@ -1044,23 +1052,19 @@ export function PosOrderWorkspace({
     },
     onToggleComp: async (it: OrderDetail['items'][number]) => {
       if (!electron) return;
-      const runComp = async (approvalToken?: string) => {
-        const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/items/${it.id}/comp`, {
-          method: 'POST',
-          body: { is_complimentary: !it.is_complimentary, reason: 'Guest courtesy', approval_token: approvalToken },
-        });
-        if (res.ok && res.data) onOrderUpdated(res.data);
-        else toast({ type: 'error', body: res.error?.message || 'Could not update complimentary status' });
-      };
       if (!hasPermission(session, 'pos.comp')) {
-        setPinAction({
-          title: `Authorize Complimentary (${it.item_name})`,
-          requiredPermission: 'pos.comp',
-          run: runComp,
+        toast({
+          type: 'error',
+          body: 'Your role cannot mark items complimentary. Ask a manager to switch operator.',
         });
         return;
       }
-      await runComp();
+      const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/items/${it.id}/comp`, {
+        method: 'POST',
+        body: { is_complimentary: !it.is_complimentary, reason: 'Guest courtesy' },
+      });
+      if (res.ok && res.data) onOrderUpdated(res.data);
+      else toast({ type: 'error', body: res.error?.message || 'Could not update complimentary status' });
     },
     onVoidItem: (it: OrderDetail['items'][number]) => {
       setCancelTarget({
@@ -1074,6 +1078,7 @@ export function PosOrderWorkspace({
     onOpenSplit: () => setSplitOpen(true),
     onOpenCharges: () => void handleOpenCharges(),
     onPrintEstimate: () => void handlePrintEstimate(),
+    onSettleEstimate: () => void handleSettleEstimate(),
     onOpenMergeTransfer: () => setMergeOpen(true),
     onGenerateBill: () => void handleGenerateBill(),
     onPrintInvoice: (inv: InvoiceRecord) => {
@@ -1081,10 +1086,9 @@ export function PosOrderWorkspace({
         ? hasPermission(session, 'pos.settle') || hasPermission(session, 'pos.reprint')
         : hasPermission(session, 'pos.reprint');
       if (!canPrint) {
-        setPinAction({
-          title: `Authorize Reprint (${inv.invoice_number})`,
-          requiredPermission: 'pos.reprint',
-          run: (token) => runReprint(inv, token),
+        toast({
+          type: 'error',
+          body: 'Your role cannot reprint invoices. Ask a manager to switch operator.',
         });
       } else {
         void runReprint(inv);
@@ -1277,55 +1281,40 @@ export function PosOrderWorkspace({
         item={detailsItem}
         menu={menu}
         isOpen={Boolean(detailsItem)}
-        isFavorite={detailsItem ? favoriteIds.has(detailsItem.id) || detailsItem.is_favorite : false}
         onClose={() => setDetailsItem(null)}
-        onToggleFavorite={toggleFavorite}
         onToggleStock={(item, nextAvail, autoTurnOnAt) => void handleToggleStock(item, nextAvail, autoTurnOnAt)}
         onAddToOrder={handleSelectCard}
       />
 
       <CancelKotItemDialog
         target={cancelTarget}
-        needsApprovalForQty={(qty) => {
+        isAllowedForQty={(qty) => {
           const itemUnit =
             cancelTarget
               ? order.items.find((x) => x.id === cancelTarget.orderItemId)?.unit_price_minor ?? 0
               : 0;
-          return !canVoidAmountMinor(session, itemUnit * qty);
+          return canVoidAmountMinor(session, itemUnit * qty);
         }}
         isLoading={busy}
         onClose={() => setCancelTarget(null)}
-        onConfirm={async ({ cancelQty, reason, managerUsername, managerPassword }) => {
+        onConfirm={async ({ cancelQty, reason }) => {
           if (!electron || !cancelTarget || busy) return;
+          const itemUnit = order.items.find((x) => x.id === cancelTarget.orderItemId)?.unit_price_minor ?? 0;
+          const requestedMinor = itemUnit * cancelQty;
+          if (!canVoidAmountMinor(session, requestedMinor)) {
+            toast({
+              type: 'error',
+              body: 'This void exceeds your role limit. Ask a manager to switch operator.',
+            });
+            return;
+          }
           setBusy(true);
           try {
-            const itemUnit = order.items.find((x) => x.id === cancelTarget.orderItemId)?.unit_price_minor ?? 0;
-            const requestedMinor = itemUnit * cancelQty;
-            let approvalToken: string | undefined;
-            if (!canVoidAmountMinor(session, requestedMinor)) {
-              const verify = await electron.bridge<{ approval_token: string }>(
-                '/local/staff/verify-approval',
-                {
-                  method: 'POST',
-                  body: {
-                    username: managerUsername,
-                    password: managerPassword,
-                    required_permission: 'pos.void_item',
-                    requested_amount_minor: requestedMinor,
-                  },
-                },
-              );
-              if (!verify.ok || !verify.data?.approval_token) {
-                toast({ type: 'error', body: verify.error?.message || 'Manager approval denied' });
-                return;
-              }
-              approvalToken = verify.data.approval_token;
-            }
             const res = await electron.bridge<OrderDetail>(
               `/local/orders/${cancelTarget.orderId}/items/${cancelTarget.orderItemId}/void`,
               {
                 method: 'POST',
-                body: { cancel_qty_th: cancelQty * 1000, reason, approval_token: approvalToken },
+                body: { cancel_qty_th: cancelQty * 1000, reason },
               },
             );
             if (!res.ok || !res.data) {
@@ -1398,16 +1387,42 @@ export function PosOrderWorkspace({
 
       <SettlePaymentDialog
         invoice={settleInvoice}
+        estimate={settleEstimate}
         customers={customers}
         paymentMethods={paymentMethods}
         defaultCustomerId={order.customer_id}
         isSettling={busy}
-        onClose={() => setSettleInvoice(null)}
+        onClose={() => {
+          setSettleInvoice(null);
+          setSettleEstimate(null);
+        }}
         onConfirm={async (payload) => {
-          if (!electron || !settleInvoice) return;
+          if (!electron) return;
+          if (!settleInvoice && !settleEstimate) return;
           setBusy(true);
           try {
-            const res = await electron.bridge<OrderDetail>(`/local/invoices/${settleInvoice.id}/settle`, {
+            if (settleEstimate && !settleInvoice) {
+              const res = await electron.bridge<{
+                invoice_id: string;
+                invoice_number: string;
+                order: OrderDetail;
+              }>(`/local/orders/${order.id}/bill-and-settle`, {
+                method: 'POST',
+                body: { ...payload, actor_name: actorName },
+              });
+              if (!res.ok || !res.data) {
+                toast({ type: 'error', body: res.error?.message || 'Settlement failed' });
+                return;
+              }
+              onOrderUpdated(res.data.order);
+              setSettleEstimate(null);
+              toast({
+                type: 'info',
+                body: `Issued ${res.data.invoice_number} & recorded payment.`,
+              });
+              return;
+            }
+            const res = await electron.bridge<OrderDetail>(`/local/invoices/${settleInvoice!.id}/settle`, {
               method: 'POST',
               body: { ...payload, actor_name: actorName },
             });
@@ -1521,13 +1536,9 @@ export function PosOrderWorkspace({
         onSubmit={() => {
           if (!cancelInvTarget) return;
           if (!hasPermission(session, 'pos.cancel_bill')) {
-            const target = cancelInvTarget;
-            const reason = cancelInvReason;
-            setCancelInvTarget(null);
-            setPinAction({
-              title: `Authorize Cancel (${target.invoice_number})`,
-              requiredPermission: 'pos.cancel_bill',
-              run: (token) => runCancelInvoice(target, reason, token),
+            toast({
+              type: 'error',
+              body: 'Your role cannot cancel invoices. Ask a manager to switch operator.',
             });
             return;
           }
@@ -1563,13 +1574,20 @@ export function PosOrderWorkspace({
         isSubmitDisabled={reopenReason.trim().length < 2}
         onSubmit={() => {
           if (!electron) return;
+          if (!hasPermission(session, 'pos.reopen')) {
+            toast({
+              type: 'error',
+              body: 'Your role cannot reopen checks. Ask a manager to switch operator.',
+            });
+            return;
+          }
           const reason = reopenReason.trim();
-          const runReopen = async (approvalToken?: string) => {
-            setBusy(true);
+          setBusy(true);
+          void (async () => {
             try {
               const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/reopen`, {
                 method: 'POST',
-                body: { reason, approval_token: approvalToken },
+                body: { reason },
               });
               if (res.ok && res.data) {
                 onOrderUpdated(res.data);
@@ -1582,17 +1600,7 @@ export function PosOrderWorkspace({
             } finally {
               setBusy(false);
             }
-          };
-          if (!hasPermission(session, 'pos.reopen')) {
-            setReopenOpen(false);
-            setPinAction({
-              title: 'Authorize Reopen Check',
-              requiredPermission: 'pos.reopen',
-              run: runReopen,
-            });
-            return;
-          }
-          void runReopen();
+          })();
         }}
       >
         {(() => {
@@ -1618,20 +1626,6 @@ export function PosOrderWorkspace({
           isRequired
         />
       </FormDialog>
-
-      <ManagerApprovalDialog
-        isOpen={Boolean(pinAction)}
-        title={pinAction?.title}
-        requiredPermission={pinAction?.requiredPermission ?? 'pos.discount'}
-        requestedAmountMinor={pinAction?.requestedAmountMinor}
-        requestedBps={pinAction?.requestedBps}
-        onClose={() => setPinAction(null)}
-        onApproved={(res) => {
-          const fn = pinAction?.run;
-          setPinAction(null);
-          if (fn) void fn(res.approvalToken);
-        }}
-      />
     </>
   );
 }

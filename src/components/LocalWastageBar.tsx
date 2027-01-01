@@ -173,7 +173,7 @@ export function LocalWastageBar({ actorName }: { actorName?: string }) {
           label="Reason"
           options={['SPOILAGE', 'OVER_PREP', 'DROPPED', 'EXPIRED', 'STAFF_MEAL', 'OTHER'].map((r) => ({
             value: r,
-            label: r.replace('_', ' '),
+            label: r.replaceAll('_', ' '),
           }))}
           value={reason}
           onChange={(v) => v && setReason(v)}

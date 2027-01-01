@@ -50,4 +50,21 @@
   [popover="manual"][role="none"]:has(> span[aria-hidden="true"] kbd) {
     display: none !important;
   }
+
+  @media print {
+    .rasava-titlebar-drag,
+    .rasava-titlebar-no-drag,
+    nav,
+    aside,
+    button {
+      display: none !important;
+    }
+    html,
+    body,
+    #root {
+      height: auto !important;
+      background: #fff !important;
+      color: #000 !important;
+    }
+  }
 }

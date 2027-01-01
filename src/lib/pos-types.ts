@@ -5,7 +5,20 @@ export interface MenuScheduleWindow {
 }
 
 export interface MenuSchedule {
+  id: string;
+  name: string;
   windows: MenuScheduleWindow[];
+  is_active: boolean;
+  version: number;
+}
+
+export interface VariationTemplate {
+  id: string;
+  department: string;
+  name: string;
+  display_order: number;
+  is_active: boolean;
+  version: number;
 }
 
 export interface SelectedModifier {
@@ -22,9 +35,7 @@ export interface LocalMenuCategory {
   name: string;
   description: string;
   image_url: string | null;
-  default_kitchen_station?: string | null;
-  default_gst_rate_bps?: number | null;
-  availability_schedule: MenuSchedule | null;
+  schedule_id: string | null;
   display_order: number;
   is_active: boolean;
   version: number;
@@ -33,9 +44,13 @@ export interface LocalMenuCategory {
 export interface AddonGroup {
   id: string;
   name: string;
+  description?: string;
   is_required: boolean;
+  min_choices?: number;
   max_choices: number | null;
   allow_repeat: boolean;
+  max_qty_per_option?: number | null;
+  display_order?: number;
   is_active: boolean;
   version: number;
 }
@@ -44,6 +59,7 @@ export interface AddonOption {
   id: string;
   addon_group_id: string;
   name: string;
+  short_code?: string | null;
   dietary_type: string;
   price_minor: number;
   is_default: boolean;
@@ -59,6 +75,9 @@ export interface MenuItemAddonGroupLink {
   menu_item_id: string;
   menu_item_variation_id: string | null;
   addon_group_id: string;
+  min_choices_override?: number | null;
+  max_choices_override?: number | null;
+  allow_repeat_override?: boolean | null;
   display_order: number;
 }
 
@@ -73,13 +92,10 @@ export interface LocalMenuItem extends Record<string, unknown> {
   mrp_minor?: number | null;
   description: string;
   image_url: string | null;
-  item_kind: 'PREPARED' | 'PACKAGED';
   dietary_type: string;
   tags: string[];
-  order_types: string[];
   prep_time_minutes: number | null;
   allow_decimals: boolean;
-  unit_label: string;
   base_price_minor: number;
   packing_charge_minor: number;
   packing_charge_mode: 'PER_ITEM' | 'FLAT';
@@ -87,13 +103,13 @@ export interface LocalMenuItem extends Record<string, unknown> {
   is_tax_inclusive: boolean | null;
   hsn_sac_code: string | null;
   kitchen_station: string;
-  availability_schedule: MenuSchedule | null;
+  schedule_id: string | null;
   has_variations: boolean;
-  is_favorite: boolean;
   is_discountable: boolean;
   is_open_price: boolean;
   is_available: boolean;
   auto_turn_on_at: string | null;
+  direct_inventory_item_id?: string | null;
   display_order: number;
   is_active: boolean;
   version: number;
@@ -102,6 +118,8 @@ export interface LocalMenuItem extends Record<string, unknown> {
 export interface ItemVariation {
   id: string;
   menu_item_id: string;
+  template_id?: string | null;
+  department?: string | null;
   name: string;
   short_code: string | null;
   barcode?: string | null;
@@ -110,6 +128,7 @@ export interface ItemVariation {
   packing_charge_minor: number | null;
   gst_rate_bps: number | null;
   kitchen_station: string | null;
+  schedule_id: string | null;
   is_default: boolean;
   is_available: boolean;
   auto_turn_on_at: string | null;
@@ -125,10 +144,13 @@ export interface ItemPriceOverride {
   menu_item_variation_id: string | null;
   section_id: string | null;
   channel_code: string | null;
-  price_minor: number;
+  price_minor: number | null;
+  is_visible?: boolean;
 }
 
 export interface LocalMenuPayload {
+  menu_schedules: MenuSchedule[];
+  variation_templates: VariationTemplate[];
   categories: LocalMenuCategory[];
   addon_groups: AddonGroup[];
   addon_options: AddonOption[];
@@ -139,6 +161,8 @@ export interface LocalMenuPayload {
 }
 
 export const EMPTY_LOCAL_MENU: LocalMenuPayload = {
+  menu_schedules: [],
+  variation_templates: [],
   categories: [],
   addon_groups: [],
   addon_options: [],
@@ -422,7 +446,7 @@ export interface PosOverviewState {
 }
 
 export function makeDraftOrder(opts: {
-  channel: 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY';
+  channel: string;
   table?: { id: string; table_code: string } | null;
   session?: TableSession | null;
   actorName: string;
@@ -461,7 +485,7 @@ export function formatINR(paise: number | undefined | null): string {
 
 export function formatQty(qtyTh: number): string {
   const n = qtyTh / 1000;
-  return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+  return Number.isInteger(n) ? String(n) : n.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
 }
 
 /** Returns true when no schedule is set or when current local time in IST falls in any window. */
@@ -494,19 +518,39 @@ export function isScheduleActiveNow(
       return false;
     }
     if (!w.start || !w.end) return true;
-    if (w.start <= w.end) {
-      return current >= w.start && current <= w.end;
+    if (w.start === w.end) return true;
+    if (w.start < w.end) {
+      return current >= w.start && current < w.end;
     }
     // Overnight window (e.g., 22:00 - 02:00)
-    return current >= w.start || current <= w.end;
+    return current >= w.start || current < w.end;
   });
 }
 
-export function formatAddonRuleLabel(group: Pick<AddonGroup, 'is_required' | 'max_choices'>): string {
-  const req = group.is_required ? 'Required' : 'Optional';
-  if (group.max_choices === 1) return `${req} · Pick 1`;
-  if (group.max_choices && group.max_choices > 1) return `${req} · Pick up to ${group.max_choices}`;
-  return `${req} · Pick any`;
+export function getEffectiveMinChoices(group: Pick<AddonGroup, 'is_required' | 'min_choices'>): number {
+  const min = group.min_choices ?? 0;
+  return Math.max(min, group.is_required ? 1 : 0);
+}
+
+export function formatAddonRuleLabel(group: Pick<AddonGroup, 'is_required' | 'min_choices' | 'max_choices'>): string {
+  const min = getEffectiveMinChoices(group);
+  const max = group.max_choices;
+  if (min > 0 && max !== null && min === max) return `Pick ${min}`;
+  if (min > 0 && max !== null) return `Pick ${min}–${max}`;
+  if (min > 0) return `Min ${min}`;
+  if (max === 1) return 'Optional · Pick 1';
+  if (max && max > 1) return `Optional · Up to ${max}`;
+  return 'Optional · Pick any';
+}
+
+export function isScheduleIdActiveNow(
+  menu: LocalMenuPayload,
+  scheduleId: string | null | undefined,
+): boolean {
+  if (!scheduleId) return true;
+  const sched = menu.menu_schedules?.find((sc) => sc.id === scheduleId && sc.is_active);
+  if (!sched) return true;
+  return isScheduleActiveNow(sched);
 }
 
 export function getApplicableAddonGroups(
@@ -520,7 +564,12 @@ export function getApplicableAddonGroups(
         l.menu_item_id === itemId &&
         (!l.menu_item_variation_id || (variationId ? l.menu_item_variation_id === variationId : false)),
     )
-    .sort((a, b) => a.display_order - b.display_order);
+    .sort((a, b) => {
+      const aVar = a.menu_item_variation_id ? 0 : 1;
+      const bVar = b.menu_item_variation_id ? 0 : 1;
+      if (aVar !== bVar) return aVar - bVar;
+      return a.display_order - b.display_order;
+    });
 
   const seen = new Set<string>();
   const out: AddonGroup[] = [];
@@ -528,10 +577,70 @@ export function getApplicableAddonGroups(
     if (seen.has(link.addon_group_id)) continue;
     const grp = menu.addon_groups.find((g) => g.id === link.addon_group_id && g.is_active);
     if (!grp) continue;
-    seen.add(grp.id);
-    out.push(grp);
+    seen.add(link.addon_group_id);
+    const effMin =
+      link.min_choices_override !== null && link.min_choices_override !== undefined
+        ? link.min_choices_override
+        : getEffectiveMinChoices(grp);
+    const effMax =
+      link.max_choices_override !== null && link.max_choices_override !== undefined
+        ? link.max_choices_override
+        : grp.max_choices;
+    const effRepeat =
+      link.allow_repeat_override !== null && link.allow_repeat_override !== undefined
+        ? link.allow_repeat_override
+        : grp.allow_repeat;
+    out.push({
+      ...grp,
+      min_choices: effMin,
+      is_required: effMin >= 1,
+      max_choices: effMax,
+      allow_repeat: effRepeat,
+    });
   }
   return out;
+}
+export function resolveItemOverride(
+  menu: LocalMenuPayload,
+  itemId: string,
+  variationId: string | null,
+  sectionId: string | null,
+  channelCode: string,
+): { price_minor: number | null; is_visible: boolean } {
+  const ch = channelCode.trim().toUpperCase();
+  const tiers: Array<{ vid: string | null; sid: string | null; code: string | null }> = [];
+  if (variationId) {
+    if (sectionId && ch) tiers.push({ vid: variationId, sid: sectionId, code: ch });
+    if (sectionId) tiers.push({ vid: variationId, sid: sectionId, code: null });
+    if (ch) tiers.push({ vid: variationId, sid: null, code: ch });
+  }
+  if (sectionId && ch) tiers.push({ vid: null, sid: sectionId, code: ch });
+  if (sectionId) tiers.push({ vid: null, sid: sectionId, code: null });
+  if (ch) tiers.push({ vid: null, sid: null, code: ch });
+
+  let priceMinor: number | null = null;
+  let isVisible: boolean | null = null;
+
+  for (const t of tiers) {
+    if (priceMinor !== null && isVisible !== null) break;
+    const match = menu.price_overrides.find(
+      (p) =>
+        p.menu_item_id === itemId &&
+        (p.menu_item_variation_id ?? null) === t.vid &&
+        (p.section_id ?? null) === t.sid &&
+        (p.channel_code ? p.channel_code.toUpperCase() : null) === t.code,
+    );
+    if (!match) continue;
+    if (priceMinor === null && match.price_minor !== null && match.price_minor !== undefined) {
+      priceMinor = match.price_minor;
+    }
+    const vis = match.is_visible ?? true;
+    if (isVisible === null && (!vis || t.vid !== null)) {
+      isVisible = vis;
+    }
+  }
+
+  return { price_minor: priceMinor, is_visible: isVisible ?? true };
 }
 
 export function resolveDisplayPrice(
@@ -545,37 +654,7 @@ export function resolveDisplayPrice(
     ? menu.menu_item_variations.find((v) => v.id === variationId && v.menu_item_id === item.id)
     : undefined;
   const fallback = variation ? variation.price_minor : item.base_price_minor;
-
-  if (variationId) {
-    if (sectionId) {
-      const m = menu.price_overrides.find(
-        (p) => p.menu_item_id === item.id && p.menu_item_variation_id === variationId && p.section_id === sectionId,
-      );
-      if (m) return m.price_minor;
-    }
-    const mc = menu.price_overrides.find(
-      (p) =>
-        p.menu_item_id === item.id &&
-        p.menu_item_variation_id === variationId &&
-        !p.section_id &&
-        p.channel_code?.toUpperCase() === channelCode.toUpperCase(),
-    );
-    if (mc) return mc.price_minor;
-  }
-  if (sectionId) {
-    const m = menu.price_overrides.find(
-      (p) => p.menu_item_id === item.id && !p.menu_item_variation_id && p.section_id === sectionId,
-    );
-    if (m) return m.price_minor;
-  }
-  const mc = menu.price_overrides.find(
-    (p) =>
-      p.menu_item_id === item.id &&
-      !p.menu_item_variation_id &&
-      !p.section_id &&
-      p.channel_code?.toUpperCase() === channelCode.toUpperCase(),
-  );
-  return mc ? mc.price_minor : fallback;
+  return resolveItemOverride(menu, item.id, variationId, sectionId, channelCode).price_minor ?? fallback;
 }
 
 export function getItemPriceLabel(
@@ -602,10 +681,14 @@ export function estimateUnbilledPackingMinor(order: OrderDetail): number {
   if (order.packing_waived) return 0;
   if (order.order_channel_code.toUpperCase() === 'DINE_IN') return 0;
   let total = 0;
+  const seenFlat = new Set<string>();
   for (const line of order.items) {
     if (line.kitchen_status === 'VOID' || line.is_complimentary || line.packing_charge_minor <= 0) continue;
     if (line.quantity_thousandths <= 0) continue;
     if (line.packing_charge_mode?.toUpperCase() === 'FLAT') {
+      const flatKey = `${line.menu_item_id ?? line.id}:${line.menu_item_variation_id ?? ''}`;
+      if (seenFlat.has(flatKey)) continue;
+      seenFlat.add(flatKey);
       total += line.packing_charge_minor;
     } else {
       total += Math.round((line.packing_charge_minor * line.quantity_thousandths) / 1000);
@@ -623,7 +706,6 @@ export interface DiscountPreset {
   min_order_minor: number;
   order_types: string[];
   schedule: MenuSchedule | null;
-  requires_manager_approval: boolean;
   is_active: boolean;
   version: number;
 }
@@ -643,9 +725,11 @@ export function computePresetDiscountMinor(
   return Math.max(0, Math.min(subtotalMinor, amt));
 }
 
-export function computeAutoRestorePreset(preset: '2h' | '4h' | 'tomorrow6am' | 'manual'): string | null {
+export function computeAutoRestorePreset(preset: '30m' | '1h' | '2h' | '4h' | 'tomorrow6am' | 'manual'): string | null {
   if (preset === 'manual') return null;
   const now = new Date();
+  if (preset === '30m') return new Date(now.getTime() + 30 * 60_000).toISOString();
+  if (preset === '1h') return new Date(now.getTime() + 3600_000).toISOString();
   if (preset === '2h') return new Date(now.getTime() + 2 * 3600_000).toISOString();
   if (preset === '4h') return new Date(now.getTime() + 4 * 3600_000).toISOString();
   // Tomorrow 6:00 AM IST (+05:30)

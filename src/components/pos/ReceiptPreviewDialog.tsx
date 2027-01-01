@@ -63,7 +63,7 @@ export function ReceiptPreviewDialog({
             {invoice.reprint_count > 0 && (
               <Banner
                 status="warning"
-                title={`DUPLICATE BILL — REPRINT #${invoice.reprint_count}`}
+                title="DUPLICATE COPY"
                 description="Copy logged in POS Audit Trail."
               />
             )}
@@ -118,7 +118,12 @@ export function ReceiptPreviewDialog({
                   </HStack>
                 ))}
                 {invoice.round_off_minor !== 0 && (
-                  <HStack justify="between"><Text size="sm" color="secondary">Round Off</Text><Text size="sm">{formatINR(invoice.round_off_minor)}</Text></HStack>
+                  <HStack justify="between">
+                    <Text size="sm" color="secondary">Round Off</Text>
+                    <Text size="sm">
+                      {invoice.round_off_minor > 0 ? `+${formatINR(invoice.round_off_minor)}` : formatINR(invoice.round_off_minor)}
+                    </Text>
+                  </HStack>
                 )}
                 <Divider />
                 <HStack justify="between">
