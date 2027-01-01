@@ -1,15 +1,26 @@
 import { useEffect, useState } from 'react';
 import { Icon } from '@astryxdesign/core/Icon';
 import { IconButton } from '@astryxdesign/core/IconButton';
-import { HStack } from '@astryxdesign/core/Layout';
+import { HStack, StackItem } from '@astryxdesign/core/Layout';
 import { NavIcon } from '@astryxdesign/core/NavIcon';
 import { Section } from '@astryxdesign/core/Section';
-import { Text } from '@astryxdesign/core/Text';
-import { Copy, Minus, Square, X } from './icons.tsx';
+import { Heading } from '@astryxdesign/core/Text';
+import { Copy, Minus, RefreshCw, Square, X } from './icons.tsx';
 import { RasavaLogo } from '../icons.tsx';
-import { ThemeToggleButton } from '../lib/theme.tsx';
 
-export function WindowTitleBar({ surfaceMode = 'transparent' }: { surfaceMode?: 'transparent' | 'section' }) {
+export interface WindowTitleBarProps {
+  surfaceMode?: 'transparent' | 'section';
+  pageTitle?: string;
+  onSync?: () => void;
+  syncBusy?: boolean;
+}
+
+export function WindowTitleBar({
+  surfaceMode = 'transparent',
+  pageTitle,
+  onSync,
+  syncBusy = false,
+}: WindowTitleBarProps) {
   const bridge = typeof window !== 'undefined' ? window.rasavaElectron : undefined;
   const [isMaximized, setIsMaximized] = useState(false);
   const [isFullScreen, setIsFullScreen] = useState(false);
@@ -31,52 +42,70 @@ export function WindowTitleBar({ surfaceMode = 'transparent' }: { surfaceMode?: 
   return (
     <Section
       variant={surfaceMode}
-      paddingInline={2}
-      paddingBlock={2}
+      paddingInline={3}
+      paddingBlock={0}
+      height={48}
       dividers={surfaceMode === 'section' ? ['bottom'] : undefined}
       className={isFullScreen ? undefined : 'rasava-titlebar-drag'}
       aria-label="Window titlebar"
     >
-      <HStack justify="between" vAlign="center" width="100%">
-        <HStack gap={2} vAlign="center">
-          <NavIcon icon={<Icon icon={RasavaLogo} size="md" />} style={{ width: 32, height: 32 }} />
-          <Text type="large" size="xl" weight="bold">
-            Rasava{' '}
-            <Text display="inline" type="large" size="xl" weight="normal" color="secondary">
-              Orbit
-            </Text>
-          </Text>
-        </HStack>
+      <HStack justify="between" vAlign="center" width="100%" height="100%" gap={2}>
+        <StackItem size="fill">
+          <HStack gap={2} vAlign="center" justify="start" width="100%">
+            <NavIcon icon={<Icon icon={RasavaLogo} size="sm" />} />
+            <Heading level={4} weight="semibold" maxLines={1}>
+              Rasava Orbit
+            </Heading>
+          </HStack>
+        </StackItem>
 
-        <HStack gap={0.5} vAlign="center" className="rasava-titlebar-no-drag">
-          <ThemeToggleButton size="sm" variant="ghost" />
-          {!isFullScreen && (
-            <>
+        {pageTitle && (
+          <Heading level={4} weight="semibold" justify="center" maxLines={1}>
+            {pageTitle}
+          </Heading>
+        )}
+
+        <StackItem size="fill">
+          <HStack gap={0.5} vAlign="center" justify="end" width="100%" className="rasava-titlebar-no-drag">
+            {onSync && (
               <IconButton
-                icon={<Icon icon={Minus} size="xsm" />}
-                label="Minimize window"
+                icon={<Icon icon={RefreshCw} size="sm" />}
+                label="Sync now"
+                tooltip="Sync now"
                 variant="ghost"
                 size="sm"
-                onClick={() => void bridge.minimizeWindow()}
+                isLoading={syncBusy}
+                onClick={onSync}
               />
-              <IconButton
-                icon={<Icon icon={isMaximized ? Copy : Square} size="xsm" />}
-                label={isMaximized ? 'Restore window' : 'Maximize window'}
-                variant="ghost"
-                size="sm"
-                onClick={() => void bridge.toggleMaximizeWindow()}
-              />
-              <IconButton
-                icon={<Icon icon={X} size="xsm" />}
-                label="Close window"
-                variant="ghost"
-                size="sm"
-                className="rasava-win-close-btn"
-                onClick={() => void bridge.closeWindow()}
-              />
-            </>
-          )}
-        </HStack>
+            )}
+            {!isFullScreen && (
+              <>
+                <IconButton
+                  icon={<Icon icon={Minus} size="xsm" />}
+                  label="Minimize window"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => void bridge.minimizeWindow()}
+                />
+                <IconButton
+                  icon={<Icon icon={isMaximized ? Copy : Square} size="xsm" />}
+                  label={isMaximized ? 'Restore window' : 'Maximize window'}
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => void bridge.toggleMaximizeWindow()}
+                />
+                <IconButton
+                  icon={<Icon icon={X} size="xsm" />}
+                  label="Close window"
+                  variant="ghost"
+                  size="sm"
+                  className="rasava-win-close-btn"
+                  onClick={() => void bridge.closeWindow()}
+                />
+              </>
+            )}
+          </HStack>
+        </StackItem>
       </HStack>
     </Section>
   );

@@ -1,5 +1,4 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Center } from '@astryxdesign/core/Center';
@@ -23,13 +22,11 @@ import {
 import { List, ListItem } from '@astryxdesign/core/List';
 import { MoreMenu } from '@astryxdesign/core/MoreMenu';
 import { ResizeHandle, useResizable } from '@astryxdesign/core/Resizable';
-import { Selector } from '@astryxdesign/core/Selector';
 import { Tab, TabList } from '@astryxdesign/core/TabList';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import {
-  ArrowLeft,
   Ban,
   CheckCircle2,
   Hash,
@@ -54,7 +51,6 @@ import {
   type LocalMenuItem,
   type LocalMenuPayload,
   type OrderDetail,
-  type OrderSummary,
   type SelectedModifier,
 } from '../../lib/pos-types.ts';
 import {
@@ -66,16 +62,13 @@ import {
 import type { LocalFloorplanPayload } from '../TablesPage.tsx';
 import { FormDialog } from '../ui/FormDialog.tsx';
 import { WorkspaceHeader } from '../WorkspaceHeader.tsx';
-import { getChannelLabel } from '../../lib/presenters.ts';
 import { CancelKotItemDialog, type CancelItemTarget } from './CancelKotItemDialog.tsx';
 import { ItemCustomizeDialog } from './ItemCustomizeDialog.tsx';
 import { ItemDetailsDialog } from './ItemDetailsDialog.tsx';
-import { MergeTransferDialog } from './MergeTransferDialog.tsx';
 import { CheckChargesDialog, type CheckChargeAction } from './CheckChargesDialog.tsx';
 import { OrderBillingPanel } from './OrderBillingPanel.tsx';
 import { ReceiptPreviewDialog } from './ReceiptPreviewDialog.tsx';
 import { SettlePaymentDialog } from './SettlePaymentDialog.tsx';
-import { SplitBillDialog } from './SplitBillDialog.tsx';
 
 function parseShortCode(raw: string): { code: string; qty: number; error?: string } {
   const trimmed = raw.trim();
@@ -179,7 +172,7 @@ const PosMenuItemCard = memo(function PosMenuItemCard({
         </VStack>
 
         <HStack justify="between" vAlign="center" width="100%" gap={1.5}>
-          <Text type="body" weight="bold" size="sm" hasTabularNumbers style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
+          <Text type="body" weight="bold" size="sm" hasTabularNumbers textWrap="nowrap">
             {formattedPrice}
           </Text>
 
@@ -236,7 +229,6 @@ export function PosOrderWorkspace({
   order,
   menu,
   floorplan,
-  allOrders,
   customers,
   paymentMethods,
   discounts,
@@ -252,7 +244,6 @@ export function PosOrderWorkspace({
   order: OrderDetail;
   menu: LocalMenuPayload;
   floorplan: LocalFloorplanPayload;
-  allOrders: OrderSummary[];
   customers: CustomerDto[];
   paymentMethods?: Array<{
     code: string;
@@ -295,12 +286,8 @@ export function PosOrderWorkspace({
   const customItem = customState?.item ?? null;
   const [detailsItem, setDetailsItem] = useState<LocalMenuItem | null>(null);
   const [cancelTarget, setCancelTarget] = useState<CancelItemTarget | null>(null);
-  const [splitOpen, setSplitOpen] = useState(false);
   const [chargesOpen, setChargesOpen] = useState(false);
   const [estimatePreview, setEstimatePreview] = useState<import('../../lib/pos-types.ts').EstimatePreview | null>(null);
-  const [mergeOpen, setMergeOpen] = useState(false);
-  const [moveOpen, setMoveOpen] = useState(false);
-  const [targetTableId, setTargetTableId] = useState('');
   const [cancelInvTarget, setCancelInvTarget] = useState<InvoiceRecord | null>(null);
   const [cancelInvReason, setCancelInvReason] = useState('');
   const [reopenOpen, setReopenOpen] = useState(false);
@@ -429,16 +416,6 @@ export function PosOrderWorkspace({
     [order.items],
   );
 
-  const occupiedTableIds = useMemo(
-    () =>
-      new Set(
-        allOrders
-          .filter((o) => o.id !== order.id && o.table_id && ['OPEN', 'BILLED', 'HOLD'].includes(o.status))
-          .map((o) => o.table_id as string),
-      ),
-    [allOrders, order.id],
-  );
-  const vacantTables = floorplan.tables.filter((t) => !occupiedTableIds.has(t.id));
   const isLockedForPunch = order.status === 'CLOSED' || order.status === 'CANCELLED' || order.status === 'BILLED';
 
   const createOrderPromiseRef = useRef<Promise<string | null> | null>(null);
@@ -515,7 +492,7 @@ export function PosOrderWorkspace({
     (item: LocalMenuItem) => {
       if (!item.is_available) return;
       if (isLockedForPunch) {
-        toast({ body: order.status === 'BILLED' ? 'Bill is locked — click Reopen to add items.' : 'Order is closed.' });
+        toast({ body: order.status === 'BILLED' ? 'Bill is locked — click Reopen Order to add items.' : 'Order is closed.' });
         return;
       }
       const hasAnyAddons = menu.menu_item_addon_groups.some((l) => l.menu_item_id === item.id);
@@ -567,7 +544,7 @@ export function PosOrderWorkspace({
 
   async function handleShortCodeEnter() {
     if (isLockedForPunch) {
-      toast({ body: 'Order is locked — reopen first to punch items.' });
+      toast({ body: 'Order is locked — reopen first to add items.' });
       return;
     }
     const parsed = parseShortCode(shortCode);
@@ -812,36 +789,9 @@ export function PosOrderWorkspace({
     }
   }
 
-  async function handleSplitItems(lines: Array<{ order_item_id: string; quantity_thousandths: number }>) {
-    if (!electron) return;
-    setBusy(true);
-    try {
-      const res = await electron.bridge<{ source: OrderDetail; sibling: OrderDetail }>(
-        `/local/orders/${order.id}/split`,
-        { method: 'POST', body: { items: lines } },
-      );
-      if (!res.ok || !res.data) {
-        toast({ type: 'error', body: res.error?.message || 'Could not split order' });
-        return;
-      }
-      setSplitOpen(false);
-      onOrderUpdated(res.data.source);
-      toast({
-        type: 'info',
-        body: `Created split order ${res.data.sibling.order_number}${order.table_code ? ` on Table ${order.table_code}` : ''}.`,
-      });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const toolbarTitle = order.table_code
-    ? `Table ${order.table_code} · ${order.order_number}`
-    : `${getChannelLabel(order.order_channel_code)} · ${order.order_number}`;
-
   const searchInputs = (
     <HStack gap={2} vAlign="center" width="100%">
-      <StackItem size="fill" style={{ flex: 3 }}>
+      <StackItem size="fill">
         <TextInput
           ref={searchInputRef}
           label="Search Menu"
@@ -850,33 +800,31 @@ export function PosOrderWorkspace({
           placeholder="Search dish or code... (F2 / /)"
           value={search}
           onChange={setSearch}
-          size="sm"
+          size="md"
           startIcon={Search}
           width="100%"
           hasClear
           autoComplete="off"
         />
       </StackItem>
-      <StackItem size="fill" style={{ flex: 2 }}>
-        <TextInput
-          label="Short Code"
-          isLabelHidden
-          placeholder="2*101 + Enter"
-          value={shortCode}
-          onChange={(val) => {
-            setShortCode(val);
-            if (shortCodeError) setShortCodeError(null);
-          }}
-          onEnter={() => void handleShortCodeEnter()}
-          status={shortCodeError ? { type: 'error', message: shortCodeError } : undefined}
-          statusVariant="tooltip"
-          size="sm"
-          startIcon={Hash}
-          width="100%"
-          hasClear
-          autoComplete="off"
-        />
-      </StackItem>
+      <TextInput
+        label="Short Code"
+        isLabelHidden
+        placeholder="2*101 + Enter"
+        value={shortCode}
+        onChange={(val) => {
+          setShortCode(val);
+          if (shortCodeError) setShortCodeError(null);
+        }}
+        onEnter={() => void handleShortCodeEnter()}
+        status={shortCodeError ? { type: 'error', message: shortCodeError } : undefined}
+        statusVariant="tooltip"
+        size="md"
+        startIcon={Hash}
+        width={180}
+        hasClear
+        autoComplete="off"
+      />
     </HStack>
   );
 
@@ -932,7 +880,6 @@ export function PosOrderWorkspace({
     customers,
     discounts,
     isBusy: busy,
-    canMoveTable: Boolean(order.table_id && vacantTables.length > 0),
     onSaveGuest: async (payload: {
       customer_id: string | null;
       guest_name: string;
@@ -1001,25 +948,6 @@ export function PosOrderWorkspace({
       }
       void applyDiscount(cappedDiscount);
     },
-    onHoldToggle: async () => {
-      if (!electron || !order.id) {
-        toast({ body: 'Add at least one item before putting an order on hold.' });
-        return;
-      }
-      const nextHold = order.status !== 'HOLD';
-      const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/hold`, {
-        method: 'POST',
-        body: { hold: nextHold },
-      });
-      if (res.ok && res.data) {
-        onOrderUpdated(res.data);
-        toast({ type: 'info', body: nextHold ? 'Order parked (Hold).' : 'Order resumed.' });
-      }
-    },
-    onOpenMoveTable: () => {
-      setTargetTableId(vacantTables[0]?.id ?? '');
-      setMoveOpen(true);
-    },
     onReopenOrder: () => {
       setReopenReason('');
       setReopenOpen(true);
@@ -1045,26 +973,10 @@ export function PosOrderWorkspace({
           return;
         }
         onOrderUpdated(res.data);
-        toast({ type: 'info', body: `KOT fired (${res.data.kitchen_order_tickets[0]?.kot_number || 'OK'})` });
+        toast({ type: 'info', body: `Sent to kitchen (${res.data.kitchen_order_tickets[0]?.kot_number || 'OK'})` });
       } finally {
         setBusy(false);
       }
-    },
-    onToggleComp: async (it: OrderDetail['items'][number]) => {
-      if (!electron) return;
-      if (!hasPermission(session, 'pos.comp')) {
-        toast({
-          type: 'error',
-          body: 'Your role cannot mark items complimentary. Ask a manager to switch operator.',
-        });
-        return;
-      }
-      const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/items/${it.id}/comp`, {
-        method: 'POST',
-        body: { is_complimentary: !it.is_complimentary, reason: 'Guest courtesy' },
-      });
-      if (res.ok && res.data) onOrderUpdated(res.data);
-      else toast({ type: 'error', body: res.error?.message || 'Could not update complimentary status' });
     },
     onVoidItem: (it: OrderDetail['items'][number]) => {
       setCancelTarget({
@@ -1075,11 +987,9 @@ export function PosOrderWorkspace({
         kotStatus: it.kitchen_status,
       });
     },
-    onOpenSplit: () => setSplitOpen(true),
     onOpenCharges: () => void handleOpenCharges(),
     onPrintEstimate: () => void handlePrintEstimate(),
     onSettleEstimate: () => void handleSettleEstimate(),
-    onOpenMergeTransfer: () => setMergeOpen(true),
     onGenerateBill: () => void handleGenerateBill(),
     onPrintInvoice: (inv: InvoiceRecord) => {
       const canPrint = !inv.original_printed_at
@@ -1105,26 +1015,7 @@ export function PosOrderWorkspace({
     <>
       <Layout
         height="fill"
-        header={
-          <WorkspaceHeader
-            title={toolbarTitle}
-            endContent={
-              <HStack gap={2} vAlign="center">
-                <Badge
-                  label={order.status}
-                  variant={order.status === 'CLOSED' ? 'success' : order.status === 'BILLED' ? 'error' : order.status === 'HOLD' ? 'warning' : 'info'}
-                />
-                <Button
-                  label="Back to Checks"
-                  size="sm"
-                  variant="secondary"
-                  icon={<Icon icon={ArrowLeft} size="sm" />}
-                  onClick={onBack}
-                />
-              </HStack>
-            }
-          />
-        }
+        header={<WorkspaceHeader onBack={onBack} />}
         content={
           <LayoutContent padding={0} isScrollable={false}>
             {isCompactViewport ? (
@@ -1330,61 +1221,6 @@ export function PosOrderWorkspace({
         }}
       />
 
-      <SplitBillDialog
-        isOpen={splitOpen}
-        items={order.items}
-        menuItems={menu.items}
-        onClose={() => setSplitOpen(false)}
-        onConfirm={(lines) => void handleSplitItems(lines)}
-      />
-
-      <MergeTransferDialog
-        isOpen={mergeOpen}
-        order={order}
-        allOrders={allOrders}
-        floorplan={floorplan}
-        isBusy={busy}
-        onClose={() => setMergeOpen(false)}
-        onMergeOrder={async (targetOrderId) => {
-          if (!electron) return;
-          setBusy(true);
-          try {
-            const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/merge`, {
-              method: 'POST',
-              body: { target_order_id: targetOrderId, actor_name: actorName },
-            });
-            if (!res.ok || !res.data) {
-              toast({ type: 'error', body: res.error?.message || 'Merge failed' });
-              return;
-            }
-            setMergeOpen(false);
-            onOrderUpdated(res.data);
-            toast({ type: 'info', body: `Merged into ${res.data.order_number}.` });
-          } finally {
-            setBusy(false);
-          }
-        }}
-        onTransferItems={async (payload) => {
-          if (!electron) return;
-          setBusy(true);
-          try {
-            const res = await electron.bridge<{ source: OrderDetail; target: OrderDetail }>(
-              `/local/orders/${order.id}/transfer-items`,
-              { method: 'POST', body: { ...payload, actor_name: actorName } },
-            );
-            if (!res.ok || !res.data) {
-              toast({ type: 'error', body: res.error?.message || 'Transfer failed' });
-              return;
-            }
-            setMergeOpen(false);
-            onOrderUpdated(res.data.source);
-            toast({ type: 'info', body: `Transferred items to ${res.data.target.table_code ? `Table ${res.data.target.table_code}` : res.data.target.order_number}.` });
-          } finally {
-            setBusy(false);
-          }
-        }}
-      />
-
       <SettlePaymentDialog
         invoice={settleInvoice}
         estimate={settleEstimate}
@@ -1456,71 +1292,6 @@ export function PosOrderWorkspace({
       />
 
       <FormDialog
-        isOpen={moveOpen}
-        onClose={() => setMoveOpen(false)}
-        title="Move Order to Another Table"
-        width={400}
-        submitLabel="Move Table"
-        isSubmitting={busy}
-        onSubmit={async () => {
-          if (!electron || !targetTableId) return;
-          setBusy(true);
-          try {
-            if (!order.id && order.table_id) {
-              const target = floorplan.tables.find((t) => t.id === targetTableId);
-              const moveRes = await electron.bridge<{ ok: boolean }>(
-                `/local/tables/${order.table_id}/move-session`,
-                {
-                  method: 'POST',
-                  body: { target_table_id: targetTableId },
-                },
-              );
-              if (!moveRes.ok) {
-                toast({ type: 'error', body: moveRes.error?.message || 'Move failed' });
-                return;
-              }
-              onOrderUpdated({
-                ...order,
-                table_id: targetTableId,
-                table_code: target?.table_code ?? order.table_code,
-              });
-              setMoveOpen(false);
-              toast({ type: 'info', body: `Moved to Table ${target?.table_code ?? ''}.` });
-              return;
-            }
-            const res = await electron.bridge<OrderDetail>(`/local/orders/${order.id}/move-table`, {
-              method: 'POST',
-              body: { target_table_id: targetTableId, actor_name: actorName },
-            });
-            if (!res.ok || !res.data) {
-              toast({ type: 'error', body: res.error?.message || 'Move failed' });
-              return;
-            }
-            onOrderUpdated(res.data);
-            setMoveOpen(false);
-            toast({ type: 'info', body: `Moved to Table ${res.data.table_code} (area pricing updated).` });
-          } finally {
-            setBusy(false);
-          }
-        }}
-      >
-        <Banner
-          status="info"
-          title="Area Pricing Updates Automatically"
-          description="Unbilled items recalculate prices for the destination dining area (e.g. Non-AC → AC)."
-        />
-        <Selector
-          label="Target Vacant Table"
-          options={vacantTables.map((t) => ({
-            value: t.id,
-            label: t.seat_capacity ? `Table ${t.table_code} (${t.seat_capacity} seats)` : `Table ${t.table_code}`,
-          }))}
-          value={targetTableId}
-          onChange={(v) => v && setTargetTableId(v)}
-        />
-      </FormDialog>
-
-      <FormDialog
         isOpen={Boolean(cancelInvTarget)}
         onClose={() => {
           setCancelInvTarget(null);
@@ -1565,10 +1336,10 @@ export function PosOrderWorkspace({
           setReopenOpen(false);
           setReopenReason('');
         }}
-        title="Reopen Check?"
-        subtitle="Cancels the unpaid tax invoice (preserving its sequential GST number) and unlocks this check for edits."
+        title="Reopen Order?"
+        subtitle="Cancels the unpaid tax invoice (preserving its sequential GST number) and unlocks this order for edits."
         width={420}
-        submitLabel="Reopen Check"
+        submitLabel="Reopen Order"
         submitVariant="destructive"
         isSubmitting={busy}
         isSubmitDisabled={reopenReason.trim().length < 2}
@@ -1577,7 +1348,7 @@ export function PosOrderWorkspace({
           if (!hasPermission(session, 'pos.reopen')) {
             toast({
               type: 'error',
-              body: 'Your role cannot reopen checks. Ask a manager to switch operator.',
+              body: 'Your role cannot reopen orders. Ask a manager to switch operator.',
             });
             return;
           }
@@ -1593,7 +1364,7 @@ export function PosOrderWorkspace({
                 onOrderUpdated(res.data);
                 setReopenOpen(false);
                 setReopenReason('');
-                toast({ type: 'info', body: 'Check reopened for edits.' });
+                toast({ type: 'info', body: 'Order reopened for edits.' });
               } else {
                 toast({ type: 'error', body: res.error?.message || 'Could not reopen order' });
               }

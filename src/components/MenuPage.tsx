@@ -10,7 +10,6 @@ import { Switch } from '@astryxdesign/core/Switch';
 import { paginateData, pixel, proportional, Table, type TableColumn } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { Token } from '@astryxdesign/core/Token';
 import { useToast } from '@astryxdesign/core/Toast';
 import { BookOpenText, Search } from './icons.tsx';
 import {
@@ -66,7 +65,7 @@ export function MenuPage({
     return (
       <EmptyState
         title="No menu items yet"
-        description="Add dishes in Rasava Meridian → Menu Studio and they will appear here automatically."
+        description="Add menu items in Rasava Meridian → Menu and they will appear here automatically."
         icon={<Icon icon={BookOpenText} size="lg" />}
       />
     );
@@ -75,11 +74,9 @@ export function MenuPage({
   const columns: TableColumn<LocalMenuItem>[] = [
     {
       key: 'name',
-      header: 'Dish',
+      header: 'Item',
       width: proportional(1.5, { minWidth: 240 }),
       renderCell: (i) => {
-        const varCount = menu.menu_item_variations.filter((v) => v.menu_item_id === i.id && v.is_active).length;
-        const overrideCount = menu.price_overrides.filter((p) => p.menu_item_id === i.id).length;
         return (
           <HStack gap={2} vAlign="start">
             <DietaryIcon type={i.dietary_type} size="xsm" />
@@ -90,8 +87,6 @@ export function MenuPage({
                   {i.short_code && (
                     <Text type="supporting" color="secondary" size="xsm">#{i.short_code}</Text>
                   )}
-                  {varCount > 0 && <Token label={`${varCount} size`} color="gray" size="sm" />}
-                  {overrideCount > 0 && <Token label={`${overrideCount} price`} color="blue" size="sm" />}
                 </HStack>
                 <Text type="supporting" color="secondary" size="xsm">
                   {i.kitchen_station}

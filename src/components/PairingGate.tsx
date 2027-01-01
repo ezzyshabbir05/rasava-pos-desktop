@@ -624,7 +624,7 @@ export function PairingGate({
               density="compact"
               descriptionLines={2}
               label={<Text weight="semibold">Node Terminal</Text>}
-              description="Connects over shop Wi-Fi to an existing Host Terminal. Permissions follow each crew member's role."
+              description="Connects over shop Wi-Fi to an existing Host Terminal. Permissions follow each staff member's role."
             />
           </SelectableCard>
         </SelectableCardGroup>
@@ -1034,7 +1034,7 @@ export function PairingGate({
             <ListItem label="Open Rasava Orbit on your Host Terminal and sign in as a Manager." />
             <ListItem label="Select the Host Terminal above and click Request Pairing." />
             <ListItem label="Confirm the 4-digit match code on the Host Terminal and click Approve." />
-            <ListItem label="Sign in with any crew member login — permissions follow your role automatically." />
+            <ListItem label="Sign in with any staff member login — permissions follow your role automatically." />
           </List>
         </Collapsible>
       </SetupShell>
@@ -1099,7 +1099,7 @@ export function PairingGate({
           {pendingPair?.matchCode || '----'}
         </Heading>
         <Text type="supporting" color="secondary" justify="center">
-          Enter this 4-digit code in the approval prompt on the Host Terminal (or in Terminal Setup → Connected Terminals).
+          Enter this 4-digit code in the approval prompt on the Host Terminal (or in Settings → Connected Terminals).
         </Text>
       </VStack>
 

@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -48,7 +47,7 @@ import { ReceiptPreviewDialog } from './ReceiptPreviewDialog.tsx';
 import { RefundCreditNoteDialog } from './RefundCreditNoteDialog.tsx';
 import { SettlePaymentDialog } from './SettlePaymentDialog.tsx';
 
-type OrderTabFilter = 'all' | 'open' | 'billed' | 'closed' | 'hold';
+type OrderTabFilter = 'all' | 'open' | 'billed' | 'closed';
 
 export function OrdersBillingPage({
   orders,
@@ -175,10 +174,9 @@ export function OrdersBillingPage({
   const filteredOrders = useMemo(() => {
     const q = search.trim().toLowerCase();
     return orders.filter((o) => {
-      if (statusFilter === 'open' && o.status !== 'OPEN') return false;
+      if (statusFilter === 'open' && o.status !== 'OPEN' && o.status !== 'HOLD') return false;
       if (statusFilter === 'billed' && o.status !== 'BILLED') return false;
       if (statusFilter === 'closed' && o.status !== 'CLOSED') return false;
-      if (statusFilter === 'hold' && o.status !== 'HOLD') return false;
       if (!q) return true;
       return (
         o.order_number.toLowerCase().includes(q) ||
@@ -219,10 +217,7 @@ export function OrdersBillingPage({
       width: pixel(165),
       renderCell: (o) => (
         <VStack gap={0.5}>
-          <HStack gap={1} vAlign="center">
-            <Text weight="semibold" size="sm">{o.order_number}</Text>
-            {o.parent_order_id && <Badge label="Split" variant="neutral" />}
-          </HStack>
+          <Text weight="semibold" size="sm">{o.order_number}</Text>
           <Text type="supporting" size="xsm" color="secondary">
             {o.table_code ? `Table ${o.table_code}` : getChannelLabel(o.order_channel_code)}
             {o.guest_name ? ` · ${o.guest_name}` : ''}
@@ -236,7 +231,7 @@ export function OrdersBillingPage({
       width: pixel(120),
       renderCell: (o) => {
         const d = getOrderStatusDisplay(o.status);
-        return <Badge label={d.label} variant={d.variant} />;
+        return <Text size="sm" color="secondary">{d.label}</Text>;
       },
     },
     {
@@ -262,7 +257,7 @@ export function OrdersBillingPage({
       renderCell: (o) => (
         <HStack gap={1}>
           <Button label="Details" size="sm" variant="ghost" onClick={() => void openOrderDrawer(o.id)} />
-          <Button label="Open POS" size="sm" variant="secondary" onClick={() => onOpenOrder(o.id)} />
+          <Button label="Open" size="sm" variant="secondary" onClick={() => onOpenOrder(o.id)} />
         </HStack>
       ),
     },
@@ -288,7 +283,7 @@ export function OrdersBillingPage({
       width: pixel(145),
       renderCell: (i) => {
         const d = getInvoiceStatusDisplay(i.status);
-        return <Badge label={d.label} variant={d.variant} />;
+        return <Text size="sm" color="secondary">{d.label}</Text>;
       },
     },
     {
@@ -427,7 +422,6 @@ export function OrdersBillingPage({
         >
           <SegmentedControlItem label="All" value="all" />
           <SegmentedControlItem label="Open" value="open" />
-          <SegmentedControlItem label="Hold" value="hold" />
           <SegmentedControlItem label="Billed" value="billed" />
           <SegmentedControlItem label="Settled" value="closed" />
         </SegmentedControl>
@@ -437,7 +431,7 @@ export function OrdersBillingPage({
         filteredOrders.length === 0 ? (
           <EmptyState
             title="No Matching Orders"
-            description="Tap a table on Dining Tables or start a Takeaway / Delivery order."
+            description="Select a table in Tables or start a Takeaway / Delivery order."
             icon={<Icon icon={ClipboardList} size="lg" />}
           />
         ) : (
@@ -486,20 +480,12 @@ export function OrdersBillingPage({
             ? `${drawerOrder.table_code ? `Table ${drawerOrder.table_code}` : getChannelLabel(drawerOrder.order_channel_code)}${drawerOrder.guest_name ? ` · ${drawerOrder.guest_name}` : ''}`
             : ''
         }
-        headerEndContent={
-          drawerOrder && (
-            <Badge
-              label={getOrderStatusDisplay(drawerOrder.status).label}
-              variant={getOrderStatusDisplay(drawerOrder.status).variant}
-            />
-          )
-        }
         footer={
           drawerOrder && (
             <HStack justify="end" gap={2} width="100%">
               <Button label="Close" variant="ghost" onClick={() => setDrawerOrder(null)} />
               <Button
-                label="Open in POS"
+                label="Open Order"
                 variant="primary"
                 icon={<Icon icon={ExternalLink} size="sm" />}
                 onClick={() => {
@@ -523,7 +509,6 @@ export function OrdersBillingPage({
                     <VStack gap={0}>
                       <Text size="sm" weight="medium">
                         {formatQty(it.quantity_thousandths)} × {it.item_name}
-                        {it.is_complimentary ? ' (COMP)' : ''}
                       </Text>
                       <Text type="supporting" size="xsm" color="secondary">
                         {it.kitchen_status}
@@ -548,12 +533,9 @@ export function OrdersBillingPage({
                       <Card key={inv.id} variant="muted" padding={3}>
                         <HStack justify="between" vAlign="center" wrap="wrap" gap={2}>
                           <VStack gap={0.5}>
-                            <HStack gap={1.5} vAlign="center">
-                              <Text size="sm" weight="semibold">{inv.invoice_number}</Text>
-                              <Badge label={disp.label} variant={disp.variant} />
-                            </HStack>
+                            <Text size="sm" weight="semibold">{inv.invoice_number}</Text>
                             <Text type="supporting" size="xsm" color="secondary" hasTabularNumbers>
-                              {formatINR(inv.grand_total_minor)} · Paid {formatINR(inv.paid_minor)}
+                              {disp.label} · {formatINR(inv.grand_total_minor)} · Paid {formatINR(inv.paid_minor)}
                             </Text>
                           </VStack>
                           <HStack gap={1}>

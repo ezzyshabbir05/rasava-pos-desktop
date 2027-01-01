@@ -54,7 +54,7 @@ export function SetupShell({
                       indicatorPosition="on-track"
                       density="compact"
                       onStepClick={onStepClick}
-                      label="Terminal setup progress"
+                      label="Setup progress"
                       horizontalOptions={{
                         minimumStepWidth: 112,
                         collapsedVariant: 'withLabel',

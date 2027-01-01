@@ -1,14 +1,11 @@
 import { useMemo, useState } from 'react';
-import { Badge } from '@astryxdesign/core/Badge';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Grid } from '@astryxdesign/core/Grid';
 import { Icon } from '@astryxdesign/core/Icon';
-import { HStack, VStack } from '@astryxdesign/core/Layout';
+import { VStack } from '@astryxdesign/core/Layout';
 import { Section } from '@astryxdesign/core/Section';
-import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { Token } from '@astryxdesign/core/Token';
 import { Search, UtensilsCrossed } from './icons.tsx';
 import type { OrderSummary, TableSession } from '../lib/pos-types.ts';
 import type { NormalizedTableStatus } from '../lib/presenters.ts';
@@ -35,6 +32,13 @@ export function TablesPage({
   onSelectTable,
   onEditGuest,
   onReleaseTable,
+  onMoveTable,
+  onMergeTransfer,
+  onSplitOrder,
+  onManageCharges,
+  onPrintEstimate,
+  onSettleBill,
+  onReopenOrder,
 }: {
   floorplan: LocalFloorplanPayload;
   orders: OrderSummary[];
@@ -42,8 +46,14 @@ export function TablesPage({
   onSelectTable: (table: LocalDiningTable) => void;
   onEditGuest?: (table: LocalDiningTable) => void;
   onReleaseTable?: (table: LocalDiningTable) => void;
+  onMoveTable?: (table: LocalDiningTable) => void;
+  onMergeTransfer?: (table: LocalDiningTable) => void;
+  onSplitOrder?: (table: LocalDiningTable) => void;
+  onManageCharges?: (table: LocalDiningTable) => void;
+  onPrintEstimate?: (table: LocalDiningTable) => void;
+  onSettleBill?: (table: LocalDiningTable) => void;
+  onReopenOrder?: (table: LocalDiningTable) => void;
 }) {
-  const [selectedSection, setSelectedSection] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
   const activeOrdersByTable = useMemo(() => {
@@ -66,6 +76,11 @@ export function TablesPage({
     return map;
   }, [tableSessions]);
 
+  const hasVacantTables = useMemo(
+    () => floorplan.tables.some((t) => !activeOrdersByTable.has(t.id) && !sessionByTable.has(t.id)),
+    [activeOrdersByTable, floorplan.tables, sessionByTable],
+  );
+
   const deriveStatus = (ord?: OrderSummary, sess?: TableSession): NormalizedTableStatus => {
     if (ord) {
       if (ord.status === 'BILLED') return 'billed';
@@ -77,28 +92,17 @@ export function TablesPage({
     return 'vacant';
   };
 
-  const GENERAL_SECTION_ID = '__general__';
   const ungroupedTables = useMemo(
     () => floorplan.tables.filter((t) => !t.section_id),
     [floorplan.tables],
   );
   const hasUngrouped = ungroupedTables.length > 0;
 
-  const visibleSections = useMemo(
-    () =>
-      selectedSection === 'all'
-        ? floorplan.sections
-        : selectedSection === GENERAL_SECTION_ID
-          ? []
-          : floorplan.sections.filter((s) => s.id === selectedSection),
-    [floorplan.sections, selectedSection],
-  );
-
   if (floorplan.sections.length === 0 && floorplan.tables.length === 0) {
     return (
       <EmptyState
         title="No tables configured"
-        description="Add zones and tables in Rasava Meridian to start taking dine-in checks."
+        description="Add dining sections and tables in Rasava Meridian to start taking dine-in orders."
         icon={<Icon icon={UtensilsCrossed} size="lg" />}
       />
     );
@@ -114,10 +118,7 @@ export function TablesPage({
         const sess = sessionByTable.get(table.id);
         const totalMinor = tableOrds.reduce((sum, o) => sum + o.subtotal_minor, 0);
         const anyBilled = tableOrds.some((o) => o.status === 'BILLED');
-        const status =
-          anyBilled
-            ? 'billed'
-            : deriveStatus(ord, sess);
+        const status = anyBilled ? 'billed' : deriveStatus(ord, sess);
         const enriched: LocalDiningTable = {
           ...table,
           status,
@@ -128,15 +129,22 @@ export function TablesPage({
           guest_phone: ord?.guest_phone || sess?.guest_phone || null,
           party_size: sess?.party_size ?? null,
           opened_at: ord?.created_at ?? sess?.seated_at ?? null,
-          is_hold: tableOrds.length === 1 && ord?.status === 'HOLD',
         };
         return (
           <TableCard
             key={table.id}
             table={enriched}
+            hasVacantTables={hasVacantTables}
             onSelect={onSelectTable}
             onEditGuest={onEditGuest}
             onReleaseTable={onReleaseTable}
+            onMoveTable={onMoveTable}
+            onMergeTransfer={onMergeTransfer}
+            onSplitOrder={onSplitOrder}
+            onManageCharges={onManageCharges}
+            onPrintEstimate={onPrintEstimate}
+            onSettleBill={onSettleBill}
+            onReopenOrder={onReopenOrder}
           />
         );
       })}
@@ -160,101 +168,72 @@ export function TablesPage({
     );
   });
 
+  const visibleSections = floorplan.sections.map((sec) => {
+    const secTables = floorplan.tables.filter((t) => {
+      if (t.section_id !== sec.id) return false;
+      if (!q) return true;
+      const tableOrds = activeOrdersByTable.get(t.id) ?? [];
+      const sess = sessionByTable.get(t.id);
+      return (
+        t.table_code.toLowerCase().includes(q) ||
+        sec.name.toLowerCase().includes(q) ||
+        tableOrds.some(
+          (ord) =>
+            (ord.guest_name?.toLowerCase().includes(q) ?? false) ||
+            ord.order_number.toLowerCase().includes(q),
+        ) ||
+        (sess?.guest_name?.toLowerCase().includes(q) ?? false) ||
+        (sess?.guest_phone?.toLowerCase().includes(q) ?? false)
+      );
+    });
+    return { sec, secTables };
+  }).filter(({ secTables }) => !q || secTables.length > 0);
+
+  const showUngrouped = hasUngrouped && (!q || matchingUngrouped.length > 0);
+
   return (
     <VStack gap={4}>
-      <HStack justify="between" vAlign="center" wrap="wrap" gap={3}>
-        <HStack gap={2} vAlign="center" wrap="wrap">
-          {floorplan.sections.length > 0 ? (
-            <SegmentedControl
-              label="Zone filter"
-              value={selectedSection}
-              onChange={(v) => setSelectedSection(v)}
-            >
-              <SegmentedControlItem label={`All (${floorplan.tables.length})`} value="all" />
-              {floorplan.sections.map((s) => {
-                const cnt = floorplan.tables.filter((t) => t.section_id === s.id).length;
-                return <SegmentedControlItem key={s.id} label={`${s.name} (${cnt})`} value={s.id} />;
-              })}
-              {hasUngrouped ? (
-                <SegmentedControlItem
-                  label={`General (${ungroupedTables.length})`}
-                  value={GENERAL_SECTION_ID}
-                />
-              ) : null}
-            </SegmentedControl>
-          ) : null}
-          <TextInput
-            label="Search tables"
-            isLabelHidden
-            type="search"
-            placeholder="Table code or guest..."
-            value={searchQuery}
-            onChange={setSearchQuery}
-            startIcon={Search}
-            size="sm"
-            hasClear
-            width={220}
-          />
-        </HStack>
+      <TextInput
+        label="Search tables"
+        isLabelHidden
+        type="search"
+        placeholder="Search by table code, section, guest, or order number..."
+        value={searchQuery}
+        onChange={setSearchQuery}
+        startIcon={Search}
+        size="md"
+        hasClear
+        width={360}
+      />
 
-        <HStack gap={1.5} wrap="wrap">
-          <Token label="Vacant" color="green" size="sm" />
-          <Token label="Occupied" color="yellow" size="sm" />
-          <Token label="In Kitchen" color="orange" size="sm" />
-          <Token label="Served" color="blue" size="sm" />
-          <Token label="Billed" color="red" size="sm" />
-        </HStack>
-      </HStack>
+      {q && visibleSections.length === 0 && !showUngrouped ? (
+        <EmptyState
+          title="No matching tables"
+          description="Try a different table code, section, or guest name."
+          icon={<Icon icon={Search} size="lg" />}
+        />
+      ) : null}
 
-      {visibleSections.map((sec) => {
-        const secTables = floorplan.tables.filter((t) => {
-          if (t.section_id !== sec.id) return false;
-          if (!q) return true;
-          const tableOrds = activeOrdersByTable.get(t.id) ?? [];
-          const sess = sessionByTable.get(t.id);
-          return (
-            t.table_code.toLowerCase().includes(q) ||
-            sec.name.toLowerCase().includes(q) ||
-            tableOrds.some(
-              (ord) =>
-                (ord.guest_name?.toLowerCase().includes(q) ?? false) ||
-                ord.order_number.toLowerCase().includes(q),
-            ) ||
-            (sess?.guest_name?.toLowerCase().includes(q) ?? false) ||
-            (sess?.guest_phone?.toLowerCase().includes(q) ?? false)
-          );
-        });
-        if (q && secTables.length === 0) return null;
+      {visibleSections.map(({ sec, secTables }) => (
+        <Section key={sec.id} variant="section" padding={4}>
+          <VStack gap={3}>
+            <Heading level={4}>{sec.name}</Heading>
+            {secTables.length === 0 ? (
+              <Text color="secondary" size="sm">
+                No tables configured in this section yet.
+              </Text>
+            ) : (
+              renderTableGrid(secTables)
+            )}
+          </VStack>
+        </Section>
+      ))}
 
-        return (
-          <Section key={sec.id} variant="section" padding={4}>
-            <VStack gap={3}>
-              <HStack gap={2} vAlign="center">
-                <Heading level={4}>{sec.name}</Heading>
-                <Badge label={`${secTables.length} tables`} variant="neutral" />
-              </HStack>
-              {secTables.length === 0 ? (
-                <Text color="secondary" size="sm">
-                  No tables configured in this zone yet.
-                </Text>
-              ) : (
-                renderTableGrid(secTables)
-              )}
-            </VStack>
-          </Section>
-        );
-      })}
-
-      {(selectedSection === 'all' || selectedSection === GENERAL_SECTION_ID) &&
-      hasUngrouped &&
-      (!q || matchingUngrouped.length > 0) ? (
+      {showUngrouped ? (
         floorplan.sections.length > 0 ? (
           <Section variant="section" padding={4}>
             <VStack gap={3}>
-              <HStack gap={2} vAlign="center">
-                <Heading level={4}>General</Heading>
-                <Badge label={`${matchingUngrouped.length} tables`} variant="neutral" />
-              </HStack>
+              <Heading level={4}>General</Heading>
               {renderTableGrid(matchingUngrouped)}
             </VStack>
           </Section>

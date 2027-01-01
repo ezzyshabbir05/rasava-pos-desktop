@@ -36,13 +36,13 @@ export function SetupLinkedScreen({
   const warningTitle = initialSyncError
     ? 'Initial sync incomplete'
     : missingStaff
-      ? 'No crew accounts synced yet'
+      ? 'No staff accounts synced yet'
       : 'No menu items synced yet';
 
   const warningDescription = initialSyncError
     ? `${initialSyncError.trim().replace(/[.!?]*$/, '.')} You can retry syncing now before signing in.`
     : missingStaff
-      ? 'Add at least one active staff account in Rasava Meridian (Crew Roster), then click Retry Sync so you can sign in.'
+      ? 'Add at least one active staff account in Rasava Meridian (Staff & Roles), then click Retry Sync so you can sign in.'
       : 'Your terminal is linked, but the menu catalog is still empty. Add dishes in Rasava Meridian or click Retry Sync.';
 
   return (
@@ -127,7 +127,7 @@ export function SetupLinkedScreen({
           {initialSyncError
             ? 'Sync retry needed'
             : missingStaff
-              ? 'Waiting for crew accounts'
+              ? 'Waiting for staff accounts'
               : missingMenu
                 ? 'Waiting for menu catalog'
                 : 'Ready for billing'}

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { AlertDialog } from '@astryxdesign/core/AlertDialog';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Divider } from '@astryxdesign/core/Divider';
@@ -14,7 +13,6 @@ import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/Segme
 import { paginateData, pixel, proportional, Table, type TableColumn } from '@astryxdesign/core/Table';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { Token } from '@astryxdesign/core/Token';
 import { useToast } from '@astryxdesign/core/Toast';
 import { Calculator, FileCheck2, Printer } from './icons.tsx';
 import { formatUnixDateTimeIST } from '../lib/format.ts';
@@ -158,7 +156,7 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
       return;
     }
     setDenoms({});
-    toast({ type: 'info', body: `Fiscal Day-Close sealed, print queued & syncing (${res.data.bill_count} invoices).` });
+    toast({ type: 'info', body: `Day End Report saved and queued (${res.data.bill_count} invoices).` });
     await load();
     onChanged();
   }
@@ -181,11 +179,9 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
       header: 'Cash Variance',
       width: pixel(140),
       renderCell: (z) => (
-        <Token
-          label={formatINR(z.variance_minor)}
-          color={z.variance_minor === 0 ? 'green' : z.variance_minor < 0 ? 'red' : 'yellow'}
-          size="sm"
-        />
+        <Text size="sm" weight="semibold" hasTabularNumbers>
+          {formatINR(z.variance_minor)}
+        </Text>
       ),
     },
     { key: 'closed_by_name', header: 'Closed By', width: pixel(130), renderCell: (z) => <Text size="sm">{z.closed_by_name}</Text> },
@@ -194,8 +190,8 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
   return (
     <VStack gap={4}>
       <SegmentedControl label="Report mode" value={tab} onChange={(v) => setTab(v as 'shift' | 'dayend')}>
-        <SegmentedControlItem label="Cash Shift (X-Report)" value="shift" />
-        <SegmentedControlItem label={`Fiscal Day-Close (${zReports.length})`} value="dayend" />
+        <SegmentedControlItem label="Shift Summary (X-Report)" value="shift" />
+        <SegmentedControlItem label={`Day End Report (${zReports.length})`} value="dayend" />
       </SegmentedControl>
 
       {tab === 'shift' ? (
@@ -214,10 +210,7 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
           <Grid columns={{ minWidth: 300, max: 2, repeat: 'fit' }} gap={4}>
             <Card padding={5}>
               <VStack gap={3}>
-                <HStack justify="between" vAlign="center">
-                  <Heading level={4}>Current Shift</Heading>
-                  <Badge label="SHIFT OPEN" variant="success" />
-                </HStack>
+                <Heading level={4}>Current Shift</Heading>
                 <MetadataList columns="single">
                   <MetadataListItem label="Opened">{formatUnixDateTimeIST(openShift.opened_at)} by {openShift.opened_by_name}</MetadataListItem>
                   <MetadataListItem label="Opening Float">{formatINR(openShift.opening_cash_minor)}</MetadataListItem>
@@ -256,7 +249,9 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
                     {openShift.cash_events.map((ev) => (
                       <HStack key={ev.id} justify="between">
                         <Text size="sm">{ev.reason}</Text>
-                        <Token label={`${ev.kind === 'OUT' ? '-' : '+'}${formatINR(ev.amount_minor)}`} color={ev.kind === 'OUT' ? 'red' : 'green'} size="sm" />
+                        <Text size="sm" weight="semibold" hasTabularNumbers>
+                          {`${ev.kind === 'OUT' ? '-' : '+'}${formatINR(ev.amount_minor)}`}
+                        </Text>
                       </HStack>
                     ))}
                   </>
@@ -287,14 +282,14 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
               <HStack justify="between" vAlign="center">
                 <Heading level={5}>Counted Cash: {formatINR(countedDenomRs * 100)}</Heading>
                 <Button
-                  label="Seal Day-Close & Print"
+                  label="Close Day & Print Report"
                   variant="primary"
                   icon={<Icon icon={Printer} size="sm" />}
                   onClick={() => {
                     if (openShift) {
                       toast({
                         type: 'error',
-                        body: 'Close the active cash shift before sealing Fiscal Day-Close (Z-Close).',
+                        body: 'Close the active cash shift before closing the day.',
                       });
                       return;
                     }
@@ -308,10 +303,10 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
           <AlertDialog
             isOpen={confirmDayEnd}
             onOpenChange={setConfirmDayEnd}
-            title="Seal Fiscal Day-Close (Z-Close)?"
-            description={`This permanently seals today's Z-Report with counted cash of ${formatINR(countedDenomRs * 100)}. This action cannot be undone.`}
+            title="Close Day (Z-Report)?"
+            description={`This permanently closes today's Z-Report with counted cash of ${formatINR(countedDenomRs * 100)}. This action cannot be undone.`}
             cancelLabel="Cancel"
-            actionLabel="Seal Day-Close"
+            actionLabel="Close Day"
             onAction={async () => {
               setConfirmDayEnd(false);
               await handleRunDayEnd();
@@ -322,7 +317,7 @@ export function ReportsPage({ actorName, onChanged }: { actorName: string; onCha
             <VStack gap={0}>
               <HStack gap={2} vAlign="center" padding={4}>
                 <Icon icon={FileCheck2} />
-                <Heading level={4}>Fiscal Day-Close History</Heading>
+                <Heading level={4}>Day End Report History</Heading>
               </HStack>
               <Table
                 data={paginateData(zReports, Math.min(zPage, Math.max(1, Math.ceil(zReports.length / zPageSize))), zPageSize)}

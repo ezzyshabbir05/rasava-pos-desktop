@@ -82,7 +82,6 @@ export function ReceiptPreviewDialog({
                   <HStack key={idx} justify="between" vAlign="center">
                     <Text size="sm">
                       {formatQty(ln.quantity_thousandths)} × {ln.item_name}
-                      {ln.is_complimentary ? ' (COMP)' : ''}
                     </Text>
                     <Text size="sm" weight="medium">{formatINR(ln.amount_minor)}</Text>
                   </HStack>

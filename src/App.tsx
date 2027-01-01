@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertDialog } from '@astryxdesign/core/AlertDialog';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -25,12 +24,12 @@ import { StaffLoginPage } from './components/StaffLoginPage.tsx';
 import type { LocalDiningTable } from './components/TableCard.tsx';
 import { TablesPage, type LocalFloorplanPayload } from './components/TablesPage.tsx';
 import { TerminalLockScreen } from './components/TerminalLockScreen.tsx';
-import { WorkspaceHeader } from './components/WorkspaceHeader.tsx';
 import { CustomersPage } from './components/pos/CustomersPage.tsx';
 import { OrdersBillingPage } from './components/pos/OrdersBillingPage.tsx';
 import { PosOrderWorkspace } from './components/pos/PosOrderWorkspace.tsx';
 import { ReservationsPage } from './components/pos/ReservationsPage.tsx';
 import { RunningKotsPage } from './components/pos/RunningKotsPage.tsx';
+import { TableOrderActions, type TableActionRequest } from './components/pos/TableOrderActions.tsx';
 import type {
   BackupInfo,
   LocalConfig,
@@ -48,7 +47,7 @@ import {
   type PosOverviewState,
   type TableSession,
 } from './lib/pos-types.ts';
-import { getOrderStatusDisplay } from './lib/presenters.ts';
+import { getChannelLabel, getOrderStatusDisplay } from './lib/presenters.ts';
 import { formatUnixIST } from './lib/format.ts';
 import {
   getPreferredLandingRoute,
@@ -67,15 +66,15 @@ import {
 import type { BridgeLifecycleState, DesktopSettings, SecondaryTerminalConfig } from './vite-env.d.ts';
 
 const ROUTE_TITLES: Record<WorkspaceRouteId, string> = {
-  tables: 'Floor Matrix',
-  orders: 'Checks & Invoices',
-  kots: 'Kitchen Pass',
-  customers: 'Guest Directory',
-  reservations: 'Table Bookings',
-  waitlist: 'Wait Queue',
-  menu: 'Menu Studio',
-  reports: 'Revenue Insights',
-  settings: 'Terminal Setup',
+  tables: 'Tables',
+  orders: 'Orders & Billing',
+  kots: 'Kitchen Orders',
+  customers: 'Customers',
+  reservations: 'Reservations',
+  waitlist: 'Waitlist',
+  menu: 'Menu',
+  reports: 'Reports',
+  settings: 'Settings',
 };
 
 const EMPTY_POS_STATE: PosOverviewState = {
@@ -131,9 +130,11 @@ export default function App() {
   }, [activeOrder?.id]);
   const [seatDialogTable, setSeatDialogTable] = useState<LocalDiningTable | null>(null);
   const [pickOrderTable, setPickOrderTable] = useState<LocalDiningTable | null>(null);
+  const [tableActionRequest, setTableActionRequest] = useState<TableActionRequest | null>(null);
   const [failedPrintJobs, setFailedPrintJobs] = useState(0);
   const [staffSession, setStaffSession] = useState<StaffSession | null>(null);
   const [route, setRoute] = useState<WorkspaceRouteId>('tables');
+  const [orderReturnRoute, setOrderReturnRoute] = useState<WorkspaceRouteId>('orders');
 
   const [pairBusy, setPairBusy] = useState(false);
   const [syncBusy, setSyncBusy] = useState(false);
@@ -199,6 +200,7 @@ export default function App() {
     setActiveOrder(null);
     setSeatDialogTable(null);
     setPickOrderTable(null);
+    setTableActionRequest(null);
     setFailedPrintJobs(0);
     saveStaffSessionToken(null);
     setStaffSession(null);
@@ -638,6 +640,7 @@ export default function App() {
     session?: TableSession | null,
   ) {
     // Lazy order creation: open a local draft workspace; POST /local/orders fires on first item added.
+    setOrderReturnRoute(route);
     setActiveOrder(
       makeDraftOrder({
         channel,
@@ -691,6 +694,7 @@ export default function App() {
       toast({ type: 'error', body: res.error?.message || 'Could not load order' });
       return;
     }
+    setOrderReturnRoute(route);
     setActiveOrder(res.data);
     setRoute('orders');
   }
@@ -702,6 +706,7 @@ export default function App() {
     setActiveOrder(null);
     setSeatDialogTable(null);
     setPickOrderTable(null);
+    setTableActionRequest(null);
     saveStaffSessionToken(null);
     setStaffSession(null);
   }
@@ -1007,6 +1012,13 @@ export default function App() {
     );
   }
 
+  const currentPageTitle =
+    route === 'orders' && activeOrder
+      ? activeOrder.table_code
+        ? `Table ${activeOrder.table_code} · ${activeOrder.order_number}`
+        : `${getChannelLabel(activeOrder.order_channel_code)} · ${activeOrder.order_number}`
+      : getRouteDisplayTitle(route, ROUTE_TITLES[route], capabilities);
+
   return (
     <PosShell
       outletName={outlet.trade_name}
@@ -1021,6 +1033,7 @@ export default function App() {
       licenseState={status.license_state}
       graceDesc={`Expired on ${formatUnixIST(lic.valid_until_utc)}. Grace ends ${formatUnixIST(lic.grace_until_utc)}.`}
       activeRoute={route}
+      pageTitle={currentPageTitle}
       syncBusy={syncBusy}
       openOrdersCount={posState.orders.filter((o) => ['OPEN', 'BILLED', 'HOLD'].includes(o.status)).length}
       runningKotsCount={posState.running_kots_count}
@@ -1080,7 +1093,6 @@ export default function App() {
           order={activeOrder}
           menu={menu}
           floorplan={floorplan}
-          allOrders={posState.orders}
           customers={customers}
           paymentMethods={config?.payment_methods}
           discounts={config?.discounts}
@@ -1096,13 +1108,13 @@ export default function App() {
           onMenuChanged={() => void loadAll()}
           onBack={() => {
             setActiveOrder(null);
+            setRoute(orderReturnRoute);
             void loadAll();
           }}
         />
       ) : (
         <Layout
           height="fill"
-          header={<WorkspaceHeader title={getRouteDisplayTitle(route, ROUTE_TITLES[route], capabilities)} />}
           content={
             <LayoutContent padding={5}>
               <ErrorBoundary scope="section" resetKey={route}>
@@ -1143,6 +1155,13 @@ export default function App() {
                 onSelectTable={(t) => void handleSelectTable(t)}
                 onEditGuest={(t) => setSeatDialogTable(t)}
                 onReleaseTable={(t) => void handleReleaseTable(t)}
+                onMoveTable={(t) => setTableActionRequest({ kind: 'move', table: t })}
+                onMergeTransfer={(t) => setTableActionRequest({ kind: 'merge_transfer', table: t })}
+                onSplitOrder={(t) => setTableActionRequest({ kind: 'split', table: t })}
+                onManageCharges={(t) => setTableActionRequest({ kind: 'charges', table: t })}
+                onPrintEstimate={(t) => setTableActionRequest({ kind: 'estimate', table: t })}
+                onSettleBill={(t) => setTableActionRequest({ kind: 'settle', table: t })}
+                onReopenOrder={(t) => setTableActionRequest({ kind: 'reopen', table: t })}
               />
             )}
 
@@ -1234,6 +1253,21 @@ export default function App() {
         }}
       />
 
+      <TableOrderActions
+        request={tableActionRequest}
+        floorplan={floorplan}
+        menu={menu}
+        orders={posState.orders}
+        tableSessions={posState.table_sessions}
+        customers={customers}
+        paymentMethods={config?.payment_methods}
+        actorName={actorName}
+        session={staffSession}
+        onClearRequest={() => setTableActionRequest(null)}
+        onOpenOrder={(id) => void handleOpenOrder(id)}
+        onChanged={() => void loadAll()}
+      />
+
       <Dialog
         isOpen={Boolean(pickOrderTable)}
         onOpenChange={(open) => !open && setPickOrderTable(null)}
@@ -1244,7 +1278,7 @@ export default function App() {
           header={
             <DialogHeader
               title={pickOrderTable ? `Table ${pickOrderTable.table_code} — Active Orders` : 'Active Orders'}
-              subtitle="Select a bill to open."
+              subtitle="Select an order to open."
               onOpenChange={(open) => !open && setPickOrderTable(null)}
             />
           }
@@ -1271,13 +1305,9 @@ export default function App() {
                         >
                           <HStack justify="between" vAlign="center" width="100%">
                             <VStack gap={0.5}>
-                              <HStack gap={1.5} vAlign="center">
-                                <Text weight="semibold" size="sm">{ord.order_number}</Text>
-                                {ord.parent_order_id && <Badge label="Split" variant="neutral" />}
-                                <Badge label={st.label} variant={st.variant} />
-                              </HStack>
+                              <Text weight="semibold" size="sm">{ord.order_number}</Text>
                               <Text type="supporting" size="xsm" color="secondary">
-                                {ord.guest_name || 'Walk-in guest'}
+                                {ord.guest_name || 'Walk-in guest'} · {st.label}
                               </Text>
                             </VStack>
                             <Text weight="bold" size="sm" hasTabularNumbers>

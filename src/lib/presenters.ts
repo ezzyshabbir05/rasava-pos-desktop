@@ -13,7 +13,7 @@ export const TABLE_STATUS_CONFIG: Record<
   }
 > = {
   vacant: {
-    label: 'Vacant',
+    label: 'Available',
     badgeVariant: 'success',
     textColor: 'var(--color-text-green)',
     bgTone: 'color-mix(in srgb, var(--color-background-green) 14%, var(--color-background-card))',
@@ -27,7 +27,7 @@ export const TABLE_STATUS_CONFIG: Record<
     borderTone: 'color-mix(in srgb, var(--color-border-yellow) 50%, var(--color-border))',
   },
   in_kitchen: {
-    label: 'In Kitchen',
+    label: 'Preparing',
     badgeVariant: 'warning',
     textColor: 'var(--color-text-orange)',
     bgTone: 'color-mix(in srgb, var(--color-background-orange) 15%, var(--color-background-card))',
@@ -76,8 +76,6 @@ export function getOrderStatusDisplay(status: string): {
   variant: BadgeStatusVariant;
 } {
   switch (status.toUpperCase()) {
-    case 'HOLD':
-      return { label: 'Hold', variant: 'warning' };
     case 'BILLED':
       return { label: 'Billed', variant: 'error' };
     case 'CLOSED':

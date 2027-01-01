@@ -260,7 +260,7 @@ export function LanPrintersSettings({
             <VStack gap={1}>
               <Heading level={4}>Connected Terminals</Heading>
               <Text color="secondary">
-                Approve Node Terminals on the same Wi-Fi. Crew permissions apply to every terminal automatically.
+                Approve Node Terminals on the same Wi-Fi. Staff permissions apply to every terminal automatically.
               </Text>
             </VStack>
 

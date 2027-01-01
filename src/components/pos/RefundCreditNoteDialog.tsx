@@ -15,7 +15,7 @@ const DEFAULT_TENDERS = [
   { value: 'CASH', label: 'Cash' },
   { value: 'UPI', label: 'UPI / QR' },
   { value: 'CARD', label: 'Card / EDC' },
-  { value: 'CREDIT', label: 'Credit / Khata' },
+  { value: 'CREDIT', label: 'Credit Account' },
 ];
 
 export function RefundCreditNoteDialog({

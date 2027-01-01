@@ -1,5 +1,4 @@
 import { useMemo, useState } from 'react';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Divider } from '@astryxdesign/core/Divider';
@@ -120,13 +119,12 @@ export function CustomersPage({
     },
     {
       key: 'credit_balance_minor',
-      header: 'Khata Balance',
+      header: 'Credit Balance',
       width: pixel(150),
       renderCell: (c) => (
-        <Badge
-          label={formatINR(c.credit_balance_minor)}
-          variant={c.credit_balance_minor > 0 ? 'warning' : 'success'}
-        />
+        <Text size="sm" weight="semibold" hasTabularNumbers>
+          {formatINR(c.credit_balance_minor)}
+        </Text>
       ),
     },
     {
@@ -145,7 +143,7 @@ export function CustomersPage({
       width: pixel(130),
       renderCell: (c) => (
         <Button
-          label="Khata"
+          label="Ledger"
           size="sm"
           variant="secondary"
           icon={<Icon icon={Wallet} size="sm" />}
@@ -185,7 +183,7 @@ export function CustomersPage({
       {filtered.length === 0 ? (
         <EmptyState
           title="No Customers Yet"
-          description="Add repeat guests or credit (Khata) accounts to track balances offline."
+          description="Add repeat customers or credit accounts to track balances offline."
           icon={<Icon icon={Users} size="lg" />}
         />
       ) : (
@@ -217,7 +215,7 @@ export function CustomersPage({
         <TextInput label="Full Name" isRequired value={name} onChange={setName} />
         <TextInput label="Phone Number" isRequired value={phone} onChange={setPhone} />
         <TextInput label="GSTIN (Optional)" isOptional value={gstin} onChange={(v) => setGstin(v.toUpperCase())} />
-        <Switch label="Allow Credit / Khata" value={creditAllowed} onChange={setCreditAllowed} />
+        <Switch label="Allow Credit Account" value={creditAllowed} onChange={setCreditAllowed} />
         {creditAllowed && (
           <NumberInput label="Credit Limit (₹)" value={limitRs} onChange={(v) => setLimitRs(v ?? 0)} min={0} />
         )}
@@ -226,16 +224,8 @@ export function CustomersPage({
       <SidePane
         isOpen={Boolean(ledgerCust)}
         onOpenChange={(open) => !open && setLedgerCust(null)}
-        title={`Khata — ${ledgerCust?.display_name ?? ''}`}
+        title={`Credit Ledger — ${ledgerCust?.display_name ?? ''}`}
         subtitle={`Current Balance: ${formatINR(ledgerCust?.credit_balance_minor)}`}
-        headerEndContent={
-          ledgerCust && (
-            <Badge
-              label={ledgerCust.credit_balance_minor > 0 ? 'Due' : 'Settled'}
-              variant={ledgerCust.credit_balance_minor > 0 ? 'warning' : 'success'}
-            />
-          )
-        }
       >
         <VStack gap={4} width="100%">
           <Card variant="muted" padding={3}>
@@ -259,10 +249,10 @@ export function CustomersPage({
                     body: { amount_minor: Math.round((payRs || 0) * 100), notes: payNote, actor_name: actorName },
                   });
                   if (!res.ok) {
-                    toast({ type: 'error', body: res.error?.message || 'Failed to record Khata payment.' });
+                    toast({ type: 'error', body: res.error?.message || 'Failed to record credit payment.' });
                     return;
                   }
-                  toast({ type: 'info', body: 'Payment recorded in Khata.' });
+                  toast({ type: 'info', body: 'Payment recorded in credit ledger.' });
                   onChanged();
                   setLedgerCust(null);
                 }}
@@ -287,10 +277,9 @@ export function CustomersPage({
                       {formatUnixDateTimeIST(en.created_at)} · {en.created_by_name}
                     </Text>
                   </VStack>
-                  <Badge
-                    label={`${en.entry_type === 'CREDIT_PAYMENT' ? '-' : '+'}${formatINR(en.amount_minor)}`}
-                    variant={en.entry_type === 'CREDIT_PAYMENT' ? 'success' : 'warning'}
-                  />
+                  <Text size="sm" weight="semibold" hasTabularNumbers>
+                    {`${en.entry_type === 'CREDIT_PAYMENT' ? '-' : '+'}${formatINR(en.amount_minor)}`}
+                  </Text>
                 </HStack>
               ))
             )}

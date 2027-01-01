@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
@@ -285,7 +284,7 @@ export function ItemCustomizeDialog({
                   <VStack gap={2}>
                     <HStack justify="between" vAlign="center">
                       <Text weight="semibold" size="sm">Choose Size</Text>
-                      <Badge label="Required" variant="warning" />
+                      <Text type="supporting" size="xsm" color="secondary">Required</Text>
                     </HStack>
                     <HStack gap={1.5} wrap="wrap">
                       {variations.map((v) => {
@@ -322,10 +321,9 @@ export function ItemCustomizeDialog({
                             <Text type="supporting" size="xsm" color="secondary">{g.description}</Text>
                           )}
                         </VStack>
-                        <Badge
-                          label={formatAddonRuleLabel(g)}
-                          variant={getEffectiveMinChoices(g) > 0 && pickedCount < getEffectiveMinChoices(g) ? 'warning' : 'neutral'}
-                        />
+                        <Text type="supporting" size="xsm" color="secondary">
+                          {formatAddonRuleLabel(g)}
+                        </Text>
                       </HStack>
                       {g.allow_repeat ? (
                         <VStack gap={1.5} width="100%">

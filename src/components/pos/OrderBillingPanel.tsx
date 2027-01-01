@@ -1,5 +1,4 @@
 import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Center } from '@astryxdesign/core/Center';
@@ -26,22 +25,16 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import {
-  ArrowRightLeft,
   Ban,
   ChevronDown,
   CreditCard,
   Flame,
-  Gift,
-  GitMerge,
   Minus,
-  PauseCircle,
   Percent,
-  PlayCircle,
   Plus,
   Printer,
   Receipt,
   RotateCcw,
-  Scissors,
   StickyNote,
   UserPlus,
   X,
@@ -76,7 +69,6 @@ export interface OrderBillingPanelProps {
   customers: CustomerDto[];
   discounts?: DiscountPreset[];
   isBusy: boolean;
-  canMoveTable: boolean;
   onSaveGuest: (payload: {
     customer_id: string | null;
     guest_name: string;
@@ -85,15 +77,10 @@ export interface OrderBillingPanelProps {
     notes: string;
   }) => void;
   onApplyDiscount: (discountMinor: number) => void;
-  onHoldToggle: () => void;
-  onOpenMoveTable: () => void;
-  onOpenMergeTransfer?: () => void;
   onReopenOrder: () => void;
   onUpdateStagedQty: (item: OrderItem, nextQtyTh: number) => void;
   onFireKot: () => void;
-  onToggleComp: (item: OrderItem) => void;
   onVoidItem: (item: OrderItem) => void;
-  onOpenSplit: () => void;
   onOpenCharges?: () => void;
   onPrintEstimate?: () => void;
   onSettleEstimate?: () => void;
@@ -110,18 +97,12 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
   customers,
   discounts,
   isBusy,
-  canMoveTable,
   onSaveGuest,
   onApplyDiscount,
-  onHoldToggle,
-  onOpenMoveTable,
-  onOpenMergeTransfer,
   onReopenOrder,
   onUpdateStagedQty,
   onFireKot,
-  onToggleComp,
   onVoidItem,
-  onOpenSplit,
   onOpenCharges,
   onPrintEstimate,
   onSettleEstimate,
@@ -172,7 +153,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
   const kotGroups = useMemo(() => {
     const kots = order.kitchen_order_tickets.filter((k) => k.kot_type !== 'VOID');
     if (kots.length === 0 && firedItems.length > 0) {
-      return [{ id: 'fired-all', label: 'FIRED TO KITCHEN', items: firedItems.map((line) => ({ line, qtyTh: line.quantity_thousandths })) }];
+      return [{ id: 'fired-all', label: 'SENT TO KITCHEN', items: firedItems.map((line) => ({ line, qtyTh: line.quantity_thousandths })) }];
     }
     const remByItem = new Map<string, number>(firedItems.map((i) => [i.id, i.quantity_thousandths]));
     const groups: Array<{ id: string; label: string; items: Array<{ line: OrderItem; qtyTh: number }> }> = [];
@@ -197,7 +178,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
     if (leftover.length > 0) {
       groups.push({
         id: 'fired-rest',
-        label: 'FIRED',
+        label: 'SENT',
         items: leftover.map((line) => ({ line, qtyTh: remByItem.get(line.id) ?? line.quantity_thousandths })),
       });
     }
@@ -246,9 +227,6 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
   const isBilledLocked = order.status === 'BILLED';
   const isDelivery = order.order_channel_code === 'DELIVERY';
   const canReopen = isBilledLocked && (!activeInvoice || (activeInvoice.status === 'UNPAID' && activeInvoice.paid_minor === 0));
-  const totalFiredTh = firedItems.reduce((sum, i) => sum + i.quantity_thousandths, 0);
-  const canSplitItems =
-    !isClosed && !isBilledLocked && !activeInvoice && stagedItems.length === 0 && (firedItems.length > 1 || totalFiredTh > 1000);
   const hasAnyItems = stagedItems.length > 0 || firedItems.length > 0;
   const hasGuestInfo = Boolean(order.guest_name || order.guest_phone || order.delivery_address);
   const stagedQty = stagedItems.reduce((sum, l) => sum + l.quantity_thousandths / 1000, 0);
@@ -408,43 +386,13 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
             <HStack gap={1} vAlign="center">
               {canReopen && (
                 <Button
-                  label="Reopen Check"
+                  label="Reopen Order"
                   variant="secondary"
                   size="sm"
                   icon={<Icon icon={RotateCcw} size="xsm" />}
                   isDisabled={isBusy}
                   onClick={onReopenOrder}
                 />
-              )}
-
-              {!isClosed && !isBilledLocked && (
-                <>
-                  <IconButton
-                    icon={<Icon icon={order.status === 'HOLD' ? PlayCircle : PauseCircle} size="sm" />}
-                    label={order.status === 'HOLD' ? 'Resume held order' : 'Hold / park order'}
-                    variant={order.status === 'HOLD' ? 'secondary' : 'ghost'}
-                    size="sm"
-                    onClick={onHoldToggle}
-                  />
-                  {canMoveTable && (
-                    <IconButton
-                      icon={<Icon icon={ArrowRightLeft} size="sm" />}
-                      label="Move table"
-                      variant="ghost"
-                      size="sm"
-                      onClick={onOpenMoveTable}
-                    />
-                  )}
-                  {onOpenMergeTransfer && (
-                    <IconButton
-                      icon={<Icon icon={GitMerge} size="sm" />}
-                      label="Merge or transfer items"
-                      variant="ghost"
-                      size="sm"
-                      onClick={onOpenMergeTransfer}
-                    />
-                  )}
-                </>
               )}
 
               <Popover
@@ -755,7 +703,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
               status="info"
               container="section"
               title="Bill generated"
-              description="Collect settlement below or click Reopen to punch extra dishes."
+              description="Collect payment below or click Reopen Order to add more items."
             />
           )}
 
@@ -811,12 +759,9 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                                   <DietaryIcon type={line.dietary_type} size="xsm" />
                                   <StackItem size="fill">
                                     <VStack gap={0} width="100%">
-                                      <HStack gap={1} vAlign="center" wrap="wrap">
-                                        <Text type="body" weight="medium" size="sm" maxLines={2}>
-                                          {line.variation_name ? `${line.item_name} (${line.variation_name})` : line.item_name}
-                                        </Text>
-                                        {line.is_complimentary && <Badge label="COMP" variant="info" />}
-                                      </HStack>
+                                      <Text type="body" weight="medium" size="sm" maxLines={2}>
+                                        {line.variation_name ? `${line.item_name} (${line.variation_name})` : line.item_name}
+                                      </Text>
                                       {modText && (
                                         <Text type="supporting" color="secondary" size="xsm" wordBreak="break-word">
                                           {modText}
@@ -835,26 +780,19 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                                 </HStack>
                               }
                               endContent={
-                                <HStack gap={1} vAlign="center" style={{ flexShrink: 0 }}>
+                                <HStack gap={1.5} vAlign="center" style={{ flexShrink: 0 }}>
                                   {canMutateLine && (
-                                    <>
-                                      <IconButton
-                                        icon={<Icon icon={Gift} size="xsm" />}
-                                        label={line.is_complimentary ? 'Remove comp' : 'Mark complimentary'}
-                                        variant={line.is_complimentary ? 'secondary' : 'ghost'}
-                                        size="sm"
-                                        onClick={() => onToggleComp(line)}
-                                      />
-                                      <IconButton
-                                        icon={<Icon icon={Ban} size="xsm" />}
-                                        label={`Void ${line.item_name}`}
-                                        variant="ghost"
-                                        size="sm"
-                                        onClick={() => onVoidItem(line)}
-                                      />
-                                    </>
+                                    <IconButton
+                                      icon={<Icon icon={Ban} size="xsm" />}
+                                      label={`Void ${line.item_name}`}
+                                      variant="ghost"
+                                      size="sm"
+                                      onClick={() => onVoidItem(line)}
+                                    />
                                   )}
-                                  <Badge label={formatQty(qtyTh)} variant="neutral" />
+                                  <Text type="supporting" size="xsm" color="secondary" weight="semibold" hasTabularNumbers>
+                                    ×{formatQty(qtyTh)}
+                                  </Text>
                                   <HStack justify="end" vAlign="center" style={{ minWidth: 64, whiteSpace: 'nowrap', flexShrink: 0 }}>
                                     <Text type="body" weight="semibold" size="sm" hasTabularNumbers>
                                       {formatINR(netMinor)}
@@ -890,22 +828,14 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                             itemKey={inv.id}
                             label={
                               <VStack gap={0} width="100%">
-                                <HStack gap={1.5} vAlign="center" wrap="wrap">
-                                  <Text type="body" size="sm" weight="medium">
-                                    {inv.invoice_number}
-                                  </Text>
-                                  {isCreditNote ? (
-                                    <Badge label="Credit Note" variant="info" />
-                                  ) : (
-                                    <Badge
-                                      label={isPaid ? 'Paid' : `Due ${formatINR(invDue)}`}
-                                      variant={isPaid ? 'success' : 'warning'}
-                                    />
-                                  )}
-                                </HStack>
+                                <Text type="body" size="sm" weight="medium">
+                                  {inv.invoice_number}
+                                </Text>
                                 <Text type="supporting" size="xsm" color="secondary" hasTabularNumbers>
+                                  {isCreditNote ? 'Credit Note · ' : ''}
                                   Total {formatINR(inv.grand_total_minor)}
                                   {!isCreditNote && inv.paid_minor > 0 ? ` · Paid ${formatINR(inv.paid_minor)}` : ''}
+                                  {!isCreditNote && !isPaid ? ` · Due ${formatINR(invDue)}` : ''}
                                   {(inv.refunded_minor ?? 0) > 0 ? ` · Refunded ${formatINR(inv.refunded_minor)}` : ''}
                                 </Text>
                               </VStack>
@@ -994,7 +924,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
               {!isClosed && (
                 <VStack gap={1.5} width="100%">
                   <Button
-                    label={`Fire Prep Ticket${stagedItems.length > 0 ? ` (${stagedQty})` : ''}`}
+                    label={`Send to Kitchen${stagedItems.length > 0 ? ` (${stagedQty})` : ''}`}
                     variant={!isBilledLocked && stagedItems.length > 0 ? 'primary' : 'secondary'}
                     size="sm"
                     width="100%"
@@ -1043,23 +973,13 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                           </StackItem>
                         ) : null}
                         <Button
-                          label="Issue Tax Invoice"
+                          label="Generate Bill"
                           variant={!onSettleEstimate && stagedItems.length === 0 ? 'primary' : 'secondary'}
                           size={onSettleEstimate ? 'sm' : 'md'}
                           icon={<Icon icon={Receipt} size="sm" />}
                           isDisabled={isBusy || stagedItems.length > 0 || isBilledLocked}
                           onClick={onGenerateBill}
                         />
-                        {canSplitItems && (
-                          <IconButton
-                            icon={<Icon icon={Scissors} size="sm" />}
-                            label="Split items into separate order"
-                            variant="secondary"
-                            size="md"
-                            isDisabled={isBusy}
-                            onClick={onOpenSplit}
-                          />
-                        )}
                       </>
                     )}
                     {activeInvoice && activeInvoice.status !== 'PAID' && (
@@ -1090,7 +1010,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
 
               {isClosed && (
                 <Text type="supporting" size="sm" color="secondary">
-                  Order {order.status.toLowerCase()} · Issue a Credit Note in Checks &amp; Invoices for post-settlement refunds.
+                  Order {order.status.toLowerCase()} · Issue a Credit Note in Orders &amp; Billing for post-settlement refunds.
                 </Text>
               )}
             </VStack>
@@ -1108,7 +1028,7 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
       isScrollable={false}
       padding={0}
       role="complementary"
-      label="Order Billing Panel"
+      label="Order Summary"
     >
       {panelBody}
     </LayoutPanel>

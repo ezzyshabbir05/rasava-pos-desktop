@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -68,8 +67,8 @@ export function CheckChargesDialog({
       <Layout
         header={
           <DialogHeader
-            title="Check Charges"
-            subtitle="Configure optional, packing, or custom charges before issuing the Tax Invoice."
+            title="Order Charges"
+            subtitle="Configure optional, packing, or custom charges before generating the bill."
             onOpenChange={(o) => !o && onClose()}
           />
         }
@@ -95,13 +94,9 @@ export function CheckChargesDialog({
                 <Card variant="muted" padding={3}>
                   <HStack justify="between" vAlign="center" gap={2}>
                     <VStack gap={0.5}>
-                      <HStack gap={1.5} vAlign="center">
-                        <Text weight="semibold" size="sm">{packingLine.label}</Text>
-                        <Badge label="Taxable" variant="neutral" />
-                        {packingLine.waived && <Badge label="Waived" variant="warning" />}
-                      </HStack>
+                      <Text weight="semibold" size="sm">{packingLine.label}</Text>
                       <Text type="supporting" size="xsm" color="secondary" hasTabularNumbers>
-                        {formatINR(packingLine.amount_minor)}
+                        Taxable{packingLine.waived ? ' · Waived' : ''} · {formatINR(packingLine.amount_minor)}
                         {packingLine.tax_minor > 0 ? ` · GST ${formatINR(packingLine.tax_minor)}` : ''}
                       </Text>
                     </VStack>
@@ -131,16 +126,16 @@ export function CheckChargesDialog({
                     <Card key={tpl.id} variant="muted" padding={3}>
                       <HStack justify="between" vAlign="center" gap={2}>
                         <VStack gap={0.5}>
-                          <HStack gap={1.5} vAlign="center" wrap="wrap">
-                            <Text weight="semibold" size="sm">{tpl.label}</Text>
-                            {tpl.is_voluntary && <Badge label="Optional" variant="info" />}
-                            {tpl.is_taxable && <Badge label="Taxable" variant="neutral" />}
-                          </HStack>
+                          <Text weight="semibold" size="sm">{tpl.label}</Text>
                           <Text type="supporting" size="xsm" color="secondary" hasTabularNumbers>
-                            {tpl.rate_type === 'PERCENT_BPS'
-                              ? `${(tpl.rate_value / 100).toFixed(2)}%`
-                              : formatINR(tpl.rate_value)}
-                            {` · ${formatINR(tpl.computed_amount_minor)}`}
+                            {[
+                              tpl.is_voluntary ? 'Optional' : '',
+                              tpl.is_taxable ? 'Taxable' : '',
+                              tpl.rate_type === 'PERCENT_BPS'
+                                ? `${(tpl.rate_value / 100).toFixed(2)}%`
+                                : formatINR(tpl.rate_value),
+                              formatINR(tpl.computed_amount_minor),
+                            ].filter(Boolean).join(' · ')}
                           </Text>
                         </VStack>
                         <Button
@@ -172,13 +167,13 @@ export function CheckChargesDialog({
                     <Card key={`${ln.charge_id ?? idx}`} variant="muted" padding={3}>
                       <HStack justify="between" vAlign="center" gap={2}>
                         <VStack gap={0.5}>
-                          <HStack gap={1.5} vAlign="center">
-                            <Text weight="semibold" size="sm">{ln.label}</Text>
-                            {ln.is_voluntary && <Badge label="Optional" variant="info" />}
-                            {ln.is_taxable && <Badge label="Taxable" variant="neutral" />}
-                          </HStack>
+                          <Text weight="semibold" size="sm">{ln.label}</Text>
                           <Text type="supporting" size="xsm" color="secondary" hasTabularNumbers>
-                            {formatINR(ln.amount_minor)}
+                            {[
+                              ln.is_voluntary ? 'Optional' : '',
+                              ln.is_taxable ? 'Taxable' : '',
+                              formatINR(ln.amount_minor),
+                            ].filter(Boolean).join(' · ')}
                           </Text>
                         </VStack>
                         <Button

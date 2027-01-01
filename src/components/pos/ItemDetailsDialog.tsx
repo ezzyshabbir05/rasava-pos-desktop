@@ -1,4 +1,3 @@
-import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { Divider } from '@astryxdesign/core/Divider';
@@ -65,10 +64,14 @@ export function ItemDetailsDialog({
               <HStack justify="between" vAlign="start" width="100%" gap={3}>
                 <StackItem size="fill">
                   <VStack gap={1} width="100%">
-                    <HStack gap={1.5} vAlign="center" wrap="wrap">
-                      {item.short_code && <Badge label={item.short_code.toUpperCase()} variant="neutral" />}
-                      {!item.is_available && <Badge label="Unavailable" variant="error" />}
-                    </HStack>
+                    {(item.short_code || !item.is_available) && (
+                      <Text type="supporting" size="xsm" color="secondary" weight="semibold">
+                        {[
+                          item.short_code ? `#${item.short_code.toUpperCase()}` : '',
+                          !item.is_available ? 'Unavailable' : '',
+                        ].filter(Boolean).join(' · ')}
+                      </Text>
+                    )}
                     {item.description && (
                       <Text type="supporting" size="sm" color="secondary">{item.description}</Text>
                     )}
@@ -77,7 +80,7 @@ export function ItemDetailsDialog({
 
                 {item.is_available && onAddToOrder && (
                   <Button
-                    label={hasCustomizations ? 'Customize' : 'ADD'}
+                    label={hasCustomizations ? 'Customize' : 'Add'}
                     variant="primary"
                     size="sm"
                     icon={<Icon icon={hasCustomizations ? SlidersHorizontal : Plus} size="xsm" />}
@@ -90,11 +93,9 @@ export function ItemDetailsDialog({
               </HStack>
 
               {item.tags.length > 0 && (
-                <HStack gap={1.5} wrap="wrap">
-                  {item.tags.map((tag) => (
-                    <Badge key={tag} label={tag.replace('_', ' ')} variant="neutral" />
-                  ))}
-                </HStack>
+                <Text type="supporting" size="xsm" color="secondary">
+                  {item.tags.map((tag) => tag.replace('_', ' ')).join(' · ')}
+                </Text>
               )}
 
               <Divider />

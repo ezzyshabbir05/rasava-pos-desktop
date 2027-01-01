@@ -13,7 +13,6 @@ import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/Segme
 import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { Token } from '@astryxdesign/core/Token';
 import { CreditCard, Plus, Trash2 } from '../icons.tsx';
 import { formatINR, type CustomerDto, type EstimatePreview, type InvoiceRecord } from '../../lib/pos-types.ts';
 
@@ -21,7 +20,7 @@ const METHODS = [
   { value: 'CASH', label: 'Cash' },
   { value: 'UPI', label: 'UPI / QR' },
   { value: 'CARD', label: 'Card / EDC' },
-  { value: 'CREDIT', label: 'House Credit (Khata)' },
+  { value: 'CREDIT', label: 'Credit Account' },
 ];
 
 interface SplitTender {
@@ -117,7 +116,7 @@ export function SettlePaymentDialog({
 
   const creditError = useMemo(() => {
     if (creditMinor <= 0) return null;
-    if (!selectedCustomer) return 'Select a guest for House Credit (Khata).';
+    if (!selectedCustomer) return 'Select a customer for Credit Account.';
     if (selectedCustomer.is_blocked) return `${selectedCustomer.display_name} is blocked from credit.`;
     if (!selectedCustomer.is_credit_allowed) return `Credit is disabled for ${selectedCustomer.display_name}.`;
     if (
@@ -225,7 +224,9 @@ export function SettlePaymentDialog({
                       placeholder={String(dueRs)}
                     />
                     {cashChangeMinor > 0 && (
-                      <Token label={`Change: ${formatINR(cashChangeMinor)}`} color="green" size="sm" />
+                      <Text size="sm" weight="semibold" hasTabularNumbers>
+                        Change: {formatINR(cashChangeMinor)}
+                      </Text>
                     )}
                   </HStack>
                 )}

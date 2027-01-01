@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Icon } from '@astryxdesign/core/Icon';
@@ -118,12 +117,7 @@ export function ReservationsPage({ mode }: { mode: 'reservations' | 'waitlist' }
       key: 'status',
       header: 'Status',
       width: pixel(115),
-      renderCell: (r) => (
-        <Badge
-          label={r.status}
-          variant={r.status === 'SEATED' ? 'success' : r.status === 'CANCELLED' ? 'error' : 'info'}
-        />
-      ),
+      renderCell: (r) => <Text size="sm" color="secondary">{r.status}</Text>,
     },
     {
       key: 'id',
@@ -157,12 +151,7 @@ export function ReservationsPage({ mode }: { mode: 'reservations' | 'waitlist' }
       key: 'status',
       header: 'Status',
       width: pixel(115),
-      renderCell: (w) => (
-        <Badge
-          label={w.status}
-          variant={w.status === 'SEATED' ? 'success' : w.status === 'WAITING' ? 'warning' : 'neutral'}
-        />
-      ),
+      renderCell: (w) => <Text size="sm" color="secondary">{w.status}</Text>,
     },
     {
       key: 'id',

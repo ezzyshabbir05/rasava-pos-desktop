@@ -1,6 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Avatar } from '@astryxdesign/core/Avatar';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -43,16 +42,6 @@ export interface StaffLoginPageProps {
   onLoggedIn: (session: StaffSession) => void;
 }
 
-const SYNC_BADGE_MAP: Record<
-  'LIVE' | 'ONLINE' | 'ERROR' | 'OFFLINE',
-  { label: string; variant: 'success' | 'info' | 'warning' | 'neutral' }
-> = {
-  LIVE: { label: 'Live', variant: 'success' },
-  ONLINE: { label: 'Online', variant: 'info' },
-  ERROR: { label: 'Sync error', variant: 'warning' },
-  OFFLINE: { label: 'Offline', variant: 'neutral' },
-};
-
 type LoginView = 'profiles' | 'pin' | 'manual';
 
 export function StaffLoginPage({
@@ -61,7 +50,6 @@ export function StaffLoginPage({
   isSecondary = false,
   hostBaseUrl,
   staffCount,
-  syncState = 'OFFLINE',
   bridgeState = 'ready',
   onRestartBridge,
   onSynced,
@@ -82,9 +70,6 @@ export function StaffLoginPage({
   const [syncing, setSyncing] = useState(false);
 
   const isBridgeReady = bridgeState === 'ready';
-  const badgeMeta = isSecondary
-    ? { label: 'Node Terminal', variant: 'info' as const }
-    : SYNC_BADGE_MAP[syncState];
 
   // Auto-prune remembered usernames that are no longer active on this terminal.
   useEffect(() => {
@@ -168,16 +153,16 @@ export function StaffLoginPage({
       }
       onSynced?.();
       if (res.data.online === false) {
-        setError(res.data.sync_message || 'Could not reach Rasava Meridian to sync crew accounts.');
+        setError(res.data.sync_message || 'Could not reach Rasava Meridian to sync staff accounts.');
         return;
       }
       if (typeof res.data.staff_count === 'number' && res.data.staff_count === 0) {
-        setError('Synced with cloud, but no active crew accounts have a 6-digit POS PIN yet.');
+        setError('Synced with cloud, but no active staff accounts have a 6-digit POS PIN yet.');
         return;
       }
       setInfo(
         typeof res.data.staff_count === 'number'
-          ? `Synced (${res.data.staff_count} crew ${res.data.staff_count === 1 ? 'account' : 'accounts'}). You can sign in now.`
+          ? `Synced (${res.data.staff_count} staff ${res.data.staff_count === 1 ? 'account' : 'accounts'}). You can sign in now.`
           : 'Synced with cloud. You can sign in now.',
       );
     } catch {
@@ -216,7 +201,13 @@ export function StaffLoginPage({
       <Layout
         height="fill"
         style={{ background: 'transparent' }}
-        header={<WindowTitleBar surfaceMode="transparent" />}
+        header={
+          <WindowTitleBar
+            surfaceMode="transparent"
+            onSync={!isSecondary && isBridgeReady ? () => void handleSyncNow() : undefined}
+            syncBusy={syncing}
+          />
+        }
         content={
           <LayoutContent padding={0} isScrollable>
             <Center axis="both" padding={6} minHeight="100%">
@@ -225,14 +216,11 @@ export function StaffLoginPage({
                   <Section variant="transparent" padding={6}>
                     <VStack gap={5} width="100%">
                       <VStack gap={1} width="100%">
-                        <HStack justify="between" vAlign="center" gap={2} width="100%">
-                          <Heading level={2} weight="bold">
-                            {view === 'pin' && selectedProfile
-                              ? selectedProfile.name
-                              : 'Staff sign in'}
-                          </Heading>
-                          <Badge label={badgeMeta.label} variant={badgeMeta.variant} />
-                        </HStack>
+                        <Heading level={2} weight="bold">
+                          {view === 'pin' && selectedProfile
+                            ? selectedProfile.name
+                            : 'Staff Sign In'}
+                        </Heading>
                         <Text color="secondary">
                           {view === 'pin' && selectedProfile
                             ? `@${selectedProfile.username} · ${selectedProfile.role_name}`
@@ -280,7 +268,7 @@ export function StaffLoginPage({
                         <Banner
                           status="warning"
                           container="card"
-                          title="No crew accounts with POS PIN synced"
+                          title="No staff accounts with POS PIN synced"
                           description={
                             isSecondary
                               ? 'Set 6-digit POS PINs in Rasava Meridian and ask a manager to click Sync now on the Host Terminal.'

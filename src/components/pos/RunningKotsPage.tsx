@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Divider } from '@astryxdesign/core/Divider';
@@ -9,6 +8,7 @@ import { Icon } from '@astryxdesign/core/Icon';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
+import { Selector } from '@astryxdesign/core/Selector';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { useToast } from '@astryxdesign/core/Toast';
 import { Flame, Printer } from '../icons.tsx';
@@ -19,8 +19,6 @@ type KotFilter = 'active' | 'PENDING' | 'PREPARING' | 'READY' | 'SERVED';
 
 export function RunningKotsPage({
   kitchenStations = [],
-  warningMinutes = 10,
-  overdueMinutes = 20,
   onChanged,
 }: {
   kitchenStations?: Array<{ id: string; code: string; name: string }>;
@@ -74,11 +72,11 @@ export function RunningKotsPage({
       method: 'POST',
     });
     if (res.ok) {
-      toast({ type: 'info', body: `Reprinted prep ticket ${kotNumber}.` });
+      toast({ type: 'info', body: `Reprinted kitchen ticket ${kotNumber}.` });
       await load();
       onChanged();
     } else {
-      toast({ type: 'error', body: res.error?.message || 'Could not reprint prep ticket' });
+      toast({ type: 'error', body: res.error?.message || 'Could not reprint kitchen ticket' });
     }
   }
 
@@ -115,7 +113,7 @@ export function RunningKotsPage({
   return (
     <VStack gap={4}>
       <HStack justify="between" vAlign="center" wrap="wrap" gap={3}>
-        <SegmentedControl label="Prep ticket status" value={filter} onChange={(v) => setFilter(v as KotFilter)}>
+        <SegmentedControl label="Kitchen ticket status" value={filter} onChange={(v) => setFilter(v as KotFilter)}>
           <SegmentedControlItem label={`Active (${activeCount})`} value="active" />
           <SegmentedControlItem label={`Pending (${pendingCount})`} value="PENDING" />
           <SegmentedControlItem label={`Preparing (${prepCount})`} value="PREPARING" />
@@ -124,19 +122,25 @@ export function RunningKotsPage({
         </SegmentedControl>
 
         {stationOptions.length > 1 && (
-          <SegmentedControl label="Prep station" value={stationFilter} onChange={setStationFilter} size="sm">
-            <SegmentedControlItem label="All Stations" value="ALL" />
-            {stationOptions.map((st) => (
-              <SegmentedControlItem key={st.code} label={st.name} value={st.code} />
-            ))}
-          </SegmentedControl>
+          <Selector
+            label="Kitchen station"
+            isLabelHidden
+            size="md"
+            width={200}
+            value={stationFilter}
+            onChange={(v) => setStationFilter(v || 'ALL')}
+            options={[
+              { value: 'ALL', label: 'All Stations' },
+              ...stationOptions.map((st) => ({ value: st.code, label: st.name })),
+            ]}
+          />
         )}
       </HStack>
 
       {filtered.length === 0 ? (
         <EmptyState
-          title="Kitchen Pass Clear"
-          description="Active prep tickets appear here as soon as dishes are fired from Floor Matrix or Checks & Invoices."
+          title="No Active Kitchen Orders"
+          description="Kitchen tickets appear here once items are sent to the kitchen from Tables or Orders & Billing."
           icon={<Icon icon={Flame} size="lg" />}
         />
       ) : (
@@ -144,36 +148,20 @@ export function RunningKotsPage({
           {filtered.map((k) => {
             const st = getKotStatusDisplay(k.kitchen_status);
             const elapsed = formatElapsedFromUnix(k.created_at, nowMs);
-            const elapsedMins = Math.max(0, Math.floor((nowMs - k.created_at * 1000) / 60_000));
-            const isActiveTicket = ['PENDING', 'PREPARING'].includes(k.kitchen_status);
-            const slaVariant: 'error' | 'warning' | null =
-              isActiveTicket && elapsedMins >= overdueMinutes
-                ? 'error'
-                : isActiveTicket && elapsedMins >= warningMinutes
-                  ? 'warning'
-                  : null;
             return (
               <Card key={k.id} padding={4}>
                 <VStack gap={3} height="100%" justify="between">
                   <VStack gap={2}>
                     <HStack justify="between" vAlign="start" gap={2}>
                       <VStack gap={0.5}>
-                        <HStack gap={1.5} vAlign="center">
-                          <Heading level={5}>{k.kot_number}</Heading>
-                          <Badge label={k.station_code || 'KITCHEN'} variant="neutral" />
-                          {slaVariant && (
-                            <Badge
-                              label={slaVariant === 'error' ? 'Overdue' : 'Slow'}
-                              variant={slaVariant}
-                            />
-                          )}
-                        </HStack>
+                        <Heading level={5}>{k.kot_number}</Heading>
                         <Text type="supporting" size="xsm" color="secondary">
                           {k.table_code ? `Table ${k.table_code}` : getChannelLabel(k.order_channel_code ?? 'TAKEAWAY')}
+                          {k.station_code ? ` · ${k.station_code}` : ''}
                           {elapsed ? ` · ${elapsed} ago` : ''}
                         </Text>
                       </VStack>
-                      <HStack gap={1} vAlign="center">
+                      <HStack gap={1.5} vAlign="center">
                         <IconButton
                           icon={<Icon icon={Printer} size="xsm" />}
                           label={`Reprint ${k.kot_number}`}
@@ -181,7 +169,9 @@ export function RunningKotsPage({
                           size="sm"
                           onClick={() => void reprintKot(k.id, k.kot_number)}
                         />
-                        <Badge label={st.label} variant={st.variant} />
+                        <Text type="supporting" size="xsm" color="secondary" weight="semibold">
+                          {st.label}
+                        </Text>
                       </HStack>
                     </HStack>
 
@@ -200,7 +190,9 @@ export function RunningKotsPage({
                               </Text>
                             )}
                           </VStack>
-                          <Badge label={it.kitchen_station} variant="neutral" />
+                          <Text type="supporting" size="xsm" color="secondary">
+                            {it.kitchen_station}
+                          </Text>
                         </HStack>
                       ))}
                     </VStack>

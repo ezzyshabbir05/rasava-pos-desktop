@@ -19,7 +19,7 @@ export interface CancelItemTarget {
 
 const FALLBACK_REASONS = [
   'Guest changed mind',
-  'Wrong item punched',
+  'Wrong item added',
   'Kitchen out of stock',
   'Delay in preparation',
 ];
@@ -66,7 +66,7 @@ export function CancelKotItemDialog({
         header={
           <DialogHeader
             title={`Void ${target.itemName}`}
-            subtitle="Logged to Void Prep Ticket & Audit Log"
+            subtitle="Logged to Void Kitchen Ticket & Audit Log"
             onOpenChange={(o) => !o && onClose()}
           />
         }

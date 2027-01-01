@@ -1,7 +1,6 @@
 import { useId, useState, type ComponentType, type FormEvent, type ReactNode } from 'react';
 import { AppShell } from '@astryxdesign/core/AppShell';
 import { Avatar } from '@astryxdesign/core/Avatar';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { ClickableCard } from '@astryxdesign/core/ClickableCard';
@@ -92,6 +91,7 @@ export interface PosShellProps {
   licenseState: string;
   graceDesc?: string;
   activeRoute: WorkspaceRouteId;
+  pageTitle?: string;
   syncBusy: boolean;
   openOrdersCount?: number;
   runningKotsCount?: number;
@@ -174,7 +174,7 @@ function CreateOrderButton({
           <DropdownMenuDivider />
           <DropdownMenuItem
             icon={UtensilsCrossed}
-            label={`New ${capabilities?.labels.dineIn || 'Dine-In'} (Tables)`}
+            label={`New ${capabilities?.labels.dineIn || 'Dine-In'}`}
             onClick={() => onSelectRoute('tables')}
           />
         </>
@@ -274,14 +274,11 @@ function UserFooterMenu({
             <Avatar name={displayName} size={40} shape="circle" />
             <StackItem size="fill">
               <VStack gap={0.5}>
-                <HStack gap={1.5} vAlign="center">
-                  <Text type="body" weight="semibold" maxLines={1}>
-                    {displayName}
-                  </Text>
-                  {session && <Badge label={session.role_name} variant="info" />}
-                </HStack>
+                <Text type="body" weight="semibold" maxLines={1}>
+                  {displayName}
+                </Text>
                 <Text type="label" color="secondary" maxLines={1}>
-                  {outletName} · {deviceCode}
+                  {session ? `${session.role_name} · ${outletName}` : `${outletName} · ${deviceCode}`}
                 </Text>
               </VStack>
             </StackItem>
@@ -480,9 +477,8 @@ export function PosShell({
   licenseState,
   graceDesc,
   activeRoute,
+  pageTitle,
   syncBusy,
-  openOrdersCount = 0,
-  runningKotsCount = 0,
   failedPrintJobsCount = 0,
   capabilities,
   orderChannels,
@@ -517,7 +513,14 @@ export function PosShell({
       variant="elevated"
       contentPadding={0}
       height="fill"
-      topNav={<WindowTitleBar surfaceMode="transparent" />}
+      topNav={
+        <WindowTitleBar
+          surfaceMode="transparent"
+          pageTitle={pageTitle}
+          onSync={!isSecondary ? onSyncNow : undefined}
+          syncBusy={syncBusy}
+        />
+      }
       banner={
         showBanner ? (
           <VStack gap={0} width="100%">
@@ -675,13 +678,6 @@ export function PosShell({
                     label={capabilities ? getRouteDisplayTitle(item.id, item.title, capabilities) : item.title}
                     icon={ROUTE_ICONS[item.id]}
                     isSelected={activeRoute === item.id}
-                    endContent={
-                      item.id === 'orders' && openOrdersCount > 0 ? (
-                        <Badge label={String(openOrdersCount)} variant="neutral" />
-                      ) : item.id === 'kots' && runningKotsCount > 0 ? (
-                        <Badge label={String(runningKotsCount)} variant="warning" />
-                      ) : undefined
-                    }
                     onClick={() => onSelectRoute(item.id)}
                   />
                 ))}
